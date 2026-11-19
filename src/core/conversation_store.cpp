@@ -162,12 +162,12 @@ uint64_t content_key(const std::vector<Section>& table, const std::vector<uint64
 // one section to write and where its bytes come from
 struct Src {
     Section s{};
-    std::function<void(uint64_t, uint8_t*, uint64_t)> copy;            // (offset, destination, count)
+    std::function<bool(uint64_t, uint8_t*, uint64_t)> copy;            // (offset, destination, count); false: failed
     std::function<const uint8_t*(uint64_t, uint64_t)> view;            // the bytes in place when contiguous, or null
 };
 using Srcs = std::vector<Src>;
 
-Section& add(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, std::function<void(uint64_t, uint8_t*, uint64_t)> copy,
+Section& add(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, std::function<bool(uint64_t, uint8_t*, uint64_t)> copy,
              std::function<const uint8_t*(uint64_t, uint64_t)> view = nullptr) {
     Src s;
     std::memset(&s.s, 0, sizeof s.s);
@@ -180,24 +180,44 @@ Section& add(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, std::function<v
     return v.back().s;
 }
 
-// a K/V buffer's bytes from `base` on
-Section& add_kv(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const ConversationBuffer* buf, uint64_t base) {
-    return add(v, kind, index, n, [buf, base](uint64_t o, uint8_t* d, uint64_t c) { buf->read(d, base + o, c); },
-               [buf, base](uint64_t o, uint64_t c) -> const uint8_t* {
-                   const uint8_t* r = nullptr;
-                   buf->visit(base + o, c, [&](const uint8_t* p, size_t got, size_t) {
-                       if (got == c) r = p;
-                       return false;   // the first piece only: contiguous or not
-                   });
-                   return r;
-               });
+// a K/V layer's buffer `part` from `base` on, through its source
+Section& add_kv(Srcs& v, uint32_t kind, uint32_t index, uint64_t n, const ConversationKvSource* src, int part,
+                uint64_t base) {
+    std::function<const uint8_t*(uint64_t, uint64_t)> view;
+    if (src->view) view = [src, part, base](uint64_t o, uint64_t c) { return src->view(part, base + o, c); };
+    return add(v, kind, index, n, [src, part, base](uint64_t o, uint8_t* d, uint64_t c) {
+                   return src->read(part, base + o, d, c); }, std::move(view));
+}
+
+// a SavedConversation's K/V layer as a source: its buffers in RAM
+ConversationKvSource buffer_source(const ConversationKv& kv) {
+    ConversationKvSource s;
+    s.shape.format = kv.format; s.shape.cells = kv.cells; s.shape.heads = kv.heads; s.shape.head_dim = kv.head_dim;
+    s.shape.page_size = kv.page_size; s.shape.pooled_rows = kv.pooled_rows; s.shape.idx_dim = kv.idx_dim;
+    const ConversationBuffer* b[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+    for (int k = 0; k < 5; ++k) s.bytes[(size_t) k] = b[k]->size();
+    const ConversationKv* p = &kv;
+    auto buf = [p](int part) -> const ConversationBuffer* {
+        const ConversationBuffer* b[5] = {&p->k, &p->v, &p->k_scale, &p->v_scale, &p->pooled};
+        return b[part];
+    };
+    s.read = [buf](int part, uint64_t o, uint8_t* d, uint64_t c) { return buf(part)->read(d, o, c); };
+    s.view = [buf](int part, uint64_t o, uint64_t c) -> const uint8_t* {
+        const uint8_t* r = nullptr;
+        buf(part)->visit(o, c, [&](const uint8_t* q, size_t got, size_t) {
+            if (got == c) r = q;
+            return false;   // the first piece only: contiguous or not
+        });
+        return r;
+    };
+    return s;
 }
 
 void add_state(Srcs& v, const ConversationCheckpoint& c, uint32_t index) {
     const CheckpointBytes* f[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
     for (int k = 0; k < 5; ++k) {
         const CheckpointBytes* b = f[k];
-        add(v, kGdn + k, index, b->size(), [b](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, b->data() + o, n); },
+        add(v, kGdn + k, index, b->size(), [b](uint64_t o, uint8_t* d, uint64_t n) { std::memcpy(d, b->data() + o, n); return true; },
             [b](uint64_t o, uint64_t) -> const uint8_t* { return b->data() + o; });
     }
 }
@@ -215,8 +235,9 @@ std::vector<Section> table_of(const Srcs& srcs) {
     return t;
 }
 
-// the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`
-void hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) {
+// the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`; false
+// when a copy failed
+bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) {
     uint64_t n_hashes = 0;
     for (const auto& s : srcs) n_hashes += blocks_of(s.s.bytes);
     hashes.assign(n_hashes, 0);
@@ -225,17 +246,19 @@ void hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) 
             const uint64_t n = std::min(kBlock, s.s.bytes - from);
             const uint8_t* p = s.view ? s.view(from, n) : nullptr;
             if (p == nullptr) {
-                s.copy(from, stage.data(), n);
+                if (!s.copy(from, stage.data(), n)) return false;
                 p = stage.data();
             }
             hashes[s.s.first_hash + from / kBlock] = conversation_store_hash(p, n, s.s.kind * 131 + s.s.index);
         }
+    return true;
 }
 
 // Writes `srcs` (numbered) under `h` (kind, identity, keys and counts set) to `path` through a temporary file in the
-// same directory.  `hashes`: the block hashes when known, else computed on the way.  The file's size in `file_bytes`.
+// same directory, `stage_bytes` (a multiple of kBlock) through `stage` at a time.  `hashes`: the block hashes when
+// known, else computed on the way.  The file's size in `file_bytes`.
 bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<uint64_t>* known, Aligned& stage,
-                     uint64_t& file_bytes, std::string& error) {
+                     uint64_t stage_bytes, uint64_t& file_bytes, std::string& error) {
     std::memcpy(h.magic, kMagic, sizeof kMagic);
     h.version = kConversationFormat;
     h.header_bytes = kAlign;
@@ -258,9 +281,9 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
     if (!known) hashes.assign(h.hash_count, 0);
     bool ok = stage.p != nullptr && hashes.size() == h.hash_count;
     for (const auto& s : srcs) {
-        for (uint64_t from = 0; ok && from < s.s.bytes; from += kStage) {
-            const uint64_t n = std::min(kStage, s.s.bytes - from), len = align_up(n, kAlign);
-            s.copy(from, stage.data(), n);
+        for (uint64_t from = 0; ok && from < s.s.bytes; from += stage_bytes) {
+            const uint64_t n = std::min(stage_bytes, s.s.bytes - from), len = align_up(n, kAlign);
+            if (!s.copy(from, stage.data(), n)) { ok = false; break; }
             if (len > n) std::memset(stage.data() + n, 0, len - n);
             if (!known)
                 for (uint64_t b = 0; b < n; b += kBlock)
@@ -325,7 +348,8 @@ uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
 // ------------------------------------------------------------------------------------------------ index entries
 
 struct ConversationStore::Job {
-    SavedConversation image;
+    SavedConversation image;                  ///< empty for a direct write (its bytes come from the session)
+    bool direct = false;                      ///< written by write_direct on the caller's thread, never queued
     std::string name;
     uint64_t key = 0, bytes = 0;
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
@@ -347,6 +371,18 @@ struct ConversationStore::Entry {
     std::vector<Section> table;               ///< the file's sections (empty while queued)
     Header head{};
     std::shared_ptr<Job> job;                 ///< queued, not yet written
+};
+
+// What a write reads: a queued SavedConversation's parts, or the session's own (write_direct).
+struct ConversationStore::Image {
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    bool cvec = true;
+    const std::vector<int32_t>* ids = nullptr;
+    const std::vector<ConversationImageKey>* imgs = nullptr;
+    const ConversationCheckpoint* live = nullptr;
+    std::vector<const ConversationCheckpoint*> checks;
+    std::vector<ConversationKvSource> kv;
 };
 
 // ------------------------------------------------------------------------------------------------ file reading
@@ -709,7 +745,7 @@ uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int
 
 }  // namespace
 
-uint64_t ConversationStore::load_bytes(const Match& m) const {
+uint64_t ConversationStore::load_bytes(const Match& m, bool kv) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (m.index >= entries_.size()) return 0;
     const Entry& e = *entries_[m.index];
@@ -717,7 +753,7 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
-        if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
+        if (s.kind == kKvRate && kv) {   // the cells up to the match, at most the stored ones
             const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
             n += (s.meta[0] + s.meta[1] + s.meta[2] + s.meta[3]) * (uint64_t) cells +
                  (uint64_t) s.meta[4] * (uint64_t) (cells / std::max<int64_t>(1, row_cells_) + 1);
@@ -731,7 +767,25 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     return n + state * 3;   // the state at the match, once more as its checkpoint, and the root
 }
 
+bool ConversationStore::queued(const Match& m) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return m.index < entries_.size() && entries_[m.index]->job != nullptr;
+}
+
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error) {
+    bool wrote = false;
+    return load_impl(m, out, nullptr, wrote, error);
+}
+
+bool ConversationStore::load_direct(const Match& m, SavedConversation& out, ConversationKvSink& sink, bool& wrote,
+                                    std::string& error) {
+    wrote = false;
+    if (!sink.prepare || !sink.write) { error = "conversation store: a streamed read without its sink"; return false; }
+    return load_impl(m, out, &sink, wrote, error);
+}
+
+bool ConversationStore::load_impl(const Match& m, SavedConversation& out, ConversationKvSink* sink, bool& wrote,
+                                  std::string& error) {
     std::shared_ptr<Job> job;
     std::string name;
     Header head{};
@@ -764,6 +818,10 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     SavedConversation img;
     img.live.ids = ids;
     img.live.imgs = imgs;
+    if (job && (sink != nullptr || job->direct)) {   // a streamed read takes written files only
+        error = "conversation store: " + name + " is still being written";
+        return false;
+    }
     if (job) {
         // still queued: the parts come out of the image in RAM (the writer only reads it too)
         const SavedConversation& src = job->image;
@@ -948,15 +1006,20 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     if (B <= 0 && h.n_blocks > 0) return fail("blocks of no size", SIZE_MAX);
     if (h.n_blocks > 0 && (B % row_cells_ != 0 || (int64_t) blocks.size() != h.n_blocks))
         return fail("inconsistent blocks", SIZE_MAX);
-    // the destination of each layer's buffer, sized for the match
+    // the destination of each layer's buffer, sized for the match (a streamed read: the sink's, of these sizes)
     std::vector<std::array<ConversationBuffer*, 5>> dsts((size_t) h.n_kv);
+    std::vector<std::array<uint64_t, 5>> sizes((size_t) h.n_kv);
     for (int64_t i = 0; i < h.n_kv; ++i) {
         ConversationKv& k = img.kv[(size_t) i];
         const Rate& r = rates[(size_t) i];
         dsts[(size_t) i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-        for (int b = 0; b < 4; ++b) dsts[(size_t) i][(size_t) b]->resize_for_overwrite(r.cell[b] * (uint64_t) k.cells);
-        k.pooled.resize_for_overwrite(r.row * (uint64_t) k.pooled_rows);
+        for (int b = 0; b < 4; ++b) sizes[(size_t) i][(size_t) b] = r.cell[b] * (uint64_t) k.cells;
+        sizes[(size_t) i][4] = r.row * (uint64_t) k.pooled_rows;
+        if (sink != nullptr) continue;
+        for (int b = 0; b < 5; ++b) dsts[(size_t) i][(size_t) b]->resize_for_overwrite(sizes[(size_t) i][(size_t) b]);
     }
+    const size_t n_state_parts = parts.size();   // the states' parts come first, the K/V's after
+    std::atomic<bool> sink_failed{false};
     // `kind`'s bytes of layer `i` in [from_unit, to_unit) (cells, or pooled rows) of the destination: the start of a
     // section of `file` that begins at unit `from_unit`
     auto take = [&](size_t file, const Section& s, int64_t i, int kind, int64_t from_unit, int64_t to_unit) -> bool {
@@ -967,6 +1030,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         if (need > s.bytes) return false;
         ConversationBuffer* d = dsts[(size_t) i][(size_t) kind];
         const uint64_t base = (uint64_t) from_unit * unit;
+        if (sink != nullptr) {
+            parts.push_back({file, &s, need, [sink, &sink_failed, i, kind, base](uint64_t o, const uint8_t* p, uint64_t c) {
+                                 if (!sink->write((size_t) i, kind, base + o, p, c)) sink_failed = true;
+                             }});
+            return true;
+        }
         parts.push_back({file, &s, need, [d, base](uint64_t o, const uint8_t* p, uint64_t c) {
                              d->visit(base + o, c, [&](uint8_t* q, size_t m2, size_t at) {
                                  std::memcpy(q, p + (at - base - o), m2);
@@ -1015,20 +1084,44 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;
     };
-    root.source = source_of(cut.root);
-    at.source = source_of(cut.live);
-    if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
-    if (cut.live >= 0) {
-        at.ids = img.live.ids;
-        at.imgs = img.live.imgs;
-        at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
-        at.state_e = img.live.state_e;
-        img.checkpoints.push_back(std::move(at));
+    auto chain = [&] {   // the root, and the state at the match once more when it is a checkpoint
+        root.source = source_of(cut.root);
+        at.source = source_of(cut.live);
+        if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
+        if (cut.live >= 0) {
+            at.ids = img.live.ids;
+            at.imgs = img.live.imgs;
+            at.state_a = img.live.state_a; at.state_b = img.live.state_b; at.state_c = img.live.state_c; at.state_d = img.live.state_d;
+            at.state_e = img.live.state_e;
+            img.checkpoints.push_back(std::move(at));
+        }
+    };
+    if (sink == nullptr) {
+        if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
+        chain();
+    } else {
+        // the states first; the sink sees the whole image before any K/V byte reaches it
+        const std::vector<Part> state_parts(parts.begin(), parts.begin() + (std::ptrdiff_t) n_state_parts);
+        const std::vector<Part> kv_parts(parts.begin() + (std::ptrdiff_t) n_state_parts, parts.end());
+        if (!read_parts(sources, state_parts, read, error, bad, read_bufs_)) return fail(error, bad);
+        chain();
+        std::string why;
+        if (!sink->prepare(img, sizes, why)) {   // the files are sound; this session cannot take them
+            for (auto& f : opened) f.rf->close();
+            error = "conversation store: " + name + ": " + (why.empty() ? "refused" : why);
+            return false;
+        }
+        wrote = true;
+        if (!read_parts(sources, kv_parts, read, error, bad, read_bufs_)) return fail(error, bad);
+        if (sink_failed) {
+            for (auto& f : opened) f.rf->close();
+            error = "conversation store: " + name + ": writing the K/V into the session failed";
+            return false;
+        }
     }
     out = std::move(img);
     for (auto& f : opened) {
@@ -1085,16 +1178,30 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     const uint64_t bytes = image.bytes();
     std::lock_guard<std::mutex> lk(mu_);
     if (queue_bytes_ + bytes > queue_cap) return false;
+    std::vector<const ConversationCheckpoint*> checks;
+    for (const auto& c : image.checkpoints) checks.push_back(&c);
+    auto job = index_locked(image.live.ids, image.live.imgs, image.cvec, checks, bytes);
+    job->image = std::move(image);
+    queue_.push_back(job);
+    queue_bytes_ += bytes;
+    cv_.notify_all();
+    return true;
+}
+
+// A job for a conversation of these live tokens, pictures and checkpoints, and its index entry (marked as being
+// written): the entries it supersedes (itself or the same conversation a turn back) are dropped first.
+std::shared_ptr<ConversationStore::Job> ConversationStore::index_locked(
+        const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+        const std::vector<const ConversationCheckpoint*>& checks, uint64_t bytes) {
     auto job = std::make_shared<Job>();
-    job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
+    job->key = key_of(ids, imgs, cvec);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
     // the same conversation a turn back: its deepest checkpoint is one this chain holds
     auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
-        if ((size_t) len > image.live.ids.size() ||
-            std::memcmp(eids.data(), image.live.ids.data(), (size_t) len * 4) != 0) return false;
-        if ((size_t) len == image.live.ids.size()) return true;
-        for (const auto& c : image.checkpoints) if ((int64_t) c.ids.size() == len) return true;
+        if ((size_t) len > ids.size() || std::memcmp(eids.data(), ids.data(), (size_t) len * 4) != 0) return false;
+        if ((size_t) len == ids.size()) return true;
+        for (const auto* c : checks) if ((int64_t) c->ids.size() == len) return true;
         return false;
     };
     for (size_t i = 0; i < entries_.size();) {
@@ -1102,8 +1209,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         int64_t deepest = 0;
         for (int64_t c : e.checks) deepest = std::max(deepest, c);
         const bool same = e.mine && e.key == job->key;
-        const bool superseded = e.mine && e.cvec == image.cvec && deepest > 0 && held(e.ids, deepest) &&
-                                imgs_below(e.imgs, deepest) == imgs_below(image.live.imgs, deepest);
+        const bool superseded = e.mine && e.cvec == cvec && deepest > 0 && held(e.ids, deepest) &&
+                                imgs_below(e.imgs, deepest) == imgs_below(imgs, deepest);
         if (same || superseded) {
             if (!same) ++stats_.dropped;
             drop_locked(i);   // its block and state files stay until the writer has used them for this one
@@ -1111,25 +1218,89 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         }
         ++i;
     }
-    job->image = std::move(image);
     auto e = std::make_unique<Entry>();
     e->name = job->name;
     e->key = job->key;
     e->bytes = bytes;
     e->used = ++clock_;
-    e->cvec = job->image.cvec;
-    e->ids = job->image.live.ids;
-    e->imgs = job->image.live.imgs;
-    for (const auto& c : job->image.checkpoints) {
-        e->checks.push_back((int64_t) c.ids.size());
-        e->sources.push_back((uint8_t) c.source);
+    e->cvec = cvec;
+    e->ids = ids;
+    e->imgs = imgs;
+    for (const auto* c : checks) {
+        e->checks.push_back((int64_t) c->ids.size());
+        e->sources.push_back((uint8_t) c->source);
     }
     e->job = job;
     entries_.push_back(std::move(e));
-    queue_.push_back(job);
-    queue_bytes_ += bytes;
-    cv_.notify_all();
-    return true;
+    return job;
+}
+
+bool ConversationStore::write_direct(ConversationStream&& stream, uint64_t chunk, std::string& error) {
+    if (!open_ || stream.ids.empty() || stream.live == nullptr) { error = "conversation store: nothing to write"; return false; }
+    if (chunk < kBlock || chunk % kBlock) { error = "conversation store: the chunk is not a whole number of MiB"; return false; }
+    // put()'s rules: the root and the last turn ends are stored, each a prefix of the live tokens
+    {
+        std::vector<size_t> turns;
+        for (size_t j = 0; j < stream.checkpoints.size(); ++j)
+            if (stream.checkpoints[j]->source == ConversationCheckpoint::kTurnEnd) turns.push_back(j);
+        std::sort(turns.begin(), turns.end(), [&](size_t a, size_t b) {
+            return stream.checkpoints[a]->ids.size() > stream.checkpoints[b]->ids.size(); });
+        if (turns.size() > (size_t) kTurnStates) turns.resize((size_t) kTurnStates);
+        std::vector<const ConversationCheckpoint*> kept;
+        for (size_t j = 0; j < stream.checkpoints.size(); ++j)
+            if (stream.checkpoints[j]->source == ConversationCheckpoint::kRoot ||
+                std::find(turns.begin(), turns.end(), j) != turns.end())
+                kept.push_back(stream.checkpoints[j]);
+        stream.checkpoints = std::move(kept);
+    }
+    for (const auto* c : stream.checkpoints)
+        if (c->ids.size() > stream.ids.size() || !std::equal(c->ids.begin(), c->ids.end(), stream.ids.begin()) ||
+            c->imgs != imgs_below(stream.imgs, (int64_t) c->ids.size()) || !c->stage_parts.empty()) {
+            error = "conversation store: a checkpoint off the conversation";
+            return false;
+        }
+    size_t deepest = 0;
+    for (const auto* c : stream.checkpoints) deepest = std::max(deepest, c->ids.size());
+    if (deepest >= 2 && deepest < stream.ids.size() && stream.ids.size() - deepest <= (size_t) kLiveSlack) {
+        stream.ids.resize(deepest);   // stored as of that checkpoint, whose state file stands in for the live state
+        stream.imgs = imgs_below(stream.imgs, (int64_t) deepest);
+    }
+    uint64_t bytes = stream.ids.size() * 4 + stream.live->bytes();
+    for (const auto* c : stream.checkpoints) bytes += c->bytes();
+    for (const auto& k : stream.kv) for (uint64_t b : k.bytes) bytes += b;
+    const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
+    if (free_bytes < bytes + kSpaceFloor) {
+        char why[160];
+        std::snprintf(why, sizeof why, "%.1f GiB free, not written (%.1f GiB image, %.0f GiB kept free)",
+                      (double) free_bytes / 1073741824.0, (double) bytes / 1073741824.0,
+                      (double) kSpaceFloor / 1073741824.0);
+        error = "conversation cache: " + dir_ + " has " + why;
+        return false;
+    }
+    Image img;
+    img.geometry = stream.geometry;
+    img.layer_lo = stream.layer_lo;
+    img.layer_hi = stream.layer_hi;
+    img.cvec = stream.cvec;
+    img.ids = &stream.ids;
+    img.imgs = &stream.imgs;
+    img.live = stream.live;
+    img.checks = stream.checkpoints;
+    img.kv = std::move(stream.kv);
+    std::lock_guard<std::mutex> wl(write_mu_);   // one write at a time: the queue's writer waits for this one
+    std::shared_ptr<Job> job;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        job = index_locked(stream.ids, stream.imgs, stream.cvec, stream.checkpoints, bytes);
+        job->direct = true;
+    }
+    uint64_t wrote = 0, whole = 0;
+    std::string why;
+    const bool ok = write_image(img, *job, chunk, wrote, whole, why);
+    std::lock_guard<std::mutex> lk(mu_);
+    finish_locked(job, ok, wrote, whole);
+    if (!ok) error = why.empty() ? "conversation store: the write failed" : why;
+    return ok;
 }
 
 void ConversationStore::release_locked(const std::vector<std::string>& refs) {
@@ -1204,7 +1375,11 @@ void ConversationStore::writer() {
         uint64_t wrote = 0, whole = 0;
         const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
         const bool room = free_bytes >= job->bytes + kSpaceFloor;
-        const bool ok = room && write_job(*job, wrote, whole, why);
+        bool ok = false;
+        if (room) {
+            std::lock_guard<std::mutex> wl(write_mu_);   // a direct write in progress finishes first
+            ok = write_job(*job, wrote, whole, why);
+        }
         if (!room)
             basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB "
                               "image, %.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
@@ -1217,6 +1392,14 @@ void ConversationStore::writer() {
             queue_bytes_ -= job->bytes;
         }
         busy_ = false;
+        finish_locked(job, ok, wrote, whole);
+        idle_.notify_all();
+    }
+}
+
+// The index after a job's write: the entry switches to its file, or goes (failed, or dropped while it was written).
+void ConversationStore::finish_locked(const std::shared_ptr<Job>& job, bool ok, uint64_t wrote, uint64_t whole) {
+    {
         stats_.written_bytes += wrote;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
@@ -1253,29 +1436,44 @@ void ConversationStore::writer() {
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+        if (queue_.empty() && !busy_) gc_locked(0);   // between bursts: the files the writes left behind
         evict_locked();
-        idle_.notify_all();
     }
 }
 
 bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
-    const SavedConversation& img = job.image;
-    const int64_t n_ids = (int64_t) img.live.ids.size();
+    const SavedConversation& s = job.image;
+    Image img;
+    img.geometry = s.geometry;
+    img.layer_lo = s.layer_lo;
+    img.layer_hi = s.layer_hi;
+    img.cvec = s.cvec;
+    img.ids = &s.live.ids;
+    img.imgs = &s.live.imgs;
+    img.live = &s.live;
+    for (const auto& c : s.checkpoints) img.checks.push_back(&c);
+    for (const auto& k : s.kv) img.kv.push_back(buffer_source(k));
+    return write_image(img, job, kStage, wrote, whole, error);
+}
+
+bool ConversationStore::write_image(const Image& img, Job& job, uint64_t stage_bytes, uint64_t& wrote, uint64_t& whole,
+                                    std::string& error) {
+    const std::vector<int32_t>& ids = *img.ids;
+    const std::vector<ConversationImageKey>& imgs = *img.imgs;
+    const int64_t n_ids = (int64_t) ids.size();
     const int64_t ib = std::max<int64_t>(1, row_cells_);
     // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
     std::vector<Rate> rates(img.kv.size());
     bool blocky = !img.kv.empty() && kBlockCells % ib == 0;
     for (size_t i = 0; i < img.kv.size(); ++i) {
-        const ConversationKv& kv = img.kv[i];
-        const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
+        const ConversationKv& kv = img.kv[i].shape;
+        const uint64_t* b = img.kv[i].bytes.data();
         for (int k = 0; k < 4; ++k) {
-            rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
-            if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+            rates[i].cell[k] = kv.cells > 0 ? b[k] / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || b[k] % (uint64_t) kv.cells) blocky = false;
         }
-        rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
-        if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
-            (kv.pooled_rows == 0 && kv.pooled.size() != 0))
+        rates[i].row = kv.pooled_rows > 0 ? b[4] / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && b[4] % (uint64_t) kv.pooled_rows) || (kv.pooled_rows == 0 && b[4] != 0))
             blocky = false;
         if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
             (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
@@ -1283,13 +1481,13 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     }
     const int64_t nb = blocky ? n_ids / kBlockCells : 0;
     const int64_t tail_from = nb * kBlockCells;
-    Aligned stage(kStage);
+    Aligned stage(stage_bytes);
     if (!stage.p) { error = "no write buffer"; return false; }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.
     auto part = [&](char kind, Srcs& srcs, Header h, uint64_t& key) -> bool {
         number_blocks(srcs);
         std::vector<uint64_t> hashes;
-        hash_srcs(srcs, stage, hashes);
+        if (!hash_srcs(srcs, stage, hashes)) { error = "reading the conversation's state failed"; return false; }
         key = content_key(table_of(srcs), hashes, h.prefix_key);
         const std::string name = part_name(identity_, kind, key);
         {
@@ -1313,7 +1511,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         h.layer_lo = img.layer_lo;
         h.layer_hi = img.layer_hi;
         uint64_t file_bytes = 0;
-        if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, file_bytes, error)) {
+        if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, stage_bytes, file_bytes, error)) {
             std::lock_guard<std::mutex> lk(mu_);
             parts_.erase(name);
             job.held.pop_back();
@@ -1331,20 +1529,17 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         Srcs srcs;
         const int64_t c0 = b * kBlockCells;
         for (size_t i = 0; i < img.kv.size(); ++i) {
-            const ConversationKv& kv = img.kv[i];
-            const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
             for (int k = 0; k < 5; ++k) {
-                const ConversationBuffer* buf = bufs[k];
                 const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
                 const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
                 const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
-                add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+                add_kv(srcs, kK + k, (uint32_t) i, n, &img.kv[i], k, base);
             }
         }
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.prefix_key = key_of(img.live.ids.data(), (size_t) (c0 + kBlockCells), img.live.imgs, img.cvec);
+        h.prefix_key = key_of(ids.data(), (size_t) (c0 + kBlockCells), imgs, img.cvec);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -1354,13 +1549,14 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     }
     // the checkpoints' states
     job.check_keys.clear();
-    for (const auto& c : img.checkpoints) {
+    for (const auto* cp : img.checks) {
+        const ConversationCheckpoint& c = *cp;
         Srcs srcs;
         add_state(srcs, c, 0);
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
-        h.prefix_key = key_of(img.live.ids.data(), c.ids.size(), img.live.imgs, img.cvec);
+        h.prefix_key = key_of(ids.data(), c.ids.size(), imgs, img.cvec);
         h.n_ids = 0;
         h.position = (int64_t) c.ids.size();
         uint64_t key = 0;
@@ -1369,23 +1565,23 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     }
     // the conversation file: tokens, pictures, the live state, the checkpoints, the K/V shapes and its tail
     Srcs srcs;
-    srcs.reserve(16 + img.checkpoints.size() + img.kv.size() * 7);
-    add(srcs, kIds, 0, img.live.ids.size() * 4, [&](uint64_t o, uint8_t* d, uint64_t n) {
-        std::memcpy(d, reinterpret_cast<const uint8_t*>(img.live.ids.data()) + o, n); });
-    add(srcs, kImgs, 0, img.live.imgs.size() * sizeof(ConversationImageKey), [&](uint64_t o, uint8_t* d, uint64_t n) {
-        std::memcpy(d, reinterpret_cast<const uint8_t*>(img.live.imgs.data()) + o, n); });
+    srcs.reserve(16 + img.checks.size() + img.kv.size() * 7);
+    add(srcs, kIds, 0, ids.size() * 4, [&](uint64_t o, uint8_t* d, uint64_t n) {
+        std::memcpy(d, reinterpret_cast<const uint8_t*>(ids.data()) + o, n); return true; });
+    add(srcs, kImgs, 0, imgs.size() * sizeof(ConversationImageKey), [&](uint64_t o, uint8_t* d, uint64_t n) {
+        std::memcpy(d, reinterpret_cast<const uint8_t*>(imgs.data()) + o, n); return true; });
     bool live_checked = false;   // a checkpoint at the live end: its state file holds the live state
-    for (const auto& c : img.checkpoints) live_checked = live_checked || (int64_t) c.ids.size() == n_ids;
-    if (!live_checked) add_state(srcs, img.live, kLive);
-    for (size_t j = 0; j < img.checkpoints.size(); ++j) {
+    for (const auto* c : img.checks) live_checked = live_checked || (int64_t) c->ids.size() == n_ids;
+    if (!live_checked) add_state(srcs, *img.live, kLive);
+    for (size_t j = 0; j < img.checks.size(); ++j) {
         Section& s = add(srcs, kCheck, (uint32_t) j, 0, nullptr);
-        s.meta[0] = (int64_t) img.checkpoints[j].ids.size();
-        s.meta[1] = (int64_t) img.checkpoints[j].imgs.size();
+        s.meta[0] = (int64_t) img.checks[j]->ids.size();
+        s.meta[1] = (int64_t) img.checks[j]->imgs.size();
         s.meta[2] = (int64_t) job.check_keys[j];
-        s.meta[3] = (int64_t) img.checkpoints[j].source;
+        s.meta[3] = (int64_t) img.checks[j]->source;
     }
     for (size_t i = 0; i < img.kv.size(); ++i) {
-        const ConversationKv& kv = img.kv[i];
+        const ConversationKv& kv = img.kv[i].shape;
         Section& s = add(srcs, kKvHead, (uint32_t) i, 0, nullptr);
         const int64_t meta[7] = {kv.format, kv.cells, kv.heads, kv.head_dim, kv.page_size, kv.pooled_rows, kv.idx_dim};
         std::copy(meta, meta + 7, s.meta);
@@ -1393,18 +1589,17 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         for (int k = 0; k < 4; ++k) r.meta[k] = (int64_t) rates[i].cell[k];
         r.meta[4] = (int64_t) rates[i].row;
         r.meta[5] = kv.cells;
-        const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
         for (int k = 0; k < 5; ++k) {
-            const ConversationBuffer* buf = bufs[k];
+            const uint64_t size = img.kv[i].bytes[(size_t) k];
             // with no blocks the rates are not needed: the whole buffer is the tail
             const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
                                                        : rates[i].row * (uint64_t) (tail_from / ib));
-            const uint64_t n = buf->size() > base ? buf->size() - base : 0;
-            add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
+            const uint64_t n = size > base ? size - base : 0;
+            add_kv(srcs, kK + k, (uint32_t) i, n, &img.kv[i], k, base);
         }
     }
     add(srcs, kRefs, 0, job.blocks.size() * 8, [&](uint64_t o, uint8_t* d, uint64_t n) {
-        std::memcpy(d, reinterpret_cast<const uint8_t*>(job.blocks.data()) + o, n); });
+        std::memcpy(d, reinterpret_cast<const uint8_t*>(job.blocks.data()) + o, n); return true; });
     Header h;
     std::memset(&h, 0, sizeof h);
     h.file_kind = kConversationFile;
@@ -1415,13 +1610,13 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     h.layer_hi = img.layer_hi;
     h.cvec = img.cvec ? 1 : 0;
     h.n_ids = n_ids;
-    h.n_imgs = (int64_t) img.live.imgs.size();
-    h.n_checks = (int64_t) img.checkpoints.size();
+    h.n_imgs = (int64_t) imgs.size();
+    h.n_checks = (int64_t) img.checks.size();
     h.n_kv = (int64_t) img.kv.size();
     h.block_cells = nb > 0 ? kBlockCells : 0;
     h.n_blocks = nb;
     uint64_t conv_bytes = 0;
-    if (!write_container(dir_ + "/" + job.name, h, srcs, nullptr, stage, conv_bytes, error)) return false;
+    if (!write_container(dir_ + "/" + job.name, h, srcs, nullptr, stage, stage_bytes, conv_bytes, error)) return false;
     wrote += conv_bytes;
     whole += conv_bytes;
     return true;

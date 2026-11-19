@@ -240,6 +240,105 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     return settle_resident(st, g, upto, error);
 }
 
+namespace {
+// the pointer the CPU reads and writes `p` through: page-locked or plain host memory; null for device memory (a
+// cudaMemcpy then moves the bytes)
+uint8_t* host_view(void* p) {
+    if (p == nullptr) return nullptr;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (a.type == cudaMemoryTypeHost) return static_cast<uint8_t*>(a.hostPointer);
+    if (a.type == cudaMemoryTypeUnregistered) return static_cast<uint8_t*>(p);
+    return nullptr;
+}
+
+// The layout a save of `upto` cells copies, as a stream's shape: the pools, their CPU views and byte counts.
+bool stream_layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, ConversationKv& shape,
+                   std::array<void*, 5>& at, std::array<uint8_t*, 5>& host, std::array<uint64_t, 5>& bytes,
+                   std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error) || !backed(st, l, error)) return false;
+    shape = {};
+    shape.format = l.format;
+    shape.cells = l.cells;
+    shape.heads = g.n_head_kv;
+    shape.head_dim = g.head_dim;
+    shape.page_size = l.page_size;
+    shape.pooled_rows = l.pooled_rows;
+    shape.idx_dim = g.idx_key_dim;
+    bytes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    at = pools(st);
+    for (size_t i = 0; i < 5; ++i) {
+        if (bytes[i] && !at[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+        host[i] = bytes[i] ? host_view(at[i]) : nullptr;
+    }
+    return true;
+}
+}  // namespace
+
+bool conversation_kv_stream_source(ConversationKvSource& out, const QsaState& st, const ModelGeometry& g, int64_t upto,
+                                   bool index, std::string& error) {
+    std::array<void*, 5> at{};
+    std::array<uint8_t*, 5> host{};
+    out = {};
+    if (!stream_layout(st, g, upto, index, out.shape, at, host, out.bytes, error)) return false;
+    const std::array<uint64_t, 5> bytes = out.bytes;
+    out.read = [at, host, bytes](int part, uint64_t offset, uint8_t* dst, uint64_t n) {
+        const size_t p = (size_t) part;
+        if (p >= 5 || offset > bytes[p] || n > bytes[p] - offset) return false;
+        if (n == 0) return true;
+        if (host[p] != nullptr) {
+            std::memcpy(dst, host[p] + offset, n);
+            return true;
+        }
+        std::string e;
+        return transfer(dst, static_cast<const uint8_t*>(at[p]) + offset, n, e);
+    };
+    out.view = [host, bytes](int part, uint64_t offset, uint64_t n) -> const uint8_t* {
+        const size_t p = (size_t) part;
+        if (p >= 5 || host[p] == nullptr || offset > bytes[p] || n > bytes[p] - offset) return nullptr;
+        return host[p] + offset;
+    };
+    return true;
+}
+
+bool conversation_kv_stream_target(ConversationKvTarget& out, const QsaState& st, const ModelGeometry& g, int64_t upto,
+                                   bool index, std::string& error) {
+    out = {};
+    if (!stream_layout(st, g, upto, index, out.shape, out.at, out.host, out.bytes, error)) return false;
+    if (cudaGetDevice(&out.device) != cudaSuccess) {
+        error = "conversation snapshot: no current device";
+        return false;
+    }
+    return true;
+}
+
+bool conversation_kv_stream_write(const ConversationKvTarget& t, int part, uint64_t offset, const uint8_t* src,
+                                  uint64_t n) {
+    const size_t p = (size_t) part;
+    if (p >= 5 || offset > t.bytes[p] || n > t.bytes[p] - offset) return false;
+    if (n == 0) return true;
+    if (t.host[p] != nullptr) {
+        std::memcpy(t.host[p] + offset, src, n);
+        return true;
+    }
+    // a reader thread of the disk tier: the session's device, once per thread
+    thread_local int bound = -1;
+    if (bound != t.device) {
+        if (cudaSetDevice(t.device) != cudaSuccess) return false;
+        bound = t.device;
+    }
+    std::string e;
+    return transfer(static_cast<uint8_t*>(t.at[p]) + offset, src, n, e);
+}
+
+bool conversation_kv_stream_settle(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return settle_resident(st, g, upto, error);
+}
+
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,
                           std::string& error) {
     Layout a{}, b{};

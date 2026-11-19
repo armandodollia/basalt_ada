@@ -222,6 +222,7 @@ private:
     void validate_incoming() override;
     Flow make_room() override;
     Flow restore_image() override;
+    Flow restore_direct() override;
     void adopt_checkpoints() override;
     void retain_image() override;
     bool session_reset() override;

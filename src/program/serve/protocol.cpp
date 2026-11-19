@@ -95,6 +95,11 @@ bool Runtime::halted() {
     return true;
 }
 
+bool Runtime::line_waiting() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    return !in_lines.empty();
+}
+
 bool Runtime::try_next_line(std::string& out) {
     std::lock_guard<std::mutex> lk(in_mu);
     if (in_lines.empty()) return false;

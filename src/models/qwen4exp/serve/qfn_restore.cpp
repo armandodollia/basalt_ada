@@ -89,7 +89,7 @@ Flow QfnRequest::make_room() {
     // the elastic KV: every cell this request writes is backed before anything (a restore, a slot's copy, the
     // read) writes it
     // (a restore writes the snapshot's whole live K/V, which can be longer than this prompt)
-    kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+    kv_need = std::max<int64_t>({n, incoming ? (int64_t) incoming->live.ids.size() : 0, disk_direct ? on_disk.tokens : 0});
     runtime_.park_keep = slot_source;   // the conversation this request continues stays where it is
     keep_routed.emplace(runtime_.kv_keep_routed);
     runtime_.kv_keep_routed = runtime_.batch_on();
@@ -213,6 +213,56 @@ Flow QfnRequest::restore_image() {
             resume = 0;
             from_live = false;
         }
+    return Flow::proceed;
+}
+
+// --conversation-cache-disk-direct: the disk tier's match read into the session through the read buffers (the
+// outgoing conversation is parked by now).  The states land in RAM; every K/V byte goes from a verified block of the
+// files to its pool.  A read that fails after the first K/V byte leaves the session's cells mixed: the prompt is then
+// read from the start, as after a failed restore.
+Flow QfnRequest::restore_direct() {
+        if (runtime_.mtp_on && !runtime_.mtp.use_main(runtime_.err)) {
+            std::printf("ERR %s\n", runtime_.err.c_str());
+            return Flow::error;
+        }
+        const auto t0 = Clock::now();
+        basalt::core::SavedConversation image;
+        std::vector<basalt::core::ConversationKvTarget> targets;
+        basalt::core::ConversationKvSink sink;
+        sink.prepare = [&](const basalt::core::SavedConversation& meta, const std::vector<std::array<uint64_t, 5>>& bytes,
+                           std::string& e) {
+            return basalt::core::conversation_stream_prepare(meta, bytes, *runtime_.rsp, runtime_.g, runtime_.mtp_kv,
+                                                             targets, e);
+        };
+        sink.write = [&](size_t layer, int part, uint64_t offset, const uint8_t* src, uint64_t c) {
+            return layer < targets.size() && basalt::core::conversation_kv_stream_write(targets[layer], part, offset, src, c);
+        };
+        bool wrote = false;
+        std::string de;
+        bool ok = runtime_.disk.load_direct(on_disk, image, sink, wrote, de);
+        if (ok) ok = basalt::core::conversation_stream_finish(image, *runtime_.rsp, runtime_.g, runtime_.mtp_kv, de);
+        if (ok && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) image.live.ids.size());
+        if (!ok) {
+            basalt::log::warn("basalt serve", "conversation cache: reading %lld tokens from disk into the session "
+                              "failed (%s); reading the prompt from the start", (long long) on_disk.tokens, de.c_str());
+            (void) cudaGetLastError();
+            if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
+                std::printf("ERR restore sync (%s)\n", cudaGetErrorString(se));
+                return Flow::error;
+            }
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+            return Flow::proceed;
+        }
+        uint64_t kv_bytes = 0;
+        for (const auto& t : targets) for (uint64_t b : t.bytes) kv_bytes += b;
+        basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk straight into the session in "
+                          "%.1f ms (%.2f GB of K/V)", (long long) on_disk.tokens,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (double) kv_bytes / 1e9);
+        incoming.emplace(std::move(image));
     return Flow::proceed;
 }
 

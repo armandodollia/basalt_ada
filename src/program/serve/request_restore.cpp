@@ -173,6 +173,7 @@ Flow Request::restore() {
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    disk_direct = false;
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
@@ -224,7 +225,10 @@ Flow Request::restore() {
         }
     }
     if (from_disk) {
-        const uint64_t need = runtime_.disk.load_bytes(on_disk);
+        // --conversation-cache-disk-direct: the K/V goes from the files into the session after the park, through the
+        // read buffers; RAM holds only the states
+        const bool direct = runtime_.disk_direct() && !runtime_.disk.queued(on_disk);
+        const uint64_t need = runtime_.disk.load_bytes(on_disk, !direct) + (direct ? (32ull << 20) : 0);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
@@ -233,6 +237,10 @@ Flow Request::restore() {
             basalt::log::info("basalt serve", "conversation cache: %lld tokens on disk not read (physical RAM "
                               "admission; need %llu MiB)", (long long) on_disk.tokens,
                               (unsigned long long) (need >> 20));
+        } else if (direct) {
+            disk_direct = true;
+            in_tokens = on_disk.tokens;
+            in_live = true;
         } else if (!runtime_.disk.load(on_disk, image, de)) {
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
@@ -244,7 +252,7 @@ Flow Request::restore() {
             in_tokens = on_disk.tokens;
             in_live = true;
         }
-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+        if (!incoming && !disk_direct) {   // not read: the RAM tier's match, when the shed left one
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming.emplace(runtime_.conversations->take(again.index));
@@ -253,7 +261,7 @@ Flow Request::restore() {
             }
         }
     }
-    if (incoming) slot_source = -1;
+    if (incoming || disk_direct) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
     if (own_partial && from_live && !incoming && slot_source < 0) {
         resumed_from0 = own_partial_from0;
@@ -265,8 +273,8 @@ Flow Request::restore() {
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
-    if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if ((!from_live || incoming || disk_direct || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || disk_direct || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -312,7 +320,9 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     restore_t0 = Clock::now();
-    if (incoming) {
+    if (disk_direct) {
+        if (const Flow flow = restore_direct(); flow != Flow::proceed) return flow;
+    } else if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
     if (incoming) {
@@ -322,7 +332,7 @@ Flow Request::restore() {
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
-        retain_image();
+        if (!disk_direct) retain_image();   // a streamed read keeps no K/V buffers to retain
         incoming.reset();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         basalt::log::info("basalt serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",

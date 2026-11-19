@@ -79,6 +79,28 @@ RAM, a session, or at exit. Only the system prompt's and the last three turns' s
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
 
+### Direct parking: `--conversation-cache-disk-direct`
+
+Off by default. Without it, a conversation bound for disk is first copied whole into RAM (about 17.8 MB per 1K tokens of
+Flash-Next with int8 K/V: 4.3 GB at 244K) and written from there in the background, and a read builds the whole image in RAM
+before it goes into the session. Both need that much free RAM above `conversation-cache-min-free-mib`, so a long
+conversation on a machine with little free RAM is not parked (`skip parking (physical RAM admission ...)`) and is read again
+from the start every time it comes back.
+
+With the switch, the K/V goes from the session's pools to the files through one staging buffer of
+`--conversation-cache-disk-chunk-mib` (default 8), and back from the files into the pools through the reads' buffers
+(8 x 4 MiB). RAM then holds only the running state (about 118 MB on Flash-Next) and that buffer, so the admission asks for
+that much instead of the whole snapshot; the floor stays as configured. The files are the same, so either mode reads the
+other's. The cost: the park waits for the write (the next conversation starts after it), and a write between requests
+(at most one per idle moment) delays a request that arrives meanwhile by the same time. The RAM tier
+(`conversation-cache-mib`) works as before; a conversation it cannot take, or cannot admit, goes to disk directly.
+A layer split (`--gpu` with several cards) keeps the image path.
+
+Measured on an RTX 4090 with 64 GB RAM and a PCIe 4.0 NVMe, Swift IQ3_S at `--max-context 262144` (int8 K/V,
+`--kv-resident 32768`): a 244K-token conversation (3.7 GB of K/V) is written in about 2.1 s and read back in about 0.65 s,
+so switching back to it answers in 1.2 to 1.4 s instead of a 38 s re-read; the lowest free RAM during the run was 6.9 GB.
+Without the switch the same conversation is not parked (`skip parking (snapshot 4345 MiB exceeds available budget)`).
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM (the driver moves the GPU state to host memory). The process and its

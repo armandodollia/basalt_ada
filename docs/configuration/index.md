@@ -166,6 +166,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 | `conversation-cache-min-tokens` | engine | tokens | 0 | Park only conversations of at least this many tokens. |
 | `conversation-cache-disk-mib` | engine | MiB | 0 (off) | Disk budget for parked conversations. [running](../running.md#conversations-on-disk---conversation-cache-disk-mib) |
 | `conversation-cache-dir` | engine | directory | model cache folder | Another folder for the disk tier. |
+| `conversation-cache-disk-direct` | engine | switch | off | Flash-Next only. Park to disk and read back straight from and into the session, without a whole copy of the conversation in RAM. [running](../running.md#direct-parking---conversation-cache-disk-direct) |
+| `conversation-cache-disk-chunk-mib` | engine | MiB | 8 (1..1024) | The direct write's staging buffer. |
 
 ## Vision
 

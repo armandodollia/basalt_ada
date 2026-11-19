@@ -149,6 +149,21 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
     // a capped figure would under-evict and overfill the budget.
     const bool ram_room = !to_disk && conversations->make_room(estimate, held);
     if (!to_disk && !ram_room && disk_wants) to_disk = true;   // larger than the RAM tier: the disk tier takes it
+    // --conversation-cache-disk-direct: what goes to disk is written from the session in place (no image in RAM, no
+    // write queue); retained buffers of an earlier restore are not needed for that
+    const bool direct = disk_wants && n_st == 0 && disk_direct();
+    auto park_direct = [&]() {
+        reuse = {};
+        std::string e;
+        const int r = write_direct(*rsp, view, e);
+        if (r < 0) {
+            err = e;
+            return false;
+        }
+        if (r > 0) report_conversations();
+        return true;
+    };
+    if (to_disk && direct) return park_direct();
     if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) {
         basalt::log::info("basalt serve", "conversation cache: skip parking (snapshot %zu MiB exceeds available budget)",
                      estimate >> 20);
@@ -161,9 +176,10 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         const size_t retained = reuse.bytes() + stage_retained;
         const size_t additional = estimate > retained ? estimate - retained : 0;
         if (!capture_admit(additional, floor)) {
-            basalt::log::info("basalt serve", "conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable, or RAM below the guard)",
-                         additional >> 20, (long long) o.conversation_cache_min_free_mib);
-            return true;
+            basalt::log::info("basalt serve", "conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, or telemetry unavailable, or RAM below the guard)%s",
+                         additional >> 20, (long long) o.conversation_cache_min_free_mib,
+                         direct ? "; straight to disk instead" : "");
+            return direct ? park_direct() : true;
         }
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
@@ -206,6 +222,63 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         basalt::log::warn("basalt serve", "conversation cache: allocation failed; skip parking");
     }
     return true;
+}
+
+int QfnRuntime::write_direct(const basalt::core::SessionState& s, const basalt::core::ConversationView& view,
+                             std::string& e, bool give_way) {
+    const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
+    const uint64_t chunk = (uint64_t) o.conversation_cache_disk_chunk_mib << 20;
+    // RAM it takes: the running state at the live end, the staging buffer, the token list's copy
+    const uint64_t need = (uint64_t) basalt::core::conversation_checkpoint_bytes(s, g) + chunk +
+                          (uint64_t) view.ids.size() * 8;
+    if (!capture_admit(need, floor)) {
+        basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (physical RAM admission; "
+                          "the direct write needs %llu MiB plus %lld MiB floor)", view.ids.size(),
+                          (unsigned long long) (need >> 20), (long long) o.conversation_cache_min_free_mib);
+        return 0;
+    }
+    try {
+        const auto t0 = Clock::now();
+        if (mtp_kv != nullptr && !mtp.snapshot_main(e)) return -1;   // a streamed draft ring's own window
+        basalt::core::ConversationStream cs;
+        ConvCheckpoint live_state;
+        std::string se;
+        if (!basalt::core::conversation_stream_save(cs, live_state, view, s, g, mtp_kv, se)) {
+            basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+            return 0;
+        }
+        uint64_t kv_bytes = 0;
+        for (const auto& k : cs.kv) for (uint64_t b : k.bytes) kv_bytes += b;
+        // between requests: a request that arrives stops the write (its park writes the conversation if needed)
+        bool gave_way = false;
+        if (give_way)
+            for (auto& k : cs.kv) {
+                k.read = [this, &gave_way, read = std::move(k.read)](int part, uint64_t off, uint8_t* dst, uint64_t n) {
+                    if (gave_way || line_waiting()) { gave_way = true; return false; }
+                    return read(part, off, dst, n);
+                };
+                k.view = [&gave_way, view_of = std::move(k.view)](int part, uint64_t off, uint64_t n) -> const uint8_t* {
+                    return gave_way || !view_of ? nullptr : view_of(part, off, n);
+                };
+            }
+        if (!disk.write_direct(std::move(cs), chunk, se)) {
+            if (gave_way)
+                basalt::log::info("basalt serve", "conversation cache: the write of %zu tokens to disk gave way to a "
+                                  "request after %.0f ms", view.ids.size(),
+                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            else
+                basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+            return 0;
+        }
+        basalt::log::info("basalt serve", "conversation cache: parked %zu tokens straight to disk in %.1f ms (%.2f GB "
+                          "of K/V through a %lld MiB buffer)", view.ids.size(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), (double) kv_bytes / 1e9,
+                          (long long) o.conversation_cache_disk_chunk_mib);
+        return 1;
+    } catch (const std::bad_alloc&) {
+        basalt::log::warn("basalt serve", "conversation cache: allocation failed; not written to disk");
+        return 0;
+    }
 }
 
 bool QfnRuntime::gpu_sync_ok() {
@@ -281,6 +354,13 @@ size_t QfnRuntime::spill_to_disk(bool at_exit, size_t limit) {
             return;
         }
         if (at_exit) disk.flush();   // one image in RAM at a time
+        if (disk_direct()) {   // straight from the session: no image in RAM
+            std::string de;
+            const int r = write_direct(s, view, de, !at_exit);
+            if (r < 0) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", de.c_str());
+            if (r > 0) ++written;
+            return;
+        }
         if (!capture_admit(bytes, floor)) {
             basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (physical RAM "
                               "admission)", ids.size());

@@ -365,6 +365,67 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     return ConversationRestore::restored;
 }
 
+bool conversation_stream_save(ConversationStream& out, ConversationCheckpoint& live, const ConversationView& view,
+                              const SessionState& ss, const ModelGeometry& g, const QsaState* draft,
+                              std::string& error) {
+    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    out = {};
+    out.geometry = geometry_key(g);
+    out.layer_lo = ss.layer_lo;
+    out.layer_hi = ss.layer_hi;
+    out.cvec = view.cvec;
+    out.ids = view.ids;
+    out.imgs = view.images;
+    if (!conversation_checkpoint_save(live, ss, g, error)) return false;
+    out.live = &live;
+    for (const auto& c : view.checkpoints) out.checkpoints.push_back(&c);
+    const int64_t upto = (int64_t) view.ids.size();
+    const size_t layers = owned_qsa(ss);
+    out.kv.resize(layers + (draft ? 1 : 0));
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_stream_source(out.kv[j], owned(ss, j), g, upto, true, error)) return false;
+    return !draft || conversation_kv_stream_source(out.kv.back(), *draft, g, upto, false, error);
+}
+
+bool conversation_stream_prepare(const SavedConversation& image, const std::vector<std::array<uint64_t, 5>>& bytes,
+                                 const SessionState& ss, const ModelGeometry& g, const QsaState* draft,
+                                 std::vector<ConversationKvTarget>& targets, std::string& error) {
+    // conversation_snapshot_validate's checks, with the K/V judged by its shapes and byte counts
+    if (!image.live.stage_parts.empty() || !image.stage_images.empty())
+        return fail(error, "a layer split's image streamed into a single session");
+    if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
+    if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
+        return fail(error, "snapshot from another session layer range");
+    const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
+    if (!view_validate(view, ss, g, error) || !conversation_checkpoint_validate(image.live, ss, g, error)) return false;
+    const size_t layers = owned_qsa(ss);
+    if (image.kv.size() != layers + (draft ? 1 : 0) || bytes.size() != image.kv.size())
+        return fail(error, "invalid K/V layer count");
+    const int64_t upto = (int64_t) image.live.ids.size();
+    targets.assign(image.kv.size(), {});
+    for (size_t j = 0; j < image.kv.size(); ++j) {
+        const bool index = j < layers;
+        if (!conversation_kv_stream_target(targets[j], index ? owned(ss, j) : *draft, g, upto, index, error)) return false;
+        const ConversationKv& a = image.kv[j];
+        const ConversationKv& b = targets[j].shape;
+        if (a.format != b.format || a.cells != b.cells || a.heads != b.heads || a.head_dim != b.head_dim ||
+            a.page_size != b.page_size || a.pooled_rows != b.pooled_rows || a.idx_dim != b.idx_dim)
+            return fail(error, "incompatible K/V geometry");
+        if (bytes[j] != targets[j].bytes) return fail(error, "invalid K/V payload size");
+    }
+    return sync(error);
+}
+
+bool conversation_stream_finish(const SavedConversation& image, SessionState& ss, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error) {
+    if (!sync(error)) return false;
+    const int64_t upto = (int64_t) image.live.ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j)
+        if (!conversation_kv_stream_settle(owned(ss, j), g, upto, error)) return false;
+    if (draft && !conversation_kv_stream_settle(*draft, g, upto, error)) return false;
+    return conversation_checkpoint_restore(image.live, ss, g, error);
+}
+
 // the draft layer's K/V included (the stage that owns the draft head, or no layer split)
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                  const QsaState& draft, size_t& bytes, std::string& error) {

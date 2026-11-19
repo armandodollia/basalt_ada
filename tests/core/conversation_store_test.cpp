@@ -4,13 +4,19 @@
 // or the identity differs, written again a turn on with only its new state, stored as of its last checkpoint when its
 // live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
 // written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
+// Direct parking (--conversation-cache-disk-direct): an image written through K/V readers and a small staging buffer
+// gives the files put() gives and reads back the same both ways, a streamed read hands every K/V byte to its sink once
+// the sink accepted the image (and none when it refused), and a failing reader leaves nothing indexed.
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <map>
+#include <mutex>
 #include <cstring>
 #include <random>
 #include <string>
@@ -227,6 +233,186 @@ void compressed_rows(const std::string& dir) {
     SavedConversation got2;
     CHECK(st.load(m, got2, err));
     check_at(got2, 5000, src.checkpoints[1]);
+}
+
+// A SavedConversation as a ConversationStream: its checkpoints referred to, each K/V layer read through a reader
+// (no in-place view: every byte goes through the staging buffer, as from VRAM)
+ConversationStream stream_of(const SavedConversation& s, bool* fail_reads = nullptr) {
+    ConversationStream cs;
+    cs.geometry = s.geometry;
+    cs.layer_lo = s.layer_lo;
+    cs.layer_hi = s.layer_hi;
+    cs.cvec = s.cvec;
+    cs.ids = s.live.ids;
+    cs.imgs = s.live.imgs;
+    cs.live = &s.live;
+    for (const auto& c : s.checkpoints) cs.checkpoints.push_back(&c);
+    for (const auto& k : s.kv) {
+        ConversationKvSource src;
+        src.shape.format = k.format; src.shape.cells = k.cells; src.shape.heads = k.heads; src.shape.head_dim = k.head_dim;
+        src.shape.page_size = k.page_size; src.shape.pooled_rows = k.pooled_rows; src.shape.idx_dim = k.idx_dim;
+        const ConversationBuffer* b[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (int i = 0; i < 5; ++i) src.bytes[(size_t) i] = b[i]->size();
+        const ConversationKv* kp = &k;
+        src.read = [kp, fail_reads](int part, uint64_t off, uint8_t* dst, uint64_t n) {
+            if (fail_reads && *fail_reads) return false;
+            const ConversationBuffer* b[5] = {&kp->k, &kp->v, &kp->k_scale, &kp->v_scale, &kp->pooled};
+            return b[part]->read(dst, off, n);
+        };
+        cs.kv.push_back(std::move(src));
+    }
+    return cs;
+}
+
+// A sink that rebuilds the K/V in host buffers (what a session's pools receive)
+struct BufferSink {
+    std::vector<std::array<ConversationBuffer, 5>> bufs;
+    std::mutex mu;
+    bool refuse = false;
+    size_t writes = 0;
+    ConversationKvSink sink() {
+        ConversationKvSink s;
+        s.prepare = [this](const SavedConversation& meta, const std::vector<std::array<uint64_t, 5>>& bytes, std::string& e) {
+            if (refuse) { e = "refused by the test"; return false; }
+            if (bytes.size() != meta.kv.size()) { e = "layer count"; return false; }
+            bufs.assign(bytes.size(), {});
+            for (size_t i = 0; i < bytes.size(); ++i)
+                for (size_t b = 0; b < 5; ++b) bufs[i][b].resize(bytes[i][b], 0xEE);
+            return true;
+        };
+        s.write = [this](size_t layer, int part, uint64_t off, const uint8_t* p, uint64_t n) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++writes;
+            if (layer >= bufs.size() || part < 0 || part >= 5) return false;
+            ConversationBuffer& d = bufs[layer][(size_t) part];
+            if (off > d.size() || n > d.size() - off) return false;
+            return d.visit(off, n, [&](uint8_t* q, size_t c, size_t at) { std::memcpy(q, p + (at - off), c); return true; });
+        };
+        return s;
+    }
+    // the streamed bytes moved into `got`'s K/V, so check_cut can judge them
+    void into(SavedConversation& got) {
+        for (size_t i = 0; i < got.kv.size() && i < bufs.size(); ++i) {
+            ConversationBuffer* to[5] = {&got.kv[i].k, &got.kv[i].v, &got.kv[i].k_scale, &got.kv[i].v_scale, &got.kv[i].pooled};
+            for (size_t b = 0; b < 5; ++b) *to[b] = std::move(bufs[i][b]);
+        }
+    }
+};
+
+// all the files of a directory, by name, with their bytes
+std::map<std::string, std::vector<uint8_t>> dir_files(const std::string& dir) {
+    std::map<std::string, std::vector<uint8_t>> out;
+    std::vector<basalt::platform::DirFile> files;
+    if (!basalt::platform::list_files(dir, files)) return out;
+    for (const auto& f : files) {
+        std::vector<uint8_t> b((size_t) f.bytes);
+        const int fd = basalt::platform::open_fd_utf8(dir + "/" + f.name);
+        if (fd >= 0 && !b.empty()) basalt::platform::pread_all(fd, b.data(), b.size(), 0);
+        basalt::platform::close_fd(fd);
+        out[f.name] = std::move(b);
+    }
+    return out;
+}
+
+void direct_stream(const std::string& dir) {
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 13 + 1);
+    SavedConversation src = image(ids, {2048, 4096, 5000});
+    src.checkpoints[0].source = ConversationCheckpoint::kRoot;
+    const uint64_t id = 43;
+    const std::string dq = dir + "-queued", dd = dir + "-direct";
+    std::string err;
+    {   // the same conversation through put() and through write_direct (1 MiB chunks): the same files, byte for byte
+        ConversationStore a;
+        a.set_row_cells(4);
+        CHECK(a.open(dq, id, 1ull << 30, err));
+        SavedConversation copy = src;
+        CHECK(a.put(std::move(copy), 1ull << 30));
+        a.flush();
+        ConversationStore b;
+        b.set_row_cells(4);
+        CHECK(b.open(dd, id, 1ull << 30, err));
+        CHECK(!b.write_direct(stream_of(src), (1ull << 20) + 4096, err));   // not whole MiB: refused
+        CHECK(b.write_direct(stream_of(src), 1ull << 20, err));
+        CHECK(b.stats().written == 1 && b.stats().files == 1);
+        CHECK(b.holds(src.live.ids, src.live.imgs, src.cvec));
+        const auto fa = dir_files(dq), fb = dir_files(dd);
+        CHECK(!fa.empty() && fa == fb);
+    }
+    {   // a restart; both kinds of read, at the live end and at a checkpoint
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(st.open(dd, id, 1ull << 30, err));
+        std::vector<int32_t> p = ids;
+        p.push_back(1);
+        auto m = st.best(p.data(), p.size(), {}, true);
+        CHECK(m.tokens == 10000 && !st.queued(m));
+        CHECK(st.load_bytes(m, false) < st.load_bytes(m, true));
+        SavedConversation got;
+        CHECK(st.load(m, got, err));
+        check_cut(got, src, 10000, src.live);
+        BufferSink bs;
+        ConversationKvSink sink = bs.sink();
+        SavedConversation shapes;
+        bool wrote = false;
+        CHECK(st.load_direct(m, shapes, sink, wrote, err));
+        CHECK(wrote && bs.writes > 0);
+        for (const auto& k : shapes.kv) CHECK(k.k.empty() && k.v.empty() && k.pooled.empty());   // the sink has them
+        bs.into(shapes);
+        check_cut(shapes, src, 10000, src.live);
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 4500);
+        q.push_back(-5);
+        auto m2 = st.best(q.data(), q.size(), {}, true);
+        CHECK(m2.tokens == 4096);
+        BufferSink bs2;
+        ConversationKvSink sink2 = bs2.sink();
+        SavedConversation cut;
+        CHECK(st.load_direct(m2, cut, sink2, wrote, err) && wrote);
+        bs2.into(cut);
+        check_cut(cut, src, 4096, src.checkpoints[1]);
+        // a sink that refuses: nothing written to it, the files stay
+        BufferSink no;
+        no.refuse = true;
+        ConversationKvSink sink3 = no.sink();
+        SavedConversation x;
+        CHECK(!st.load_direct(m, x, sink3, wrote, err) && !wrote && no.writes == 0);
+        CHECK(st.stats().files == 1);
+    }
+    {   // put()'s files read by a streamed read; a queued image is never streamed
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(st.open(dq, id, 1ull << 30, err));
+        std::vector<int32_t> p(ids.begin(), ids.begin() + 9500);
+        p.push_back(-5);
+        auto m = st.best(p.data(), p.size(), {}, true);
+        CHECK(m.tokens == 5000);
+        BufferSink bs;
+        ConversationKvSink sink = bs.sink();
+        SavedConversation got;
+        bool wrote = false;
+        CHECK(st.load_direct(m, got, sink, wrote, err));
+        bs.into(got);
+        check_cut(got, src, 5000, src.checkpoints[2]);
+    }
+    {   // a reader that fails: not written, nothing indexed, no file left behind
+        const std::string df = dir + "-fail";
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(st.open(df, id, 1ull << 30, err));
+        bool fail = true;
+        CHECK(!st.write_direct(stream_of(src, &fail), 8ull << 20, err));
+        CHECK(st.stats().files == 0);
+        CHECK(!st.holds(src.live.ids, src.live.imgs, src.cvec));
+        std::vector<int32_t> p = ids;
+        p.push_back(1);
+        CHECK(st.best(p.data(), p.size(), {}, true).tokens == 0);
+        fail = false;
+        CHECK(st.write_direct(stream_of(src, &fail), 8ull << 20, err));   // then it works
+        CHECK(st.stats().files == 1);
+        remove_dir(df);
+    }
+    remove_dir(dq);
+    remove_dir(dd);
 }
 
 int main() {
@@ -522,6 +708,7 @@ int main() {
         CHECK(same_state(got.live, sb.checkpoints[1]) && same_state(got.checkpoints[0], sa.checkpoints[0]));
         remove_dir(d3);
     }
+    direct_stream(dir);
     {
         const std::string dir2 = dir + "-rows";
         compressed_rows(dir2);

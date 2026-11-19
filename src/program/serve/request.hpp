@@ -76,6 +76,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool disk_direct{};   ///< on_disk is read after the park, straight into the session (restore_direct)
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -166,6 +167,9 @@ protected:
     virtual void validate_incoming() {}
     virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
+    /// The disk tier's match read straight into the session (Runtime::disk_direct); on success `incoming` holds the
+    /// image without its K/V (already in the session), else the request reads its prompt from the start.
+    virtual Flow restore_direct() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }

@@ -434,6 +434,12 @@ private:
     bool pump(bool may_start);
     bool pipe_drain();
     size_t spill_to_disk(bool at_exit, size_t limit) override;
+    bool disk_direct() const override { return o.conversation_cache_disk_direct && disk.enabled() && stages.empty(); }
+    /// One conversation of session `s` to the disk tier straight from the session: 1 written, 0 not (logged),
+    /// -1 when the draft ring's own window could not be read back (`e` says why).  With `give_way`, the write stops
+    /// (nothing indexed) as soon as a request line is waiting.
+    int write_direct(const basalt::core::SessionState& s, const basalt::core::ConversationView& view, std::string& e,
+                     bool give_way = false);
     int64_t disk_min_tokens() const override { return 8192; }
     bool probe_adapt(const std::string& cmd, std::string& e);
     int init_prompt();

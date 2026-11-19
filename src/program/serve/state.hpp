@@ -135,6 +135,9 @@ public:
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
+    /// --conversation-cache-disk-direct for this engine: conversations go to the disk tier and come back from it
+    /// straight from and into the session (no whole image in RAM); a model without that support keeps the image path
+    virtual bool disk_direct() const { return false; }
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     basalt::program::CommonOptions& o;
@@ -328,6 +331,8 @@ public:
     bool halted();
     bool batch_on();
     bool try_next_line(std::string& out);
+    /// Whether a line is waiting (not taken): what a write between requests gives way to.
+    bool line_waiting();
 };
 
 }  // namespace basalt::program::serve

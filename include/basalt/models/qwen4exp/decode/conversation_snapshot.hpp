@@ -2,6 +2,7 @@
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 
@@ -35,6 +36,28 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 // fingerprints the authoritative payload only. Never changes model state.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error);
+
+// Streaming a K/V layer between the session and the disk tier without a host image of it
+// (--conversation-cache-disk-direct).  A source reads the bytes a save of `upto` cells would copy, at the offsets the
+// image would hold them; the caller has synchronized the device and leaves the session unchanged while it reads.
+bool conversation_kv_stream_source(ConversationKvSource& out, const QsaState& state, const ModelGeometry& g,
+                                   int64_t upto, bool include_index, std::string& error);
+/// Where a streamed restore of `upto` cells writes: the pools (and their CPU views), the byte counts and the shape an
+/// image of them has, the device they belong to.
+struct ConversationKvTarget {
+    ConversationKv shape;
+    std::array<void*, 5> at{};
+    std::array<uint8_t*, 5> host{};
+    std::array<uint64_t, 5> bytes{};
+    int device = 0;
+};
+bool conversation_kv_stream_target(ConversationKvTarget& out, const QsaState& state, const ModelGeometry& g,
+                                   int64_t upto, bool include_index, std::string& error);
+/// Bytes [offset, offset + n) of buffer `part` into the target; any thread (it binds the target's device).
+bool conversation_kv_stream_write(const ConversationKvTarget& target, int part, uint64_t offset, const uint8_t* src,
+                                  uint64_t n);
+/// After every byte of a layer is written: its VRAM copies refill from the pools (what a restore ends with).
+bool conversation_kv_stream_settle(const QsaState& state, const ModelGeometry& g, int64_t upto, std::string& error);
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
@@ -109,5 +132,21 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
                                     const ModelGeometry& g, const QsaState* draft, std::string& error);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+
+// A whole session's conversation streamed to and from the disk tier (--conversation-cache-disk-direct).
+// stream_save: `out` refers to the view's checkpoints and to `live` (the running state, captured here) and reads each
+// K/V layer (the draft layer's last when `draft`) from the session in place; the session and the checkpoints must
+// stay unchanged until the store has written it.
+bool conversation_stream_save(ConversationStream& out, ConversationCheckpoint& live, const ConversationView& view,
+                              const SessionState& session, const ModelGeometry& g, const QsaState* draft,
+                              std::string& error);
+// stream_prepare: whether `image` (states read, K/V shapes only) with these K/V byte counts fits this session, as
+// conversation_snapshot_validate decides for a whole image; `targets` gets where each layer goes.  Nothing is written.
+bool conversation_stream_prepare(const SavedConversation& image, const std::vector<std::array<uint64_t, 5>>& bytes,
+                                 const SessionState& session, const ModelGeometry& g, const QsaState* draft,
+                                 std::vector<ConversationKvTarget>& targets, std::string& error);
+// stream_finish: once every K/V byte is in: the VRAM copies settle and the running state goes back.
+bool conversation_stream_finish(const SavedConversation& image, SessionState& session, const ModelGeometry& g,
+                                const QsaState* draft, std::string& error);
 
 } // namespace basalt::core
