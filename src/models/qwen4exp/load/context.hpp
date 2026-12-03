@@ -11,6 +11,7 @@ namespace basalt::models::qwen4exp::generate {
 struct Context {
     const loop::Checkpoint* loop_checkpoint = nullptr;
     const loop::Adapter* loop_weights = nullptr;
+    const basalt::core::ModelGeometry* session_geometry = nullptr;
     // The start's one pass: the phases decide and allocate, and queue every byte they place in `reads`; the last of them
     // (prompt_split) places the plan, then runs `after` in order: what needs the bytes landed (checks, forms made from them).
     basalt::core::LoadPlan* reads = nullptr;

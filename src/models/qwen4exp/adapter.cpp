@@ -54,6 +54,7 @@ public:
     }
     // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
     int planned_spec(const program::CommonOptions& o) const override {
+        if (!static_cast<const Options&>(o).loop_adapter.empty()) return 0;
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         core::ModelFile file;
         std::string err;

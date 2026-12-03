@@ -9,5 +9,8 @@ namespace basalt::program::serve {
 /// Serves until QUIT or stdin closes; returns the process exit code.
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started);
+int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
+                const basalt::model::ModelDesc& desc,
+                std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions, uint64_t cache_identity);
 
 }  // namespace basalt::program::serve

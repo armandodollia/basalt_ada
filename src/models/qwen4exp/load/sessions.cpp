@@ -178,7 +178,7 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     constexpr int64_t kKvElasticFloor = 32768, kKvElasticFloorBatch = 4096;
     const int64_t kv_base = o.batch > 0 ? kKvElasticFloorBatch : kKvElasticFloor;
-    const int64_t kv_floor = o.serve && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic &&
+    const int64_t kv_floor = o.serve && !context.loop_checkpoint && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
@@ -186,10 +186,10 @@ int sessions(Context& context) {
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     loop::Adapter loop_weights;
+    auto session_geometry = g;
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        auto session_geometry = g;
         if (const auto* checkpoint = context.loop_checkpoint) {
             if (checkpoint->core_start < 2 || checkpoint->core_start % g.qsa_interval != 0 ||
                 checkpoint->core_end % g.qsa_interval != 0 || g.n_layers % g.qsa_interval != 0)
@@ -218,7 +218,7 @@ int sessions(Context& context) {
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
         // the verifier reads it (--serve zeroes it per request when nothing is reused)
-        basalt::core::session_zero(ss, g, nullptr, main_cs);
+        basalt::core::session_zero(ss, session_geometry, nullptr, main_cs);
         if (cudaDeviceSynchronize() != cudaSuccess) {
             basalt::log::error("basalt generate", "zeroing the session state failed");
             return 1;
@@ -403,7 +403,7 @@ int sessions(Context& context) {
     const int64_t n_vocab = wo->ne1;
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
-    if (o.serve && o.grammar) {
+    if (o.serve && o.grammar && !context.loop_checkpoint) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
         basalt::program::grammar::PackVocab pv;
@@ -455,6 +455,7 @@ int sessions(Context& context) {
 
 
     context.stages = &stages;
+    context.session_geometry = &session_geometry;
     context.last_st = &last_st;
     context.stage_of = stage_of;
     context.profile_all = &profile_all;

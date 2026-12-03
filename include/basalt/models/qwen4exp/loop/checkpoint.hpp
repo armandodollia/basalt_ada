@@ -25,6 +25,7 @@ struct Tensor {
 
 struct Checkpoint {
     std::string path;
+    std::string config_path;
     int core_start = 0;
     int core_end = 0;
     int coda_layers = 0;

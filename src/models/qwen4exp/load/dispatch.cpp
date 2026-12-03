@@ -120,7 +120,8 @@ int dispatch(Context& context) {
         if (o.batch > 1) levers += ", fewer --parallel slots";
         basalt::program::warn_spill(tier_spill, levers);
     };
-    if (!o.serve) report_expert_tiers();
+    if (!o.serve || context.loop_checkpoint) report_expert_tiers();
+    if (context.loop_checkpoint) return looped_generation(context);
     if (o.serve) {
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
@@ -197,7 +198,6 @@ int dispatch(Context& context) {
     }
 
 
-    if (context.loop_checkpoint) return looped_generation(context);
     return prefill(context);
 }
 

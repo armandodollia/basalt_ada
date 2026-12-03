@@ -80,6 +80,10 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& checkpoint, con
 /// The bytes of one checkpoint of this session's carve: what its host parts add up to, and the size of the device buffer
 /// a deferred save snapshots into.
 size_t conversation_checkpoint_bytes(const SessionState& session, const ModelGeometry& g);
+bool conversation_running_regions(const SessionState& session, const ModelGeometry& g, int64_t positions,
+                                  std::vector<DeviceRegion>& regions, std::string& error);
+bool conversation_running_resume(SessionState& session, const ModelGeometry& g, int64_t positions,
+                                 void* stream, std::string& error);
 /// The same save with the host copy off the caller's critical path (basalt/core/checkpoint_transfer.hpp): the checkpoint's
 /// bytes are valid only once the deferral has finished.  Without a deferral buffer it is a plain save.
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& checkpoint,

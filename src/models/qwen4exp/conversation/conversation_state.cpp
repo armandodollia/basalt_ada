@@ -152,22 +152,27 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 }
 
 namespace {
-// The running state as the checkpoint's five byte parts, each a packed list of this session's device regions.
-template <class P, class C>
-std::vector<Segment<P>> state_segments(C& c, const SessionState& ss, const ConversationStateSizes& z) {
-    std::vector<Segment<P>> v(5);
-    v[0] = {c.state_a.data(), {{ss.gdn_state, z.gdn}}};
-    v[1] = {c.state_b.data(), {{ss.ple_hist, ss.ple_hist ? z.ple : 0}}};
-    v[2].host = c.state_c.data();
-    v[3].host = c.state_d.data();
-    v[4].host = c.state_e.data();
+std::array<std::vector<DeviceRegion>, 5> state_regions(const SessionState& ss, const ConversationStateSizes& z) {
+    std::array<std::vector<DeviceRegion>, 5> v;
+    v[0].push_back({ss.gdn_state, z.gdn});
+    v[1].push_back({ss.ple_hist, ss.ple_hist ? z.ple : 0});
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
         const auto& st = owned(ss, j);
-        v[2].regions.push_back({st.idx_tail, z.tail});
-        v[3].regions.push_back({st.idx_dead, z.dead});
-        v[4].regions.push_back({st.idx_block_pos, z.block_pos});
+        v[2].push_back({st.idx_tail, z.tail});
+        v[3].push_back({st.idx_dead, z.dead});
+        v[4].push_back({st.idx_block_pos, z.block_pos});
     }
     return v;
+}
+
+template <class P, class C>
+std::vector<Segment<P>> state_segments(C& c, const SessionState& ss, const ConversationStateSizes& z) {
+    auto regions = state_regions(ss, z);
+    const std::array<P*, 5> host{c.state_a.data(), c.state_b.data(), c.state_c.data(), c.state_d.data(), c.state_e.data()};
+    std::vector<Segment<P>> segments;
+    for (size_t part = 0; part < regions.size(); ++part)
+        segments.push_back({host[part], std::move(regions[part])});
+    return segments;
 }
 
 void size_parts(ConversationCheckpoint& c, const SessionState& ss, const ConversationStateSizes& z) {
@@ -183,6 +188,16 @@ size_t conversation_checkpoint_bytes(const SessionState& ss, const ModelGeometry
     if (!conversation_session_sizes(g, ss, z, error)) return 0;
     const size_t layers = owned_qsa(ss);
     return z.gdn + (ss.ple_hist ? z.ple : 0) + layers * (z.tail + z.dead + z.block_pos);
+}
+
+bool conversation_running_regions(const SessionState& ss, const ModelGeometry& g, int64_t positions,
+                                  std::vector<DeviceRegion>& regions, std::string& error) {
+    ConversationStateSizes z;
+    if (!checkpoint_targets(ss, g, positions, z, error)) return false;
+    regions.clear();
+    for (const auto& part : state_regions(ss, z))
+        regions.insert(regions.end(), part.begin(), part.end());
+    return true;
 }
 
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,
@@ -229,28 +244,42 @@ bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const Sessio
     return true;
 }
 
-bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
-                                     const ModelGeometry& g, std::string& error) {
-    if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+bool conversation_running_resume(SessionState& ss, const ModelGeometry& g, int64_t positions,
+                                 void* stream, std::string& error) {
     ConversationStateSizes z;
-    if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error)) return false;
-    if (!c.ids.empty()) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
-        const size_t row = c.ids.size() / basalt::kernels::qsa_real_shapes().idx_block;
+    if (!checkpoint_targets(ss, g, positions, z, error)) return false;
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (positions > 0) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
+        const size_t row = positions / basalt::kernels::qsa_real_shapes().idx_block;
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
             const auto& st = owned(ss, j);
             if (!z.dead) continue;
             if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * g.idx_key_dim, st.idx_dead, z.dead,
-                                                    cudaMemcpyDeviceToDevice, nullptr); status != cudaSuccess) {
+                                                    cudaMemcpyDeviceToDevice, cs); status != cudaSuccess) {
                 error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
                 return false;
             }
         }
     }
+    if (!cs) return sync(error);
+    if (const auto status = cudaStreamSynchronize(cs); status != cudaSuccess) {
+        error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
+        return false;
+    }
+    return true;
+}
+
+bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
+                                     const ModelGeometry& g, std::string& error) {
+    if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error) ||
+        !conversation_running_resume(ss, g, c.ids.size(), nullptr, error)) return false;
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
-    return sync(error);
+    return true;
 }
 
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,

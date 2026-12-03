@@ -41,9 +41,11 @@ struct Block {
 
 class SessionRuntime final : public Runtime {
 public:
-    SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
-        : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
-          sessions_(std::move(started.sessions)) {}
+    SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error,
+                   const basalt::model::ModelDesc& desc,
+                   std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions, uint64_t cache_identity)
+        : Runtime(options, file, error, desc.n_vocab, vocab_), desc_(desc), sessions_(std::move(sessions)),
+          cache_identity_(cache_identity) {}
 
     int init_before_input() override {
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
@@ -61,10 +63,10 @@ public:
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
-            std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+            std::string text = "basalt conversation state " + desc_.arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
             const uint64_t identity = basalt::core::conversation_store_hash_file(
-                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), cache_identity_));
             std::string de;
             if (o.prompt_cache <= 0) {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
@@ -356,7 +358,7 @@ public:
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     void set_active(int slot) { active_ = slot; }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) { slot_sampling_[(size_t) slot] = sp; }
-    const basalt::model::ModelDesc& desc() const { return model_.desc(); }
+    const basalt::model::ModelDesc& desc() const { return desc_; }
     /// The draft windows' policy (basalt/spec/draft_policy.hpp): learns this machine's round times and the drafter's
     /// acceptance across requests.
     std::optional<basalt::spec::DraftPolicy> policy, bpolicy;
@@ -384,8 +386,9 @@ private:
     }
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
-    basalt::model::LoadedModel& model_;
+    const basalt::model::ModelDesc& desc_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
+    uint64_t cache_identity_;
     std::vector<basalt::kernels::SamplerParams> slot_sampling_;
     int active_ = 0;
 };
@@ -1063,8 +1066,14 @@ void SessionRuntime::enc_command(const std::string& cmd) {
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
+    return run_session(o, file, adapter, started.model->desc(), std::move(started.sessions), 1);
+}
+
+int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
+                const basalt::model::ModelDesc& desc,
+                std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions, uint64_t cache_identity) {
     std::string err;
-    SessionRuntime runtime(o, file, err, started);
+    SessionRuntime runtime(o, file, err, desc, std::move(sessions), cache_identity);
     runtime.pre_ = adapter.pretokenizer();
     return runtime.execute();
 }

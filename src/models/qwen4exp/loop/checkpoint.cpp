@@ -34,8 +34,7 @@ bool is_string(const Json* value, std::string_view expected) {
     return value && value->is_string() && value->s == expected;
 }
 
-bool read_loop_config(const std::string& path, Json& config, std::string& err) {
-    const FileRange sidecar(path.substr(0, path.size() - kCheckpointExtension.size()) + ".json");
+bool read_loop_config(const FileRange& sidecar, Json& config, std::string& err) {
     const uint64_t size = sidecar.size();
     if (size == 0 || size > kMaxConfigBytes) {
         err = "missing or invalid adapter sidecar: " + sidecar.path;
@@ -143,8 +142,9 @@ bool read_checkpoint(const std::string& path, int passes, Checkpoint& checkpoint
         err = "expected a .safetensors checkpoint";
         return false;
     }
+    const std::string config_path = path.substr(0, path.size() - kCheckpointExtension.size()) + ".json";
     Json config;
-    if (!read_loop_config(path, config, err)) return false;
+    if (!read_loop_config(FileRange(config_path), config, err)) return false;
     const Json* loop = config.get("loop_config");
     if (!is_integer(config.get("version"), 3, 3) || !is_string(config.get("arch"), "qwen4_exp") ||
         !loop || !is_string(loop->get("mode"), "gated_workspace")) {
@@ -176,6 +176,7 @@ bool read_checkpoint(const std::string& path, int passes, Checkpoint& checkpoint
 
     Checkpoint result;
     result.path = path;
+    result.config_path = config_path;
     result.core_start = static_cast<int>(first->u);
     result.core_end = static_cast<int>(end->u);
     result.coda_layers = static_cast<int>(coda->u);

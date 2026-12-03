@@ -15,11 +15,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (o.loop_passes_given && o.loop_adapter.empty())
         return fatal_start_error(std::string(loop::kLoopPassesOption) + " requires " + loop::kLoopAdapterOption);
     if (!o.loop_adapter.empty()) {
-        if (chosen_cards.size() != 1 || o.serve || o.no_pool || o.gpu_stages || o.stage_timing || o.graph_only ||
+        if (chosen_cards.size() != 1 || o.no_pool || o.gpu_stages || o.stage_timing || o.graph_only ||
             o.gpu_only_full || !o.layer_split.empty() || o.batch > 0 || o.spec > 1 ||
             (o.prefill_given && o.prefill_chunk > 0)) {
-            return fatal_start_error("the loop adapter currently requires single-GPU CLI generation without batched prefill or drafting");
+            return fatal_start_error("the loop adapter requires one GPU and one session without batched prefill or drafting");
         }
+        if (o.serve && (o.vision || o.vram_elastic || o.conversation_cache_disk_direct))
+            return fatal_start_error("loop adapter serving supports text with a fixed expert cache and buffered parking");
         std::string loop_error;
         if (!loop::read_checkpoint(o.loop_adapter, o.loop_passes, loop_checkpoint, loop_error))
             return fatal_start_error(loop_error);
