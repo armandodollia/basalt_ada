@@ -14,6 +14,7 @@
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/loop/adapter.hpp"
 #include "basalt/core/weights.hpp"
 
 #include <cstdint>
@@ -81,6 +82,10 @@ public:
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
+    void set_loop(const loop::Checkpoint& checkpoint, const loop::Adapter& adapter) {
+        loop_checkpoint_ = &checkpoint;
+        loop_adapter_ = &adapter;
+    }
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
@@ -214,6 +219,8 @@ private:
     bool drain_pipeline(std::string& err);
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
+    const loop::Checkpoint* loop_checkpoint_ = nullptr;
+    const loop::Adapter* loop_adapter_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     Prefill* next_ = nullptr;

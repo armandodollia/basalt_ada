@@ -43,6 +43,8 @@ struct Prefill::Run {
     core::SessionState& ss = *m.ss;
     const Clock::time_point t_start = Clock::now();
     const int64_t LB = owner.stage_lb_, LE = owner.stage_le_;
+    const std::vector<loop::Visit> loop_order = owner.loop_checkpoint_
+        ? loop::visits(static_cast<int>(g.n_layers), *owner.loop_checkpoint_) : std::vector<loop::Visit>{};
     // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
     const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
@@ -76,6 +78,7 @@ struct Prefill::Run::Chunk {
     bool ple_layer(int64_t l);
     bool start_stream();
     bool layer(int64_t l);
+    bool loop_layer(const loop::Visit& visit);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -120,11 +123,12 @@ struct Prefill::Run::Chunk {
     const int64_t T, p0;
     bool ple_pending = ple_on;
     int64_t qsa_index = 0, gdn_index = 0;
+    loop::Layer adapter;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = run.loop_order.empty() && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
     // the peer takes the rows of a chunk only up to its buffers' size; a streamed chunk only up
     // to T_fp4, and then on the FP4 kernels (PeerPrefill::T_fp4)
     PeerPrefill* const ppc =
@@ -153,7 +157,7 @@ struct Prefill::Run::Chunk {
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const int ahead_n = run.loop_order.empty() && !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed

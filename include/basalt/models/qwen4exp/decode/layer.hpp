@@ -424,6 +424,9 @@ uint64_t doorbell_init(const ModelGeometry& g, int64_t k, Doorbell& db);
 void doorbell_free(Doorbell& db);
 /// Zeroes `h_seq` (and `h_flag`), so a caller can wait for it to become `expected` from a known state.
 void doorbell_reset(const Doorbell& db);
+bool doorbell_poll(const Doorbell& db, uint32_t expected, void* after_layer,
+                   bool* rang_early, std::string& err);
+void doorbell_release(const Doorbell& db, uint32_t sequence);
 
 // ================================ ONE WHOLE BLOCK ================================
 
@@ -601,10 +604,10 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0, const loop::Layer& adapter = {});
+                     int stage_prefix = 0, const loop::Layer& adapter = {}, bool input_materialized = false);
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,
-                      std::string& err);
+                      std::string& err, bool materialize_output = false);
 
 }  // namespace basalt::core

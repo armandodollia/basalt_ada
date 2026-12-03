@@ -196,7 +196,8 @@ int sessions(Context& context) {
                 return fatal_start_error("the loop adapter core must follow PLE and align with the attention interval");
             session_geometry.n_layers += checkpoint->memory.extra_gdn_layers + checkpoint->memory.extra_qsa_layers;
             if (checkpoint->passes > 1) {
-                if (!loop_weights.load(*checkpoint, g, err)) return fatal_start_error(err);
+                if (!loop_weights.load(*checkpoint, g, err) ||
+                    !loop_weights.reserve_rows(o.prefill_chunk, err)) return fatal_start_error(err);
                 context.loop_weights = &loop_weights;
             }
         }

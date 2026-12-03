@@ -21,11 +21,19 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    adapter.add_rows(loop::Target::GdnQkv, m.mixed, m.qkv, T, m.cs);
+    adapter.add_rows(loop::Target::GdnZ, m.mixed, m.z, T, m.cs);
+    adapter.add_rows(loop::Target::GdnAlpha, m.mixed, m.ab, T, m.cs, 2 * HV);
+    adapter.add_rows(loop::Target::GdnBeta, m.mixed, m.ab + HV, T, m.cs, 2 * HV);
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, m.cs);
     // the conv input is dead after the conv: the recurrence's scratch
-    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs);
+    // The norm runs after the recurrence has finished reading the convolution rows.
+    float* normed = adapter.adapter ? m.hbuf : nullptr;
+    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs,
+                   kernels::GdnGate::Sigmoid, normed);
     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+    adapter.add_rows(loop::Target::GdnOut, normed, m.bo, T, m.cs);
     ++gdn_index;
     return true;
 }

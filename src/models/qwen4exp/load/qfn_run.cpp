@@ -16,9 +16,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         return fatal_start_error(std::string(loop::kLoopPassesOption) + " requires " + loop::kLoopAdapterOption);
     if (!o.loop_adapter.empty()) {
         if (chosen_cards.size() != 1 || o.no_pool || o.gpu_stages || o.stage_timing || o.graph_only ||
-            o.gpu_only_full || !o.layer_split.empty() || o.batch > 0 || o.spec > 1 ||
-            (o.prefill_given && o.prefill_chunk > 0)) {
-            return fatal_start_error("the loop adapter requires one GPU and one session without batched prefill or drafting");
+            o.gpu_only_full || !o.layer_split.empty() || o.batch > 0 || o.spec > 1) {
+            return fatal_start_error("the loop adapter requires one GPU and one session without drafting");
         }
         if (o.serve && (o.vision || o.vram_elastic || o.conversation_cache_disk_direct))
             return fatal_start_error("loop adapter serving supports text with a fixed expert cache and buffered parking");
@@ -29,7 +28,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         o.spec = 0;
         o.spec_given = true;
         o.suffix_draft = 0;
-        o.prefill_chunk = 0;
+        constexpr int64_t kLoopPrefillRows = 512;
+        constexpr int64_t kLoopPrefillMax = 2048;
+        if (o.prefill_auto || (!o.prefill_given && o.serve)) o.prefill_chunk = kLoopPrefillRows;
+        else if (!o.prefill_given) o.prefill_chunk = 0;
+        else if (o.prefill_chunk < 0 || o.prefill_chunk > kLoopPrefillMax)
+            return fatal_start_error("the loop adapter's --prefill requires 0 through " + std::to_string(kLoopPrefillMax) + " rows");
+        o.prefill_auto = o.prefill_auto_fit = false;
         o.prefill_given = true;
         if (o.expert_cache == 0) o.expert_profile.clear();
         o.mmap_experts = true;

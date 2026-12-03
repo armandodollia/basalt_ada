@@ -772,44 +772,16 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const auto t_launch = std::chrono::steady_clock::now();
 
-        // ---- poll for the ring.  **THE DRIVER CALL IS NOW A FALLBACK, NOT THE MECHANISM.**
         const uint32_t want = ++expected;
-        bool rang = false;
         bool mid_graph = false;
-        // VOLATILE, because the device writes this through mapped pinned memory and a cached host line would
-        // never see it.  Read through a volatile pointer so the compiler re-issues the load every iteration -
-        // otherwise this whole spin collapses into `while (true) { }`.
-        volatile uint32_t* const seq = s.db->h_seq;
-        for (;;) {
-            // **THE PER-ITERATION DRIVER CALL IS REQUIRED.**  Throttling it, with or without
-            // `__threadfence_system()` in the ring kernel and a volatile read here, breaks the protocol.
-            // The call is not merely flushing submission and it is not a missing fence either: the device's
-            // write to mapped pinned memory becomes host-visible only when the driver is entered.  The fence and the volatile read are kept because they are correct and cost nothing -
-            // without them the ring's ordering against `x_f`/`ids`/`weights` is unstated - but they do not
-            // remove the need for the call, and nothing here should be read as claiming they do.
-            const cudaError_t q = cudaEventQuery(probe);
-            if (!rang && *seq >= want) {
-                rang = true;
-                mid_graph = (q != cudaSuccess);
-            }
-            if (q == cudaSuccess) break;                 // the graph has ended
-            if (q != cudaErrorNotReady) {
-                err = "session_loop: query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
-                return false;
-            }
-            if (rang) break;                             // rung, and the graph is still running: the overlap
-            basalt::platform::cpu_relax();
+        if (!doorbell_poll(*s.db, want, probe, &mid_graph, err)) {
+            err = "session_loop: layer " + std::to_string(l) + ": " + err;
+            return false;
         }
         if (mid_graph) ++gr.rings_mid_graph;
         // the window, from just before the launch to the instant the ring was seen
         const auto t_ring = std::chrono::steady_clock::now();
         gr.ms_to_ring += std::chrono::duration<double, std::milli>(t_ring - t_launch).count();
-        if (!rang) {
-            // The graph finished without the ring being observed.  `h_seq` is monotonic, so this is not a race
-            // - it means the ring never happened; a captured event record is silently dropped, which looks the same.
-            err = "session_loop: layer " + std::to_string(l) + " ended without ringing";
-            return false;
-        }
 
         // ---- **THE GPU'S HALF GOES FIRST, SO IT RUNS WHILE THE CPU DOES ITS HALF.**  `Launch` only enqueues:
         // the quantize and the grouped expert kernel land on `main_cs` and the GPU starts on them immediately,
@@ -884,6 +856,34 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
     return true;
+}
+
+bool doorbell_poll(const Doorbell& db, uint32_t expected, void* after_layer, bool* rang_early, std::string& err) {
+    const auto event = static_cast<cudaEvent_t>(after_layer);
+    const volatile uint32_t* seq = db.h_seq;
+    for (;;) {
+        // Driver entry makes the GPU's mapped doorbell write visible to the host.
+        const auto status = cudaEventQuery(event);
+        if (status != cudaSuccess && status != cudaErrorNotReady) {
+            err = cudaGetErrorString(status);
+            return false;
+        }
+        if (*seq >= expected) {
+            if (rang_early) *rang_early = status == cudaErrorNotReady;
+            return true;
+        }
+        if (status == cudaSuccess) {
+            err = "layer ended without publishing its expert routes";
+            return false;
+        }
+        basalt::platform::cpu_relax();
+    }
+}
+
+void doorbell_release(const Doorbell& db, uint32_t sequence) {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    _mm_sfence();
+    *static_cast<volatile uint32_t*>(db.h_flag) = sequence;
 }
 
 bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t pos, int32_t pos_base,
@@ -1020,7 +1020,6 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     (void) cudaStreamQuery(cs);   // one flush, so the driver submits the graph now
     constexpr int flush_us = 2000;   // only notices faults
     volatile uint32_t* const seq = s.db->h_seq;
-    volatile uint32_t* const flag = s.db->h_flag;
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -1051,9 +1050,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         const auto t1 = Clock::now();
         progress_at("token: the CPU experts of layer", l);
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        _mm_sfence();
-        *flag = want;
+        doorbell_release(*s.db, want);
         const auto t2 = Clock::now();
         tg.ms_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();
         tg.ms_pool += std::chrono::duration<double, std::milli>(t2 - t1).count();

@@ -11,6 +11,19 @@
 namespace basalt::prefill {
 using namespace detail;
 
+bool Prefill::Run::Chunk::loop_layer(const loop::Visit& visit) {
+    const auto& checkpoint = *owner.loop_checkpoint_;
+    const int rows = static_cast<int>(T);
+    const int64_t attention_slots = visit.state_layer / g.qsa_interval;
+    qsa_index = attention_slots;
+    gdn_index = visit.state_layer - attention_slots;
+    adapter = loop::layer_adapter(checkpoint, owner.loop_adapter_, visit);
+    loop::enter_layer(checkpoint, owner.loop_adapter_, visit, m.R, m.cs, rows);
+    if (!layer(visit.layer)) return false;
+    loop::leave_layer(checkpoint, owner.loop_adapter_, visit, m.R, m.cs, rows);
+    return true;
+}
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -36,9 +49,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows
+        // The loop overlays also read the FP32 row behind the native projection.
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+               half == 0 && !adapter.adapter ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
         if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -52,7 +65,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
         // control vector)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+        const bool fuse = (half == 0 || run.loop_order.empty()) && nl < LE && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && basalt::kernels::cvec().covers(l));
         const core::WeightRef* wnn = nullptr;
         if (fuse) {

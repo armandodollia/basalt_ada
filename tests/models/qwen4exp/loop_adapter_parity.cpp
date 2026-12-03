@@ -130,31 +130,54 @@ void compare(const char* operation, const Row& expected, const Row& actual) {
     if (absolute > 0.0005f || relative > 0.005f) throw std::runtime_error(std::string(operation) + " diverged");
 }
 
+void compare_rows(const Checkpoint& checkpoint, const basalt::core::ModelGeometry& geometry,
+                  const basalt::loop::Adapter& adapter, int rows) {
+    const int width = static_cast<int>(geometry.hc_dim());
+    const int router_stride = static_cast<int>(geometry.n_expert + 3);
+    Row anchor(rows * width), previous(rows * width);
+    for (size_t index = 0; index < anchor.size(); ++index) {
+        anchor[index] = std::sin(index * 0.5f);
+        previous[index] = 2 * std::cos(index * 0.3f);
+    }
+    Row entered, mixed, router_inputs, router_expected;
+    for (int row = 0; row < rows; ++row) {
+        const Row a(anchor.begin() + row * width, anchor.begin() + (row + 1) * width);
+        const Row p(previous.begin() + row * width, previous.begin() + (row + 1) * width);
+        const Row e = workspace_reference(checkpoint, a, p, geometry.n_embd);
+        const Row m = mix_reference(checkpoint, e, p, geometry.n_embd);
+        entered.insert(entered.end(), e.begin(), e.end());
+        mixed.insert(mixed.end(), m.begin(), m.end());
+        const Row router_input(p.begin(), p.begin() + geometry.n_embd);
+        const Row r = router_reference(checkpoint, router_input);
+        router_inputs.insert(router_inputs.end(), router_input.begin(), router_input.end());
+        router_expected.insert(router_expected.end(), r.begin(), r.end());
+        router_expected.resize((row + 1) * router_stride);
+    }
+    DeviceRow residual(anchor), input(previous);
+    adapter.save_anchor(residual.data, nullptr, rows);
+    adapter.save_previous(input.data, nullptr, rows);
+    adapter.enter_pass(residual.data, 1, nullptr, rows);
+    compare("workspace entry", entered, residual.readback());
+    adapter.mix(residual.data, 1, 0, nullptr, rows);
+    compare("cross-pass mixer", mixed, residual.readback());
+    DeviceRow router_input(router_inputs), router_result(Row(router_expected.size(), 0));
+    adapter.add_rows(basalt::loop::Target::Router, checkpoint.core_start, 1, router_input.data,
+                     router_result.data, rows, router_stride, nullptr);
+    compare("strided router LoRA", router_expected, router_result.readback());
+}
+
 int run(const char* path) {
     const basalt::core::ModelGeometry geometry;
     Checkpoint checkpoint;
     std::string err;
     basalt::loop::Adapter adapter;
-    if (!basalt::loop::read_checkpoint(path, 2, checkpoint, err) || !adapter.load(checkpoint, geometry, err))
-        throw std::runtime_error(err);
-    Row anchor(geometry.hc_dim()), previous(geometry.hc_dim());
-    for (size_t index = 0; index < anchor.size(); ++index) {
-        anchor[index] = std::sin(index * 0.5f);
-        previous[index] = 2 * std::cos(index * 0.3f);
+    constexpr int kBatchRows = 3;
+    if (!basalt::loop::read_checkpoint(path, 2, checkpoint, err) || !adapter.load(checkpoint, geometry, err) ||
+        !adapter.reserve_rows(kBatchRows, err)) throw std::runtime_error(err);
+    for (int rows : {1, kBatchRows}) {
+        std::printf("%d rows\n", rows);
+        compare_rows(checkpoint, geometry, adapter, rows);
     }
-    DeviceRow residual(anchor), input(previous);
-    adapter.save_anchor(residual.data, nullptr);
-    adapter.save_previous(input.data, nullptr);
-    adapter.enter_pass(residual.data, 1, nullptr);
-    const Row entered = workspace_reference(checkpoint, anchor, previous, static_cast<int>(geometry.n_embd));
-    compare("workspace entry", entered, residual.readback());
-    adapter.mix(residual.data, 1, 0, nullptr);
-    compare("cross-pass mixer", mix_reference(checkpoint, entered, previous, static_cast<int>(geometry.n_embd)),
-            residual.readback());
-    const Row router_input(previous.begin(), previous.begin() + geometry.n_embd);
-    DeviceRow router_result(Row(geometry.n_expert, 0));
-    adapter.add(basalt::loop::Target::Router, checkpoint.core_start, 1, input.data, router_result.data, nullptr);
-    compare("router LoRA", router_reference(checkpoint, router_input), router_result.readback());
     return 0;
 }
 

@@ -17,9 +17,12 @@ namespace {
 constexpr int kThreads = 256;
 constexpr float kEpsilon = 1e-6f;
 
-__global__ void normalize_streams(const float* input, const float* weights, float* output, float* rms, int width) {
+__global__ void normalize_streams(const float* input, const float* weights, float* output, float* rms,
+                                  int width, int streams, int output_stride) {
     __shared__ float partial[kThreads];
     const int offset = blockIdx.x * width;
+    const int within_row = (blockIdx.x % streams) * width;
+    const int out = (blockIdx.x / streams) * output_stride + within_row;
     float squares = 0;
     for (int i = threadIdx.x; i < width; i += kThreads) squares += input[offset + i] * input[offset + i];
     partial[threadIdx.x] = squares;
@@ -32,20 +35,26 @@ __global__ void normalize_streams(const float* input, const float* weights, floa
     if (rms && threadIdx.x == 0) rms[blockIdx.x] = sqrtf(mean);
     const float inverse = rsqrtf(mean);
     for (int i = threadIdx.x; i < width; i += kThreads)
-        output[offset + i] = input[offset + i] * inverse * weights[offset + i];
+        output[out + i] = input[offset + i] * inverse * weights[within_row + i];
 }
 
 __global__ void enter_workspace(const float* anchor, const float* normalized, const float* rms, const float* delta,
-                                const float* state_gate, const float* mix_gate, float* residual, int size, int width) {
+                                const float* state_gate, const float* mix_gate, float* residual,
+                                int size, int width, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= size) return;
-    residual[i] = anchor[i] + state_gate[i] * (normalized[i] * rms[i / width] - anchor[i]) + mix_gate[i] * delta[i];
+    if (i >= count) return;
+    const int within_row = i % size;
+    const int norm_index = (i / size) * 2 * size + within_row;
+    residual[i] = anchor[i] + state_gate[within_row] * (normalized[norm_index] * rms[i / width] - anchor[i]) +
+                  mix_gate[within_row] * delta[i];
 }
 
-__global__ void mix_workspace(float* residual, const float* delta, const float* gamma, const float* kappa, int size) {
+__global__ void mix_workspace(float* residual, const float* delta, const float* gamma, const float* kappa,
+                              int size, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= size) return;
-    residual[i] = residual[i] + kappa[i] * residual[i] + gamma[i] * delta[i];
+    if (i >= count) return;
+    const int within_row = i % size;
+    residual[i] = residual[i] + kappa[within_row] * residual[i] + gamma[within_row] * delta[i];
 }
 
 void check(cudaError_t status) {
@@ -161,14 +170,22 @@ public:
     }
 
     void projection_add(const Projection& projection, const float* input, float* output,
-                        float accumulate, cudaStream_t stream) const {
+                        float accumulate, cudaStream_t stream, int rows, int output_stride) const {
         check(cublasSetStream(blas, stream));
         constexpr float one = 1;
         constexpr float zero = 0;
-        check(cublasSgemv(blas, CUBLAS_OP_T, projection.input, projection.rank, &one,
-                          projection.a, projection.input, input, 1, &zero, projected, 1));
-        check(cublasSgemv(blas, CUBLAS_OP_T, projection.rank, projection.output, &one,
-                          projection.b, projection.rank, projected, 1, &accumulate, output, 1));
+        if (rows == 1) {
+            check(cublasSgemv(blas, CUBLAS_OP_T, projection.input, projection.rank, &one,
+                              projection.a, projection.input, input, 1, &zero, projected, 1));
+            check(cublasSgemv(blas, CUBLAS_OP_T, projection.rank, projection.output, &one,
+                              projection.b, projection.rank, projected, 1, &accumulate, output, 1));
+            return;
+        }
+        check(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, projection.rank, rows, projection.input, &one,
+                          projection.a, projection.input, input, projection.input, &zero, projected, projection.rank));
+        check(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, projection.output, rows, projection.rank, &one,
+                          projection.b, projection.rank, projected, projection.rank, &accumulate,
+                          output, output_stride ? output_stride : projection.output));
     }
 
     Workspace workspace(const Checkpoint& checkpoint, const std::string& prefix) {
@@ -241,13 +258,20 @@ public:
         coda.resize(checkpoint.coda_layers);
         for (int index = 0; index < checkpoint.coda_layers; ++index)
             load_layer(checkpoint, geometry, "coda." + std::to_string(index) + ".", end + index, 0, coda[index]);
-        anchor = allocate(size);
-        previous = allocate(size);
-        normalized = allocate(2 * size);
-        rms = allocate(streams);
-        delta = allocate(size);
-        projected = allocate(max_rank);
+        reserve_rows(1);
         check(cublasCreate(&blas));
+    }
+
+    void reserve_rows(int rows) {
+        if (rows <= reserved_rows) return;
+        const size_t count = static_cast<size_t>(size) * rows;
+        anchor = allocate(count);
+        previous = allocate(count);
+        normalized = allocate(2 * count);
+        rms = allocate(static_cast<size_t>(streams) * rows);
+        delta = allocate(count);
+        projected = allocate(static_cast<size_t>(max_rank) * rows);
+        reserved_rows = rows;
     }
 
     const LayerWeights* layer_at(int layer, int pass) const {
@@ -264,7 +288,7 @@ public:
     std::vector<LayerWeights> coda;
     float *anchor = nullptr, *previous = nullptr, *normalized = nullptr, *anchor_norm = nullptr;
     float *rms = nullptr, *delta = nullptr, *projected = nullptr;
-    int size = 0, width = 0, streams = 0, max_rank = 0, first = 0, end = 0;
+    int size = 0, width = 0, streams = 0, max_rank = 0, first = 0, end = 0, reserved_rows = 0;
 };
 
 Adapter::Adapter() = default;
@@ -282,50 +306,100 @@ bool Adapter::load(const Checkpoint& checkpoint, const core::ModelGeometry& geom
     }
 }
 
-void Adapter::save_anchor(const float* residual, void* stream) const {
-    check(cudaMemcpyAsync(weights_->anchor, residual, weights_->size * sizeof(float),
+bool Adapter::reserve_rows(int rows, std::string& err) {
+    try {
+        weights_->reserve_rows(rows);
+        return true;
+    } catch (const std::exception& failure) {
+        err = failure.what();
+        return false;
+    }
+}
+
+void Adapter::save_anchor(const float* residual, void* stream, int rows) const {
+    check(cudaMemcpyAsync(weights_->anchor, residual, static_cast<size_t>(weights_->size) * rows * sizeof(float),
                           cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
 }
 
-void Adapter::save_previous(const float* residual, void* stream) const {
-    check(cudaMemcpyAsync(weights_->previous, residual, weights_->size * sizeof(float),
+void Adapter::save_previous(const float* residual, void* stream, int rows) const {
+    check(cudaMemcpyAsync(weights_->previous, residual, static_cast<size_t>(weights_->size) * rows * sizeof(float),
                           cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
 }
 
-void Adapter::enter_pass(float* residual, int pass, void* stream) const {
+void Adapter::enter_pass(float* residual, int pass, void* stream, int rows) const {
     const auto& weights = *weights_;
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     const Conditioning& gates = weights.entry.gates.at(pass - 1);
-    normalize_streams<<<weights.streams, kThreads, 0, cuda_stream>>>(
-        weights.previous, weights.entry.norm, weights.normalized, nullptr, weights.width);
-    normalize_streams<<<weights.streams, kThreads, 0, cuda_stream>>>(
-        weights.anchor, weights.anchor_norm, weights.normalized + weights.size, weights.rms, weights.width);
-    weights.projection_add(weights.entry.projection, weights.normalized, weights.delta, 0, cuda_stream);
-    enter_workspace<<<(weights.size + kThreads - 1) / kThreads, kThreads, 0, cuda_stream>>>(
+    const int count = rows * weights.size;
+    normalize_streams<<<rows * weights.streams, kThreads, 0, cuda_stream>>>(
+        weights.previous, weights.entry.norm, weights.normalized, nullptr, weights.width, weights.streams, 2 * weights.size);
+    normalize_streams<<<rows * weights.streams, kThreads, 0, cuda_stream>>>(
+        weights.anchor, weights.anchor_norm, weights.normalized + weights.size, weights.rms,
+        weights.width, weights.streams, 2 * weights.size);
+    weights.projection_add(weights.entry.projection, weights.normalized, weights.delta, 0, cuda_stream, rows, 0);
+    enter_workspace<<<(count + kThreads - 1) / kThreads, kThreads, 0, cuda_stream>>>(
         weights.anchor, weights.normalized, weights.rms, weights.delta, gates.first, gates.second,
-        residual, weights.size, weights.width);
+        residual, weights.size, weights.width, count);
     check(cudaPeekAtLastError());
 }
 
-void Adapter::mix(float* residual, int pass, int step, void* stream) const {
+void Adapter::mix(float* residual, int pass, int step, void* stream, int rows) const {
     const auto& weights = *weights_;
     const auto cuda_stream = static_cast<cudaStream_t>(stream);
     const Workspace& mixer = weights.mixers.at(step);
     const Conditioning& gates = mixer.gates.at(pass - 1);
-    normalize_streams<<<weights.streams, kThreads, 0, cuda_stream>>>(
-        weights.previous, mixer.norm, weights.normalized, nullptr, weights.width);
-    weights.projection_add(mixer.projection, weights.normalized, weights.delta, 0, cuda_stream);
-    mix_workspace<<<(weights.size + kThreads - 1) / kThreads, kThreads, 0, cuda_stream>>>(
-        residual, weights.delta, gates.first, gates.second, weights.size);
+    const int count = rows * weights.size;
+    normalize_streams<<<rows * weights.streams, kThreads, 0, cuda_stream>>>(
+        weights.previous, mixer.norm, weights.normalized, nullptr, weights.width, weights.streams, weights.size);
+    weights.projection_add(mixer.projection, weights.normalized, weights.delta, 0, cuda_stream, rows, 0);
+    mix_workspace<<<(count + kThreads - 1) / kThreads, kThreads, 0, cuda_stream>>>(
+        residual, weights.delta, gates.first, gates.second, weights.size, count);
     check(cudaPeekAtLastError());
 }
 
 void Adapter::add(Target target, int layer, int pass, const float* input, float* output, void* stream) const {
+    add_rows(target, layer, pass, input, output, 1, 0, stream);
+}
+
+void Adapter::add_rows(Target target, int layer, int pass, const float* input, float* output,
+                       int rows, int output_stride, void* stream) const {
     const auto* weights = weights_->layer_at(layer, pass);
     if (!weights) return;
     const auto& projection = (*weights)[static_cast<size_t>(target)];
     if (projection.rank)
-        weights_->projection_add(projection, input, output, 1, static_cast<cudaStream_t>(stream));
+        weights_->projection_add(projection, input, output, 1, static_cast<cudaStream_t>(stream), rows, output_stride);
+}
+
+std::vector<Visit> visits(int layers, const Checkpoint& checkpoint) {
+    std::vector<Visit> order;
+    for (int layer = 0; layer < checkpoint.core_end; ++layer) order.push_back({layer, layer, 0});
+    int state_layer = layers;
+    for (int pass = 1; pass < checkpoint.passes; ++pass)
+        for (int layer = checkpoint.core_start; layer < checkpoint.core_end; ++layer)
+            order.push_back({layer, state_layer++, pass});
+    for (int layer = checkpoint.core_end; layer < layers; ++layer) order.push_back({layer, layer, 0});
+    return order;
+}
+
+Layer layer_adapter(const Checkpoint& checkpoint, const Adapter* adapter, const Visit& visit) {
+    const bool coda = visit.layer >= checkpoint.core_end && visit.layer < checkpoint.core_end + checkpoint.coda_layers;
+    return {visit.pass || coda ? adapter : nullptr, visit.layer, visit.pass};
+}
+
+void enter_layer(const Checkpoint& checkpoint, const Adapter* adapter, const Visit& visit,
+                 float* residual, void* stream, int rows) {
+    if (!adapter) return;
+    if (visit.layer == checkpoint.core_start) {
+        if (visit.pass == 0) adapter->save_anchor(residual, stream, rows);
+        else adapter->enter_pass(residual, visit.pass, stream, rows);
+    }
+    if (visit.pass != 0) adapter->mix(residual, visit.pass, visit.layer - checkpoint.core_start, stream, rows);
+}
+
+void leave_layer(const Checkpoint& checkpoint, const Adapter* adapter, const Visit& visit,
+                 const float* residual, void* stream, int rows) {
+    if (adapter && visit.layer == checkpoint.core_end - 1 && visit.pass + 1 < checkpoint.passes)
+        adapter->save_previous(residual, stream, rows);
 }
 
 }  // namespace basalt::loop

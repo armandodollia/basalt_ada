@@ -64,6 +64,11 @@ bool Prefill::Run::Chunk::execute() {
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
+    if (!run.loop_order.empty()) {
+        for (const auto& visit : run.loop_order)
+            if (!loop_layer(visit)) return false;
+        return true;
+    }
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
     }
