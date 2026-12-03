@@ -30,6 +30,8 @@
 // all five would be a percent-level error on the three that matter (`s_gemv_q8k_parity`, `bf16_gemv_parity`).
 #pragma once
 
+#include "basalt/models/qwen4exp/loop/adapter.hpp"
+
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/weights.hpp"
 
@@ -90,7 +92,7 @@ uint64_t gdn_buffers_init(const ModelGeometry& g, void* base, GdnBuffers& b);
 /// missing - which is a wiring mistake here rather than a shape problem, because `check_all` already
 /// asserted the shapes at engine start.
 bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
-               const float* mixed, float* out, void* stream, std::string& err);
+               const float* mixed, float* out, void* stream, std::string& err, const loop::Layer& adapter = {});
 
 // ================================ the MoE block ================================
 
@@ -160,7 +162,8 @@ bool moe_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 /// The routing half: bf16 activation, the router GEMV, top-k, and the doorbell publish.  Ends with the ring
 /// rung, so a host that sees it knows `h_x_f`/`h_ids`/`h_weights` are in place.
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
-               const float* x, void* stream, std::string& err, const Doorbell* db = nullptr);
+               const float* x, void* stream, std::string& err, const Doorbell* db = nullptr,
+               const loop::Layer& adapter = {});
 /// The verify window's n tokens routed at once (see layer.cpp); bitwise per token what `moe_route` gives.
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err);
@@ -177,7 +180,7 @@ bool moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer
 /// `x`; `moe_combine_parts` combines `parts` with `b.weights` and `b.shared`.  `moe_finish` is exactly `moe_shared`
 /// followed by `moe_combine_parts`.
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
-                const float* x, void* stream, std::string& err);
+                const float* x, void* stream, std::string& err, const loop::Layer& adapter = {});
 bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b, const float* parts,
                        float* out, void* stream, std::string& err);
 
@@ -379,7 +382,7 @@ uint64_t qsa_buffers_init(const ModelGeometry& g, int64_t max_cells, void* base,
 /// indexer projections are BF16 (bf16).
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
-               std::string& err, float* dump = nullptr);
+               std::string& err, float* dump = nullptr, const loop::Layer& adapter = {});
 
 // ================================ THE DOORBELL ================================
 
@@ -598,7 +601,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0);
+                     int stage_prefix = 0, const loop::Layer& adapter = {});
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,

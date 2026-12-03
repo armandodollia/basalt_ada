@@ -4,7 +4,7 @@
 // requested context rather than configured by hand.  This tool is that computation on its own, which is what
 // makes it testable without a GPU.
 #include "basalt/models/qwen4exp/plan/plan.hpp"
-#include "loop_adapter.hpp"
+#include "basalt/models/qwen4exp/loop/checkpoint.hpp"
 
 #include <charconv>
 #include <cstdio>
@@ -15,6 +15,7 @@
 
 int main(int argc, char** argv) {
     using namespace basalt::plan;
+    using namespace basalt::loop;
     uint64_t ctx = 20480;
     uint64_t free_vram = 12ull * 1000 * 1000 * 1000; // a small card; overridden by --vram
     basalt::plan::Costs costs;
@@ -87,12 +88,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!loop_adapter.empty()) {
-        LoopAdapterPlan loop;
+        Checkpoint checkpoint;
         std::string err;
-        if (!plan_loop_adapter(loop_adapter, loop_passes, loop, err)) {
+        if (!read_checkpoint(loop_adapter, loop_passes, checkpoint, err)) {
             basalt::log::error("basalt-plan", "%s", err.c_str());
             return 1;
         }
+        const auto& loop = checkpoint.memory;
         geometry.n_layers += loop.extra_gdn_layers + loop.extra_qsa_layers;
         geometry.n_qsa_layers += loop.extra_qsa_layers;
         costs.state_bytes += state_bytes(geometry) - base_state_bytes;

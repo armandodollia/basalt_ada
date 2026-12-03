@@ -159,7 +159,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
-                   const NativeSharedWeights* native) {
+                   const NativeSharedWeights* native, const loop::Layer& adapter) {
     if (n_embd <= 0 || n_ff <= 0) return;
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
@@ -218,7 +218,9 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         native_mmvq(native->up_type, native->up_data, native->q8_1, up, (int) n_embd, (int) n_ff, 1, stream);
     else
         gemv(up_form, up_codes, up_scales, up_off, x_q8_0, x_q8k, up, n_embd, n_ff);
-    if (native_projection && native_down && fused_swiglu_q81_enabled()) {
+    adapter.add(loop::Target::SharedGate, x_f32, gate, stream);
+    adapter.add(loop::Target::SharedUp, x_f32, up, stream);
+    if (!adapter.adapter && native_projection && native_down && fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, native->q8_1, (int) n_ff, 1, stream);
         native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
     } else {
@@ -248,6 +250,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
             gemv(down_form, down_codes, down_scales, down_off, h_q8_0, h_q8k, out, n_ff, n_embd);
         }
     }
+
+    adapter.add(loop::Target::SharedDown, gate, out, stream);
 
     // the per-token scalar gate, then the multiply.  Note the gate is computed from `x`, the ORIGINAL hidden
     // state, not from anything the expert produced.  The dot is the FP32-activation BF16 MMVF.

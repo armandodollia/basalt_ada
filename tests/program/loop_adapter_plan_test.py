@@ -26,6 +26,9 @@ class LoopAdapterPlanTest(unittest.TestCase):
                 "entry_rank": 1,
                 "mixer_rank": 1,
                 "max_passes": 8,
+                "coda_lora_layers": 0,
+                "lora_alpha": 32.0,
+                "per_pass_conditioning": True,
             },
         }
         self.checkpoint.with_suffix(".json").write_text(json.dumps(self.sidecar), encoding="utf-8")
@@ -62,6 +65,11 @@ class LoopAdapterPlanTest(unittest.TestCase):
         result = self.plan("--loop-passes", "3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("3 passes: 2 extra GDN states, 2 extra QSA caches", result.stdout)
+
+    def test_one_pass_uses_only_base_state(self):
+        result = self.plan("--loop-passes", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 passes: 0 extra GDN states, 0 extra QSA caches", result.stdout)
 
     def test_loop_state_can_exceed_a_pool_that_fits_the_base_model(self):
         args = ["--max-context", "32768", "--pool", "560000000"]

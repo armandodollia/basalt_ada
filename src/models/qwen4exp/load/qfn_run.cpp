@@ -11,6 +11,27 @@ namespace basalt::models::qwen4exp {
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
     Context context;
+    loop::Checkpoint loop_checkpoint;
+    if (o.loop_passes_given && o.loop_adapter.empty())
+        return fatal_start_error(std::string(loop::kLoopPassesOption) + " requires " + loop::kLoopAdapterOption);
+    if (!o.loop_adapter.empty()) {
+        if (chosen_cards.size() != 1 || o.serve || o.no_pool || o.gpu_stages || o.stage_timing || o.graph_only ||
+            o.gpu_only_full || !o.layer_split.empty() || o.batch > 0 || o.spec > 1 ||
+            (o.prefill_given && o.prefill_chunk > 0)) {
+            return fatal_start_error("the loop adapter currently requires single-GPU CLI generation without batched prefill or drafting");
+        }
+        std::string loop_error;
+        if (!loop::read_checkpoint(o.loop_adapter, o.loop_passes, loop_checkpoint, loop_error))
+            return fatal_start_error(loop_error);
+        context.loop_checkpoint = &loop_checkpoint;
+        o.spec = 0;
+        o.spec_given = true;
+        o.suffix_draft = 0;
+        o.prefill_chunk = 0;
+        o.prefill_given = true;
+        if (o.expert_cache == 0) o.expert_profile.clear();
+        o.mmap_experts = true;
+    }
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
     basalt::core::ModelSources srcs;
@@ -27,10 +48,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        if (!context.loop_checkpoint && !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty())
+            o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
-        if (!o.expert_profile.empty()) {
+        if (context.loop_checkpoint && o.expert_cache == 0) {
+            basalt::log::info("basalt generate", "loop reference path: routed experts use the CPU pool");
+        } else if (!o.expert_profile.empty()) {
             if (!basalt::platform::file_size(o.expert_profile, prof_bytes) || prof_bytes == 0) {
                 return fatal_start_error("--expert-profile " + o.expert_profile + ": no such file, or it is empty");
             }

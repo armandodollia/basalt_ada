@@ -185,15 +185,27 @@ int sessions(Context& context) {
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
+    loop::Adapter loop_weights;
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        auto session_geometry = g;
+        if (const auto* checkpoint = context.loop_checkpoint) {
+            if (checkpoint->core_start < 2 || checkpoint->core_start % g.qsa_interval != 0 ||
+                checkpoint->core_end % g.qsa_interval != 0 || g.n_layers % g.qsa_interval != 0)
+                return fatal_start_error("the loop adapter core must follow PLE and align with the attention interval");
+            session_geometry.n_layers += checkpoint->memory.extra_gdn_layers + checkpoint->memory.extra_qsa_layers;
+            if (checkpoint->passes > 1) {
+                if (!loop_weights.load(*checkpoint, g, err)) return fatal_start_error(err);
+                context.loop_weights = &loop_weights;
+            }
+        }
+        solo_kv_bytes = basalt::core::session_bytes(session_geometry, o.max_context, K, 0, hi0);
+        if (cudaMalloc(&sbuf, solo_kv_bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (basalt::core::session_init(session_geometry, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }

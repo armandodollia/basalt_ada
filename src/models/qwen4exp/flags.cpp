@@ -8,8 +8,10 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <string>
 
@@ -22,6 +24,17 @@ constexpr float kRoutePriorDefault = 0.5f;
 
 bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& code) {
     if (model::parse_rope_flag(a, args, o.rope)) {}
+    else if (a == loop::kLoopAdapterOption) o.loop_adapter = args.next(loop::kLoopAdapterOption);
+    else if (a == loop::kLoopPassesOption) {
+        const char* value = args.next(loop::kLoopPassesOption);
+        const char* end = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, o.loop_passes);
+        if (result.ec != std::errc{} || result.ptr != end) {
+            basalt::log::error("basalt", "%s needs an integer", loop::kLoopPassesOption);
+            code = 2;
+        }
+        o.loop_passes_given = true;
+    }
     else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");

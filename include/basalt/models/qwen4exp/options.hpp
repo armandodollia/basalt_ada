@@ -1,12 +1,16 @@
 // basalt/models/qwen4exp/options.hpp - Flash-Next's flags on top of the common ones.
 #pragma once
 
+#include "basalt/models/qwen4exp/loop/checkpoint.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/options.hpp"
 
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    std::string loop_adapter;
+    int loop_passes = basalt::loop::kDefaultLoopPasses;
+    bool loop_passes_given = false;
     /// How the n-gram table is read.  Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables

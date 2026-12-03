@@ -118,7 +118,7 @@ int weights(Context& context) {
 
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement
     // needs the unfused layout of R.
-    basalt::core::layer_set_fused_gr(!o.gpu_stages && !o.stage_timing);
+    basalt::core::layer_set_fused_gr(!o.gpu_stages && !o.stage_timing && !context.loop_checkpoint);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (basalt/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;

@@ -199,6 +199,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/dispatch.cpp
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
+  src/models/qwen4exp/load/loop.cpp
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/batch_pipeline.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
@@ -399,8 +400,10 @@ target_include_directories(plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(plan INTERFACE warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
-add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp src/models/qwen4exp/plan/loop_adapter.cpp)
-target_link_libraries(basalt-plan PRIVATE plan model_file)
+add_library(qwen4exp_loop_checkpoint STATIC src/models/qwen4exp/loop/checkpoint.cpp)
+target_link_libraries(qwen4exp_loop_checkpoint PUBLIC model_file)
+add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
+target_link_libraries(basalt-plan PRIVATE plan qwen4exp_loop_checkpoint)
 endif()
 
 # ---- platform (host OS boundary) ------------------------------------

@@ -58,7 +58,7 @@ int model(Context& context) {
     context.loader = &loader;
     basalt::core::NativeEmbed native_embed;
     {
-        if ((o.spec < 2 && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+        if (!context.loop_checkpoint && ((o.spec < 2 && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1))) {
             basalt::log::error("basalt generate", "%s runs its experts in verify windows: it needs --spec T (T >= 2; "
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;

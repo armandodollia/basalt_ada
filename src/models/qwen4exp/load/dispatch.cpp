@@ -197,6 +197,7 @@ int dispatch(Context& context) {
     }
 
 
+    if (context.loop_checkpoint) return looped_generation(context);
     return prefill(context);
 }
 

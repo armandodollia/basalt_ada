@@ -1,15 +1,16 @@
-#include "loop_adapter.hpp"
+#include "basalt/models/qwen4exp/loop/checkpoint.hpp"
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-namespace basalt::plan {
+namespace basalt::loop {
 namespace {
 
 using core::FileRange;
@@ -43,7 +44,7 @@ bool read_loop_config(const std::string& path, Json& config, std::string& err) {
     return read_json(FileRange(sidecar.path, 0, size), config, err);
 }
 
-bool read_checkpoint_header(const FileRange& file, Json& header, uint64_t& payload_bytes, std::string& err) {
+bool read_checkpoint_header(const FileRange& file, Json& header, FileRange& payload, std::string& err) {
     std::array<uint8_t, sizeof(uint64_t)> length{};
     if (!core::read_range_at(file, 0, length.data(), length.size(), err)) return false;
     uint64_t header_bytes = 0;
@@ -55,7 +56,7 @@ bool read_checkpoint_header(const FileRange& file, Json& header, uint64_t& paylo
         err = "invalid safetensors header length";
         return false;
     }
-    payload_bytes = size - length.size() - header_bytes;
+    payload = FileRange(file.path, length.size() + header_bytes, size - length.size() - header_bytes);
     return read_json(FileRange(file.path, length.size(), header_bytes), header, err);
 }
 
@@ -77,16 +78,22 @@ bool read_tensor_range(const Json& tensor, uint64_t payload_bytes, std::pair<uin
     return bytes % sizeof(float) == 0 && elements == bytes / sizeof(float);
 }
 
-bool validate_tensor_ranges(const Json& header, uint64_t payload_bytes, std::string& err) {
+bool index_tensors(const Json& header, const FileRange& payload, std::map<std::string, Tensor>& tensors,
+                   std::string& err) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     for (const auto& [name, tensor] : header.members) {
         if (name == "__metadata__") continue;  // The published checkpoint stores null here.
         std::pair<uint64_t, uint64_t> range;
-        if (!read_tensor_range(tensor, payload_bytes, range)) {
+        if (!read_tensor_range(tensor, payload.bytes, range)) {
             err = "invalid FP32 tensor range or shape: " + name;
             return false;
         }
         ranges.push_back(range);
+        Tensor index;
+        index.offset = payload.offset + range.first;
+        index.bytes = range.second - range.first;
+        for (const Json& dim : tensor.get("shape")->items) index.shape.push_back(dim.i64());
+        tensors.emplace(name, std::move(index));
     }
     std::sort(ranges.begin(), ranges.end());
     uint64_t next = 0;
@@ -97,7 +104,7 @@ bool validate_tensor_ranges(const Json& header, uint64_t payload_bytes, std::str
         }
         next = last;
     }
-    if (!ranges.empty() && next == payload_bytes) return true;
+    if (!ranges.empty() && next == payload.bytes) return true;
     err = "adapter tensor ranges do not cover the checkpoint payload";
     return false;
 }
@@ -131,7 +138,7 @@ bool validate_workspace(const Json& header, const Json& loop, uint64_t width, in
 
 }  // namespace
 
-bool plan_loop_adapter(const std::string& path, int passes, LoopAdapterPlan& plan, std::string& err) {
+bool read_checkpoint(const std::string& path, int passes, Checkpoint& checkpoint, std::string& err) {
     if (!std::string_view(path).ends_with(kCheckpointExtension)) {
         err = "expected a .safetensors checkpoint";
         return false;
@@ -152,23 +159,47 @@ bool plan_loop_adapter(const std::string& path, int passes, LoopAdapterPlan& pla
         return false;
     }
     const Json* maximum = loop->get("max_passes");
-    if (!is_integer(maximum, 2, 8) || passes < 2 || static_cast<uint64_t>(passes) > maximum->u) {
+    if (!is_integer(maximum, 2, 8) || passes < 1 || static_cast<uint64_t>(passes) > maximum->u) {
         err = "loop passes are outside the checkpoint's supported range";
         return false;
     }
 
-    LoopAdapterPlan result;
+    const Json* coda = loop->get("coda_lora_layers");
+    const Json* alpha = loop->get("lora_alpha");
+    const Json* per_pass = loop->get("per_pass_conditioning");
+    if (!is_integer(coda, 0, geometry.n_layers - end->u) || !alpha || !alpha->is_number() ||
+        !std::isfinite(static_cast<float>(alpha->num())) || alpha->num() <= 0 ||
+        !per_pass || per_pass->type != Json::Type::Bool) {
+        err = "invalid adapter LoRA configuration";
+        return false;
+    }
+
+    Checkpoint result;
+    result.path = path;
+    result.core_start = static_cast<int>(first->u);
+    result.core_end = static_cast<int>(end->u);
+    result.coda_layers = static_cast<int>(coda->u);
+    result.passes = passes;
+    result.lora_alpha = static_cast<float>(alpha->num());
+    result.per_pass_conditioning = per_pass->b;
     Json header;
-    if (!read_checkpoint_header(FileRange(path), header, result.checkpoint_payload_bytes, err) ||
-        !validate_tensor_ranges(header, result.checkpoint_payload_bytes, err) ||
+    FileRange payload;
+    if (!read_checkpoint_header(FileRange(path), header, payload, err) ||
+        !index_tensors(header, payload, result.tensors, err) ||
         !validate_workspace(header, *loop, geometry.hc_dim(), static_cast<int>(end->u - first->u), err)) return false;
 
+    result.memory.checkpoint_payload_bytes = payload.bytes;
     for (uint64_t layer = first->u; layer < end->u; ++layer) {
-        if (core::is_qsa_layer(geometry, static_cast<int64_t>(layer))) result.extra_qsa_layers += passes - 1;
-        else result.extra_gdn_layers += passes - 1;
+        if (core::is_qsa_layer(geometry, static_cast<int64_t>(layer))) result.memory.extra_qsa_layers += passes - 1;
+        else result.memory.extra_gdn_layers += passes - 1;
     }
-    plan = result;
+    checkpoint = std::move(result);
     return true;
 }
 
-}  // namespace basalt::plan
+bool Checkpoint::read_tensor(const Tensor& tensor, std::vector<float>& values, std::string& err) const {
+    values.resize(tensor.bytes / sizeof(float));
+    return core::read_range_at(FileRange(path), tensor.offset, values.data(), tensor.bytes, err);
+}
+
+}  // namespace basalt::loop

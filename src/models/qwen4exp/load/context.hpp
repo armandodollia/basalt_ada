@@ -9,6 +9,8 @@ namespace basalt::models::qwen4exp::generate {
 // Startup phases keep their resources on the stack until the following phases return.
 // This view borrows those resources without changing their construction or destruction order.
 struct Context {
+    const loop::Checkpoint* loop_checkpoint = nullptr;
+    const loop::Adapter* loop_weights = nullptr;
     // The start's one pass: the phases decide and allocate, and queue every byte they place in `reads`; the last of them
     // (prompt_split) places the plan, then runs `after` in order: what needs the bytes landed (checks, forms made from them).
     basalt::core::LoadPlan* reads = nullptr;
@@ -161,6 +163,7 @@ int sources(Context& context);
 int cache_size(Context& context);
 int cache_fill(Context& context);
 int token_path(Context& context);
+int looped_generation(Context& context);
 int resident_plan(Context& context);
 int split_plan(Context& context);
 int resident_load(Context& context);
