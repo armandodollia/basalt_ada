@@ -399,8 +399,8 @@ target_include_directories(plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(plan INTERFACE warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
-add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
-target_link_libraries(basalt-plan PRIVATE plan)
+add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp src/models/qwen4exp/plan/loop_adapter.cpp)
+target_link_libraries(basalt-plan PRIVATE plan model_file)
 endif()
 
 # ---- platform (host OS boundary) ------------------------------------
@@ -766,6 +766,12 @@ target_compile_definitions(basalt-probe PRIVATE
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
 if(BUILD_TESTING)
+if(BASALT_MODEL_QWEN4EXP AND Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME loop_adapter_plan_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/loop_adapter_plan_test.py
+                          $<TARGET_FILE:basalt-plan>)
+endif()
+
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DBASALT_STDIN_STOP_MODEL=<pack>, with python3)
 if(BASALT_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
