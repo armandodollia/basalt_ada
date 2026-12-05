@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from serve.api import responses as responses_api
+from serve.api import decision as decision_api
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -672,6 +673,8 @@ def make_handler(target: Service | Router):
                         self._responses(req)
                     elif path == "/v1/chat/completions":
                         self._openai(req)
+                    elif path == "/v1/decision":
+                        self._decision(req)
                     elif path == "/v1/messages":
                         self._anthropic(req)
                     elif path == "/v1/messages/count_tokens":
@@ -843,6 +846,15 @@ def make_handler(target: Service | Router):
                 self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
             else:
                 self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
+
+        def _decision(self, req):
+            parts = decision_api.request_parts(req)
+            self._take_turn()
+            self.svc.load()
+            cancel = self._client_cancel()
+            with self.svc.decision_scorer(cancel) as score:
+                result = decision_api.decide(self.svc, parts, score, cancel)
+            self._json(200, result)
 
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)

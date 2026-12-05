@@ -83,6 +83,16 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }
+        if (!req_score_choices.empty()) {
+            std::vector<float> logits((size_t) runtime_.n_vocab);
+            if (!b.copy_logits(e0, logits.data())) {
+                std::printf("ERR score_choices: the head logits read failed\n");
+                return Flow::error;
+            }
+            std::printf("SCORE");
+            for (int64_t id : req_score_choices) std::printf(" %.9g", (double) logits[(size_t) id]);
+            std::printf("\n");
+        }
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];

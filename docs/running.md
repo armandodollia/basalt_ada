@@ -7,6 +7,28 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
 show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
+## Finite decisions
+
+`POST /v1/decision` scores allowed answers on a qwen4exp engine serving one slot. Send a model name, instructions, a shared schema,
+and an array of context strings. Each context gets a decision and a field map. Each field includes its selected value,
+probability, number of scored trie nodes and whether it used the full tree.
+
+```json
+{
+  "model": "home",
+  "instructions": "Choose the color named in the context.",
+  "schema": {
+    "color": {"type": "enum", "description": "Color", "choices": ["red", "light blue", "green"]}
+  },
+  "contexts": ["The color is light blue."]
+}
+```
+
+The schema accepts enums, booleans, bounded integers and numbers on a finite grid, with up to 255 values per field.
+The default `auto` mode scores the full tree up to `tree_max` values (128 by default) and follows the likeliest branch on larger
+fields. Set `mode` to `tree` for the full distribution or `greedy` to follow one path. Probabilities are conditional on the
+allowed choices. A decision holds the same engine turn as a chat request and can reuse the prompt prefix across branches.
+
 ## Concurrent requests: `--parallel N`
 
 `--parallel N` (1 to 64) serves N requests at once in batch slots. Further requests wait in arrival order. Every slot can reach the

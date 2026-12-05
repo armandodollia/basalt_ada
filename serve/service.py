@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
+from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
@@ -585,6 +585,24 @@ class Service:
         """Hold the caller until a running load or wake ends, on the same fifo as a request; raises the load's error."""
         if self.loading:
             self.load()
+
+    @contextlib.contextmanager
+    def decision_scorer(self, cancel):
+        """Hold the solo engine's normal turn across the decision's scoring rows."""
+        if not (getattr(self.engine, "info", {}) or {}).get("decision_scores") or self.engine.batch:
+            raise ValueError("decisions require a supported engine with one serving slot")
+        for _ in self._vram_gate(cancel):
+            pass
+        while not cancel.is_set():
+            if self.fifo.acquire(timeout=QUEUE_BEAT_S):
+                try:
+                    self.ensure_loaded()
+                    yield self.engine.score_choices
+                finally:
+                    self.last_request_at = time.time()
+                    self.fifo.release()
+                return
+        raise ClientGone
 
     def swap_out(self):
         """End the engine for another model's turn: no request runs (the router drained them). A sleeping engine gets

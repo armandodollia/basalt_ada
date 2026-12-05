@@ -6,6 +6,7 @@ Protocol (one line each):
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
+    `GEN 1 score_choices=<id,...> <ids>` returns `SCORE <logit> ...` in candidate order before the normal reply.
   * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
@@ -126,7 +127,7 @@ def relay_auto_flags(line: str) -> bool:
 
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
-PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
+PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "SCORE ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
                   "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
@@ -1792,7 +1793,19 @@ class ProcessEngine:
             return [{"owner": self.slot_thread[b] if self.slot_busy[b] else None, "held": self.slot_held[b]}
                     for b in range(self.batch)]
 
-    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None):
+    def score_choices(self, ids, choices, cancel):
+        """Read the final prompt row for the listed tokens, including tokens outside the model's top picks."""
+        scores = None
+        for item in self.generate(ids, 1, {}, cancel, score_choices=choices):
+            if isinstance(item, list):
+                scores = item
+        if cancel.is_set():
+            return []
+        if scores is None or len(scores) != len(choices) or not all(math.isfinite(x) for x in scores):
+            raise EngineError("the engine did not return a finite score for every candidate token")
+        return scores
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None, score_choices=()):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
         `cancel` makes the engine STOP. `stop_soon` (an Event), once set, makes it STOP too, but the tokens of the
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
@@ -1811,6 +1824,8 @@ class ProcessEngine:
         self.prefill_tok_s_mean = None
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        if score_choices:
+            head += " score_choices=" + ",".join(map(str, score_choices))
         try:
             if text is not None:
                 body = text.text
@@ -1866,7 +1881,9 @@ class ProcessEngine:
                     raise self._died()
                 heard = time.monotonic()                  # any line counts as output
                 beat = heard
-                if line.startswith("P "):
+                if score_choices and line.startswith("SCORE "):
+                    yield [float(value) for value in line.split()[1:]]
+                elif line.startswith("P "):
                     lp = logprob_line(line.split()[1:])
                     continue
                 if line.startswith("T "):
