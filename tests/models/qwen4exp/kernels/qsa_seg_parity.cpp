@@ -5,6 +5,7 @@
 // microbench line per kernel (one segment call vs one call per segment).
 //   qsa_seg_parity [iters]
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
@@ -16,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -134,6 +136,57 @@ k::QsaAttnPools pools_of(const Slot& x, bool int8) {
     if (int8) { a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; }
     else { a.k_pool = x.kp; a.v_pool = x.vp; }
     return a;
+}
+
+std::vector<double> dequantize_pool(const int8_t* codes, const uint16_t* scales, const uint16_t* halves) {
+    std::vector<double> values(ROWS * HD);
+    if (codes == nullptr) {
+        const auto bits = down(halves, values.size());
+        std::transform(bits.begin(), bits.end(), values.begin(), [](uint16_t value) { return __half2float(__ushort_as_half(value)); });
+    } else {
+        const auto quant = down(codes, values.size());
+        const auto scale = down(scales, values.size() / k::KV_Q8_GROUP);
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = (double) quant[i] * __half2float(__ushort_as_half(scale[i / k::KV_Q8_GROUP]));
+    }
+    return values;
+}
+
+bool check_cpu_head(const k::QsaAttnPools& pools, const float* q, const int32_t* ids, int width, const float* output) {
+    const auto query = down(q, HD);
+    const auto selection = down(ids, (size_t) width);
+    const auto table = down(pools.page_table, PAGES);
+    const auto keys = dequantize_pool(pools.k_q, pools.k_scale, pools.k_pool);
+    const auto values = dequantize_pool(pools.v_q, pools.v_scale, pools.v_pool);
+    const auto observed = down(output, HD);
+    std::vector<size_t> selected;
+    std::vector<double> scores;
+    for (int32_t cell : selection) {
+        const int32_t page = table[(size_t) cell / P];
+        if (page < 0) continue;
+        const size_t row = ((size_t) page * NKV * P + cell % P) * HD;   // the first Q head reads KV head zero
+        selected.push_back(row);
+        scores.push_back(std::inner_product(query.begin(), query.end(), keys.begin() + row, 0.0) / std::sqrt((double) HD));
+    }
+    std::vector<double> reference(HD);
+    double total = 0;
+    if (!scores.empty()) {
+        const double maximum = *std::max_element(scores.begin(), scores.end());
+        for (size_t i = 0; i < scores.size(); ++i) {
+            const double weight = std::exp(scores[i] - maximum);
+            total += weight;
+            for (int d = 0; d < HD; ++d) reference[(size_t) d] += weight * values[selected[i] + d];
+        }
+    }
+    double max_abs = 0, max_ref = 0;
+    for (int d = 0; d < HD; ++d) {
+        const double exact = total > 0 ? reference[(size_t) d] / total : 0;
+        max_abs = std::max(max_abs, std::abs(exact - observed[(size_t) d]));
+        max_ref = std::max(max_ref, std::abs(exact));
+    }
+    const double relative = max_abs / std::max(max_ref, 1e-6);
+    std::printf("   double CPU reference: max abs %.3g, relative to max %.3g\n", max_abs, relative);
+    return relative < 1e-5;
 }
 
 // buffers of one variant (solo or segment): one set per layer where the chain writes it
@@ -441,6 +494,38 @@ int main(int argc, char** argv) {
         std::printf("S %d (%d rows): kv_post %6.1f -> %6.1f us | scores %6.1f -> %6.1f | attn+merge %6.1f -> %6.1f | commit "
                     "(%d layers) %6.1f -> %6.1f   (per-segment launches -> one segment launch)\n",
                     nseg, R, kv_s, kv_g, sc_s, sc_g, at_s, at_g, NL, cm_s, cm_g);
+
+        auto gqa8 = S_;
+        gqa8.n_head = 8 * gqa8.n_head_kv;
+        const size_t query = (size_t) gqa8.n_head * gqa8.head_dim;
+        const size_t scratch = k::qsa_decode_attn_scratch_floats(cap, gqa8);
+        for (int j = 0; j < w.S; ++j) solo_rest(w, j, 0, true);
+        ck(cudaStreamSynchronize(cs), "selection");
+        rnd(O[0].qcur, (size_t) w.R * query, 1.0f);
+        for (const bool int8 : {false, true}) {
+            const auto solo_attention = [&] {
+                for (int j = 0; j < w.S; ++j) {
+                    const size_t row = (size_t) w.first[j];
+                    k::qsa_decode_attn_batch(O[0].qcur + row * query, pools_of(B[0][w.slot[j]], int8),
+                                             O[0].ids + row * cap, steps + row * k::kStepCount, cap, gqa8,
+                                             O[0].scratch + row * scratch, O[0].attn + row * query, w.len[j], cs);
+                }
+            };
+            const auto packed_attention = [&] {
+                k::qsa_decode_attn_batch(O[0].qcur, pools_of(B[0][w.slot[0]], int8), O[0].ids, steps, cap, gqa8,
+                                         O[1].scratch, O[1].attn, w.R, cs, &t);
+            };
+            const double solo_us = time(solo_attention);
+            const double packed_us = time(packed_attention);
+            const size_t differences = bad(O[0].attn, O[1].attn, (size_t) w.R * query);
+            if (differences) ++g_fail;
+            std::printf("GQA-8 %s S %d: %.1f -> %.1f us (%zu floats differ)\n",
+                        int8 ? "int8" : "fp16", nseg, solo_us, packed_us, differences);
+            const size_t row = (size_t) (w.R - 1);
+            const int width = down(steps + row * k::kStepCount + k::kStepWidth, 1)[0];
+            if (!check_cpu_head(pools_of(B[0][w.slot[w.S - 1]], int8), O[0].qcur + row * query,
+                                O[0].ids + row * cap, width, O[1].attn + row * query)) ++g_fail;
+        }
     }
     std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
     return g_fail ? 1 : 0;

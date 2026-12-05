@@ -5,6 +5,11 @@
 
 namespace basalt::program::serve {
 
+struct DecisionPoint {
+    std::vector<int64_t> suffix;
+    std::vector<int64_t> candidates;
+};
+
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
@@ -40,6 +45,8 @@ protected:
     long long req_score{};
     int req_score_top{};
     std::vector<int64_t> req_score_choices;
+    std::vector<DecisionPoint> req_score_paths;
+    bool decision_paths_fit(int64_t context) const;
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};

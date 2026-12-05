@@ -27,7 +27,10 @@ probability, number of scored trie nodes and whether it used the full tree.
 The schema accepts enums, booleans, bounded integers and numbers on a finite grid, with up to 255 values per field.
 The default `auto` mode scores the full tree up to `tree_max` values (128 by default) and follows the likeliest branch on larger
 fields. Set `mode` to `tree` for the full distribution or `greedy` to follow one path. Probabilities are conditional on the
-allowed choices. A decision holds the same engine turn as a chat request and can reuse the prompt prefix across branches.
+allowed choices. A decision holds the same engine turn as a chat request. The single-GPU scorer packs forced
+continuations into verifier windows and reuses their prompt prefix. It uses serial scoring for contexts beyond its
+scratch space, for unsupported KV formats, or when the branch sessions cannot fit. `usage.scored_rows` counts
+the branching points scored and `timings.rounds` counts the verifier windows that evaluated them.
 
 ## Concurrent requests: `--parallel N`
 

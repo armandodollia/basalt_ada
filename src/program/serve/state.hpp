@@ -111,6 +111,7 @@ public:
     virtual void sleep_command(bool down, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
+    virtual int64_t decision_context() const { return 0; }
     virtual void solo_draft_back(bool) {}
     /// Whether a capture or a read of `need` bytes of RAM may go ahead: only while the RAM guard reads its level as ok,
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check

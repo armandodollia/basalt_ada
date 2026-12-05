@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp.
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -10,6 +11,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -80,13 +82,15 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE, int G>
+template <int KV_MODE, int G, bool Segmented>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
-                                                             int n_chunks, int cap = 0, long long scratch_stride = 0) {
+                                                             int n_chunks, int cap, long long scratch_stride,
+                                                             QsaSegTable segments) {
+    if constexpr (Segmented) p = segments.slots[segments.rows[blockIdx.z].slot].pools();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -207,23 +211,23 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict_
     attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
 }
 
-template <int G>
+template <int G, bool Segmented = false>
 void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                         int kv_mode, int n_chunks, const QsaShapes& s, float scale, float* part_acc, float* part_m,
-                        float* part_l, float* attn, int cap, long long stride, int64_t n_q, cudaStream_t st) {
+                        float* part_l, float* attn, int cap, long long stride, int64_t n_q, cudaStream_t st,
+                        const QsaSegTable& segments = {}) {
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (kv_mode == 3)
-        attn_chunk_kernel<3, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
-    else if (kv_mode == 2)
-        attn_chunk_kernel<2, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
-    else if (kv_mode == 1)
-        attn_chunk_kernel<1, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
-    else
-        attn_chunk_kernel<0, G><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
-                                                          scale, part_acc, part_m, part_l, n_chunks, cap, stride);
+    const auto launch = [&](auto format) {
+        attn_chunk_kernel<decltype(format)::value, G, Segmented><<<grid, THREADS, 0, st>>>(
+            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+            scale, part_acc, part_m, part_l, n_chunks, cap, stride, segments);
+    };
+    if constexpr (!Segmented) {
+        if (kv_mode == 3) launch(std::integral_constant<int, 3>{});
+        if (kv_mode == 2) launch(std::integral_constant<int, 2>{});
+    }
+    if (kv_mode == 1) launch(std::integral_constant<int, 1>{});
+    if (kv_mode == 0) launch(std::integral_constant<int, 0>{});
     attn_merge_kernel<G><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
                                                                                    attn, stride);
 }
@@ -231,7 +235,8 @@ void launch_decode_attn(const float* q, const QsaAttnPools& pools, const int32_t
 }  // namespace
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
-                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                           const QsaSegTable* segments) {
     if (n_q <= 0) return;
     const int64_t g = s.n_head_kv > 0 && s.n_head % s.n_head_kv == 0 ? s.n_head / s.n_head_kv : 0;
     if (s.head_dim != HD || (g != 12 && g != 8) || cap <= 0 || !scratch || !ids || !steps ||
@@ -249,7 +254,14 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
-    if (g == 12)
+    if (segments) {
+        if (g != 8 || kv_mode > 1 || !segments->slots || !segments->rows || segments->n_rows != n_q) {
+            basalt::log::error("basalt", "qsa_decode_attn_batch: unsupported segment table or geometry");
+            std::exit(1);
+        }
+        launch_decode_attn<8, true>(q, pools, ids, steps, kv_mode, n_chunks, s, scale, part_acc, part_m, part_l, attn,
+                                    (int) cap, stride, n_q, st, *segments);
+    } else if (g == 12)
         launch_decode_attn<12>(q, pools, ids, steps, kv_mode, n_chunks, s, scale, part_acc, part_m, part_l, attn,
                                (int) cap, stride, n_q, st);
     else

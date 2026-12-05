@@ -8,6 +8,36 @@
 
 namespace basalt::program::serve {
 
+namespace {
+constexpr size_t kMaxDecisionChoices = 255;
+
+bool decision_ids(const std::string& text, int64_t vocab, std::vector<int64_t>& ids, std::string& error) {
+    return cli::parse_i64_list(text.c_str(), ids, error) &&
+           std::all_of(ids.begin(), ids.end(), [vocab](int64_t id) { return id < vocab; });
+}
+
+bool decision_points(const std::string& text, int64_t vocab, std::vector<DecisionPoint>& points, std::string& error) {
+    std::istringstream paths(text);
+    for (std::string path; std::getline(paths, path, ';');) {
+        const size_t colon = path.find(':');
+        DecisionPoint point;
+        if (colon == std::string::npos || points.size() >= kMaxDecisionChoices ||
+            (colon != 0 && !decision_ids(path.substr(0, colon), vocab, point.suffix, error)) ||
+            !decision_ids(path.substr(colon + 1), vocab, point.candidates, error) ||
+            point.candidates.size() > kMaxDecisionChoices)
+            return false;
+        points.push_back(std::move(point));
+    }
+    return !points.empty();
+}
+}  // namespace
+
+bool Request::decision_paths_fit(int64_t context) const {
+    return std::all_of(req_score_paths.begin(), req_score_paths.end(), [&](const DecisionPoint& point) {
+        return (int64_t) point.suffix.size() <= context - n;
+    });
+}
+
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     runtime_.ram_stop.store(false);
@@ -46,6 +76,7 @@ Flow Request::parse() {
     req_score = -1;
     req_score_top = 20;
     req_score_choices.clear();
+    req_score_paths.clear();
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
@@ -82,11 +113,14 @@ Flow Request::parse() {
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score_choices") {
-                if (!cli::parse_i64_list(tok.c_str() + eq + 1, req_score_choices, pe) ||
-                    req_score_choices.empty() || req_score_choices.size() > 255 ||
-                    std::any_of(req_score_choices.begin(), req_score_choices.end(),
-                                [&](int64_t id) { return id < 0 || id >= runtime_.n_vocab; })) {
+                if (!decision_ids(tok.substr(eq + 1), runtime_.n_vocab, req_score_choices, pe) ||
+                    req_score_choices.size() > kMaxDecisionChoices) {
                     std::printf("ERR score_choices: expected 1 to 255 token ids in the vocabulary\n");
+                    return Flow::next;
+                }
+            } else if (key == "score_paths") {
+                if (!decision_points(tok.substr(eq + 1), runtime_.n_vocab, req_score_paths, pe)) {
+                    std::printf("ERR score_paths: expected suffix:candidates pairs of vocabulary ids\n");
                     return Flow::next;
                 }
             }
@@ -161,10 +195,17 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
-    if (!req_score_choices.empty() &&
-        (max_new != 1 || geni || runtime_.admit_slot >= 0 || req_ppl >= 0 || req_score >= 0 ||
-         req_bias_present || !req_grammar_text.empty() || req_logprobs >= 0)) {
-        std::printf("ERR score_choices: expected a solo, unmodified text logits request\n");
+    if ((!req_score_choices.empty() || !req_score_paths.empty()) &&
+        (max_new != 1 || geni || runtime_.admit_slot >= 0 || runtime_.solo_slot >= 0 ||
+         req_ppl >= 0 || req_score >= 0 || req_bias_present || !req_grammar_text.empty() || req_logprobs >= 0 ||
+         (!req_score_choices.empty() && !req_score_paths.empty()))) {
+        std::printf("ERR decision scores: expected a solo, unmodified text logits request\n");
+        return Flow::next;
+    }
+    if (!req_score_paths.empty() &&
+        (std::any_of(ids.begin(), ids.end(), [&](int64_t id) { return id >= runtime_.n_vocab; }) ||
+         !decision_paths_fit(runtime_.decision_context()))) {
+        std::printf("ERR score_paths: prompt or paths outside the engine's decision context\n");
         return Flow::next;
     }
 

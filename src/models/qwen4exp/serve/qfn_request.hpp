@@ -203,6 +203,7 @@ private:
     Flow read_to(int64_t to) override;
     Flow prompt_end() override;
     Flow decode() override;
+    Flow decode_decision();
     Flow complete_begin() override;
     DoneCounts done_counts() override;
     bool tiers_settle() override;

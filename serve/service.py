@@ -597,7 +597,7 @@ class Service:
             if self.fifo.acquire(timeout=QUEUE_BEAT_S):
                 try:
                     self.ensure_loaded()
-                    yield self.engine.score_choices
+                    yield self.engine.score_paths
                 finally:
                     self.last_request_at = time.time()
                     self.fifo.release()

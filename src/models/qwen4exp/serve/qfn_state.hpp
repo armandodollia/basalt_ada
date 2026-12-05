@@ -211,6 +211,7 @@ public:
     int init_after_input() override;
     void after_input_start() override;
     void print_info() override;
+    int64_t decision_context() const override;
     /// The experts every card's cache and tier hold now: the engine's expert slots.
     int64_t gpu_slots() const;
     basalt::program::serve::LookupCounts lookup_counts() override;
@@ -414,6 +415,15 @@ private:
     std::vector<uint8_t> kv_wait{};
     bool slot_windows(QfnSlotSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);
+    struct DecisionSlot {
+        basalt::core::SessionState session;
+        void* arena = nullptr;
+        std::vector<int32_t> prefix;
+        ~DecisionSlot();
+    };
+    std::vector<std::unique_ptr<DecisionSlot>> decision_slots;
+    bool init_decision_slots();
+    bool fork_decision_slot(DecisionSlot& slot, const std::vector<int32_t>& prompt);
     double bt_draft{};
     int64_t bt_slotwin{};
     int64_t bt_dr_off{};

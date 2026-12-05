@@ -477,6 +477,6 @@ void QfnRequest::decode_end() {
     copy_live = false;
 }
 
-Flow QfnRequest::decode() { return decode_loop(*this); }
+Flow QfnRequest::decode() { return req_score_paths.empty() ? decode_loop(*this) : decode_decision(); }
 
 }  // namespace basalt::models::qwen4exp::serve

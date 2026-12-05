@@ -87,7 +87,7 @@ Flow QfnRequest::read_to(int64_t to) {
     runtime_.err.clear();
     const bool win = windows_ok(at, to);
     int64_t rto = to;
-    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr) {
+    if (win && to == n - 1 && !part_checkpoint(to) && ppl == nullptr && gguard == nullptr && req_score_paths.empty()) {
         const int64_t p0 = at + (int64_t) runtime_.S * ((to - at) / runtime_.S);
         if (!runtime_.mtp_on || n - p0 <= runtime_.S_mtp) { rto = p0; fold_p0 = p0; }
     }

@@ -178,8 +178,25 @@ def allowed_probabilities(scores):
     return [weight / total for weight in weights]
 
 
+def decision_points(root):
+    pending = [(root, ())]
+    while pending:
+        node, suffix = pending.pop()
+        if isinstance(node, int):
+            continue
+        if len(node) > 1:
+            yield suffix, list(node)
+        for token, child in node.items():
+            pending.append((child, suffix + (token,)))
+
+
 def score_tree(root, prompt, score, use_tree):
-    pending = [(root, prompt, 1.0)]
+    cached = {}
+    if use_tree:
+        points = list(decision_points(root))
+        if points:
+            cached = {suffix: row for (suffix, _), row in zip(points, score(prompt, points))}
+    pending = [(root, (), 1.0)]
     probabilities = {}
     scored_nodes = 0
     while pending:
@@ -190,17 +207,18 @@ def score_tree(root, prompt, score, use_tree):
         tokens = list(node)
         if len(tokens) == 1:
             token = tokens[0]
-            pending.append((node[token], prefix + [token], mass))
+            pending.append((node[token], prefix + (token,), mass))
             continue
-        branch = allowed_probabilities(score(prefix, tokens))
+        scores = cached[prefix] if use_tree else score(prompt, [(prefix, tokens)])[0]
+        branch = allowed_probabilities(scores)
         scored_nodes += 1
         if use_tree:
             for token, probability in zip(tokens, branch):
-                pending.append((node[token], prefix + [token], mass * probability))
+                pending.append((node[token], prefix + (token,), mass * probability))
         else:
             winner = max(range(len(tokens)), key=branch.__getitem__)
             token = tokens[winner]
-            pending.append((node[token], prefix + [token], mass * branch[winner]))
+            pending.append((node[token], prefix + (token,), mass * branch[winner]))
     if use_tree:
         total = math.fsum(probabilities.values())
         probabilities = {index: probability / total for index, probability in probabilities.items()}
@@ -223,17 +241,18 @@ def decide(service, parts, score, cancel):
     results = []
     cached_tokens = 0
     prefill_ms = 0.0
+    rounds = 0
     started_scoring = False
 
-    def logits(prompt, tokens):
-        nonlocal cached_tokens, prefill_ms, started_scoring
+    def logits(prompt, points):
+        nonlocal cached_tokens, prefill_ms, rounds, started_scoring
         if cancel.is_set():
             raise ClientGone
-        values = score(prompt, tokens, cancel)
+        values, timing = score(prompt, points, cancel)
         if cancel.is_set():
             raise ClientGone
-        timing = service.engine.last or {}
         prefill_ms += timing.get("prompt_ms", 0)
+        rounds += timing.get("windows", 0)
         if not started_scoring:
             cached_tokens = min(timing.get("reused", 0), shared)
             started_scoring = True
@@ -258,5 +277,5 @@ def decide(service, parts, score, cancel):
         "object": "decision", "model": service.model, "created": int(time.time()), "results": results,
         "usage": {"prompt_tokens": shared + totals["context_tokens"], "cached_tokens": cached_tokens, **totals},
         "timings": {"prefill_ms": prefill_ms, "scoring_ms": max(0.0, elapsed_ms - prefill_ms),
-                    "total_ms": elapsed_ms, "rounds": totals["scored_rows"], "per_decision_ms": elapsed_ms / len(results)},
+                    "total_ms": elapsed_ms, "rounds": rounds, "per_decision_ms": elapsed_ms / len(results)},
     }
