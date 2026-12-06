@@ -1,5 +1,19 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
+## Basalt Ada fork and Home Assistant
+
+The Home Assistant setup runs Basalt chat on an RTX 4090 and routes voice decisions to a separate RTX 3080 worker.
+[Voice pipeline setup](https://github.com/armandodollia/ha-jev-voice-pipeline) · [Benchmarks](https://github.com/armandodollia/ha-jev-voice-pipeline/blob/main/docs/BENCHMARKS.md)
+
+Use the branch that matches the build or experiment you want.
+
+- Ada support from Ex3c4Def. [`fork_4090`](https://github.com/armandodollia/basalt_ada/tree/fork_4090)
+- Direct-to-disk conversation parking on the Ada branch. [`conv-cache-disk-direct`](https://github.com/armandodollia/basalt_ada/tree/conv-cache-disk-direct)
+- Fixed-choice decision scoring on the Qwen4-compatible Basalt Ada source. [`feature/decision-api`](https://github.com/armandodollia/basalt_ada/tree/feature/decision-api)
+- Experimental recurrent-depth adapter work for Flash-Next. [`experiment/looped-flash-next`](https://github.com/armandodollia/basalt_ada/tree/experiment/looped-flash-next)
+
+The rest of this README documents upstream Basalt's Blackwell build.
+
 Basalt is a local inference engine for mixture-of-experts models: **Qwen3.8-Flash-Next** and **DeepSeek-V4.1-Flash**. It runs on
 an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, with the experts that do not fit in VRAM in system RAM (and optionally
 on more GPUs). The server speaks the OpenAI and Anthropic APIs.
