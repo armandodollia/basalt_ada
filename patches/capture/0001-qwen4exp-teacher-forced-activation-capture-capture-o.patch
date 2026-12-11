@@ -1,0 +1,402 @@
+From b3f286d40bff6214843e4157daf7ddd75eb9a7ca Mon Sep 17 00:00:00 2001
+From: Cudecnik <>
+Date: Fri, 4 Dec 2026 12:58:48 +0400
+Subject: [PATCH 1/3] qwen4exp: teacher-forced activation capture
+ (--capture-out/--capture-spans), per-layer span means and sumsq after the
+ control vector
+
+Prefill-only hook after each layer's FFN write (unfused while armed), hc-stream mean,
+double accumulation per span, deterministic kernels; CLI writes PREFIX.bin/.idx.jsonl
+in llama-steering-capture's layout plus sumsq.
+---
+ .../models/qwen4exp/kernels/capture.hpp       |  36 ++++
+ include/basalt/program/options.hpp            |   3 +
+ src/models/qwen4exp/kernels/capture.cu        | 158 ++++++++++++++++++
+ src/models/qwen4exp/load/prefill.cpp          |  61 +++++++
+ src/models/qwen4exp/prefill/layer.cpp         |   6 +-
+ src/models/qwen4exp/qwen4exp.cmake            |   1 +
+ src/program/cli/arguments.cpp                 |   4 +
+ src/program/cli/help.cpp                      |   2 +
+ 8 files changed, 270 insertions(+), 1 deletion(-)
+ create mode 100644 include/basalt/models/qwen4exp/kernels/capture.hpp
+ create mode 100644 src/models/qwen4exp/kernels/capture.cu
+
+diff --git a/include/basalt/models/qwen4exp/kernels/capture.hpp b/include/basalt/models/qwen4exp/kernels/capture.hpp
+new file mode 100644
+index 00000000..50268999
+--- /dev/null
++++ b/include/basalt/models/qwen4exp/kernels/capture.hpp
+@@ -0,0 +1,36 @@
++// include/basalt/models/qwen4exp/kernels/capture.hpp - per-layer activation capture for steering vectors.
++//
++// After layer l's FFN write (and after the control vector, when one covers l: the same point `cvec_apply` runs at, so
++// the capture sees what the next layer reads), the residual of every prompt token of a prefill chunk is reduced over its
++// hc streams to ONE n_embd vector (the plain mean of the hc streams, which is what a control vector shifts: a vector v
++// added to every stream moves this mean by exactly v).  For two spans of absolute positions ([think), [answer)) the
++// capture sums that vector over the tokens of the span (double) and the squared L2 norm of it (double), so the host can
++// form the span mean AND the rms over tokens, not only the norm of the mean.
++//
++// Off unless `capture_arm` was called.  When it is off nothing in the engine changes: the prefill keeps its fused writes.
++// When it is on, the prefill does not fuse the FFN write into the next layer's read (the same unfused path a control
++// vector takes), so the residual is final at the capture point.  Prefill chunks only: tokens read through decode
++// windows (the last prompt token, --short-read) are not captured; keep the spans off the last token.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace basalt::kernels {
++
++/// Allocate the accumulators for layers 0..n_layers-1 (only layers 1.. are read back by the driver) and switch capture on.
++bool capture_arm(int n_layers, int64_t n_embd, int hc, std::string& err);
++void capture_disarm();
++bool capture_active();
++
++/// Zero the accumulators and set the spans (absolute positions, half-open): span 0 = [a0, a1), span 1 = [b0, b1).
++bool capture_begin(int64_t a0, int64_t a1, int64_t b0, int64_t b1, std::string& err);
++
++/// Layer `layer`'s residual of T tokens at absolute positions p0.., rows `R + t * r_ld` (hc streams of n_embd, float).
++void capture_apply(const float* R, int64_t layer, int64_t T, int64_t r_ld, int64_t p0, void* stream);
++
++/// Read back: sum[(span * n_layers + layer) * n_embd + d] and sumsq[span * n_layers + layer] (double); synchronizes.
++bool capture_fetch(std::vector<double>& sum, std::vector<double>& sumsq, std::string& err);
++
++}  // namespace basalt::kernels
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 8c6fced3..09502d5c 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -125,6 +125,9 @@ struct CommonOptions {
+     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
+     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
+     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
++    std::string capture_out, capture_id;   ///< --capture-out PREFIX [--capture-id ID]: teacher-forced activation capture of the --tokens prompt (qwen4exp)
++    int64_t capture_span[4] = {0, 0, 0, 0};///< --capture-spans A0 A1 B0 B1: half-open token positions of the think and answer spans
++    int capture_close = 0;                 ///< --capture-close: the response holds a </think> (for the index)
+     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
+     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
+     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
+diff --git a/src/models/qwen4exp/kernels/capture.cu b/src/models/qwen4exp/kernels/capture.cu
+new file mode 100644
+index 00000000..0f1bd618
+--- /dev/null
++++ b/src/models/qwen4exp/kernels/capture.cu
+@@ -0,0 +1,158 @@
++// src/models/qwen4exp/kernels/capture.cu - see include/basalt/models/qwen4exp/kernels/capture.hpp.
++#include "basalt/models/qwen4exp/kernels/capture.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++
++namespace basalt::kernels {
++namespace {
++
++constexpr int THREADS = 256;
++
++struct State {
++    bool on = false;
++    int L = 0, hc = 0;
++    int64_t n = 0;
++    double* sum = nullptr;     // [2][L][n]
++    double* sumsq = nullptr;   // [2][L]
++    double* tok_sq = nullptr;  // scratch, tok_cap
++    int64_t tok_cap = 0;
++    int64_t span[4] = {0, 0, 0, 0};
++};
++State g;
++
++// a token's mean over its hc streams, in a fixed order (so the sum and the squared norm see the same float)
++__device__ __forceinline__ float stream_mean(const float* r, int d, int n, int hc) {
++    float s = 0.0f;
++    for (int c = 0; c < hc; ++c) s += r[(int64_t) c * n + d];
++    return s / (float) hc;
++}
++
++// one block per token: the squared L2 norm of the token's stream mean
++__global__ void sq_kernel(const float* __restrict__ R, int64_t r_ld, int n, int hc, double* __restrict__ tok_sq) {
++    const float* r = R + (int64_t) blockIdx.x * r_ld;
++    double acc = 0.0;
++    for (int d = threadIdx.x; d < n; d += THREADS) {
++        const double m = (double) stream_mean(r, d, n, hc);
++        acc += m * m;
++    }
++    __shared__ double part[THREADS / 32];
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
++    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = acc;
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        double t = 0.0;
++        for (int w = 0; w < THREADS / 32; ++w) t += part[w];   // fixed order
++        tok_sq[blockIdx.x] = t;
++    }
++}
++
++// one thread per coordinate: loops over the chunk's tokens in order (deterministic, no atomics)
++__global__ void sum_kernel(const float* __restrict__ R, int64_t r_ld, int n, int hc, int64_t T, int64_t p0, int64_t a0,
++                           int64_t a1, int64_t b0, int64_t b1, double* __restrict__ sum0, double* __restrict__ sum1,
++                           const double* __restrict__ tok_sq, double* __restrict__ sq0, double* __restrict__ sq1) {
++    const int d = blockIdx.x * THREADS + threadIdx.x;
++    if (d < n) {
++        double s0 = 0.0, s1 = 0.0;
++        for (int64_t t = 0; t < T; ++t) {
++            const int64_t pos = p0 + t;
++            const bool in0 = pos >= a0 && pos < a1, in1 = pos >= b0 && pos < b1;
++            if (!in0 && !in1) continue;
++            const double m = (double) stream_mean(R + t * r_ld, d, n, hc);
++            if (in0) s0 += m;
++            if (in1) s1 += m;
++        }
++        sum0[d] += s0;
++        sum1[d] += s1;
++    }
++    if (blockIdx.x == 0 && threadIdx.x == 0) {
++        double q0 = 0.0, q1 = 0.0;
++        for (int64_t t = 0; t < T; ++t) {
++            const int64_t pos = p0 + t;
++            if (pos >= a0 && pos < a1) q0 += tok_sq[t];
++            if (pos >= b0 && pos < b1) q1 += tok_sq[t];
++        }
++        *sq0 += q0;
++        *sq1 += q1;
++    }
++}
++
++void free_all() {
++    if (g.sum) cudaFree(g.sum);
++    if (g.sumsq) cudaFree(g.sumsq);
++    if (g.tok_sq) cudaFree(g.tok_sq);
++    g = State{};
++}
++
++}  // namespace
++
++bool capture_arm(int n_layers, int64_t n_embd, int hc, std::string& err) {
++    if (g.on) free_all();
++    if (n_layers < 1 || n_embd < 1 || hc < 1) { err = "capture: bad shape"; return false; }
++    g.L = n_layers;
++    g.n = n_embd;
++    g.hc = hc;
++    if (cudaMalloc(&g.sum, sizeof(double) * 2 * (size_t) n_layers * (size_t) n_embd) != cudaSuccess ||
++        cudaMalloc(&g.sumsq, sizeof(double) * 2 * (size_t) n_layers) != cudaSuccess) {
++        err = "capture: device allocation failed";
++        free_all();
++        return false;
++    }
++    g.on = true;
++    return true;
++}
++
++void capture_disarm() { cudaDeviceSynchronize(); free_all(); }
++
++bool capture_active() { return g.on; }
++
++bool capture_begin(int64_t a0, int64_t a1, int64_t b0, int64_t b1, std::string& err) {
++    if (!g.on) { err = "capture: not armed"; return false; }
++    cudaDeviceSynchronize();
++    if (cudaMemset(g.sum, 0, sizeof(double) * 2 * (size_t) g.L * (size_t) g.n) != cudaSuccess ||
++        cudaMemset(g.sumsq, 0, sizeof(double) * 2 * (size_t) g.L) != cudaSuccess) {
++        err = "capture: memset failed";
++        return false;
++    }
++    g.span[0] = a0; g.span[1] = a1; g.span[2] = b0; g.span[3] = b1;
++    return true;
++}
++
++void capture_apply(const float* R, int64_t layer, int64_t T, int64_t r_ld, int64_t p0, void* stream) {
++    if (!g.on || T < 1 || layer < 0 || layer >= g.L) return;
++    g.hc = (int) (r_ld / g.n);   // a row is hc streams of n_embd
++    const int64_t* s = g.span;
++    if (p0 + T <= std::min(s[0], s[2]) || p0 >= std::max(s[1], s[3])) return;   // the chunk holds no span token
++    cudaStream_t cs = (cudaStream_t) stream;
++    if (T > g.tok_cap) {
++        cudaStreamSynchronize(cs);
++        if (g.tok_sq) cudaFree(g.tok_sq);
++        g.tok_sq = nullptr;
++        g.tok_cap = 0;
++        if (cudaMalloc(&g.tok_sq, sizeof(double) * (size_t) T) != cudaSuccess) return;
++        g.tok_cap = T;
++    }
++    sq_kernel<<<(unsigned) T, THREADS, 0, cs>>>(R, r_ld, (int) g.n, g.hc, g.tok_sq);
++    double* sum0 = g.sum + ((size_t) 0 * g.L + (size_t) layer) * g.n;
++    double* sum1 = g.sum + ((size_t) 1 * g.L + (size_t) layer) * g.n;
++    sum_kernel<<<(unsigned) ((g.n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
++        R, r_ld, (int) g.n, g.hc, T, p0, s[0], s[1], s[2], s[3], sum0, sum1, g.tok_sq,
++        g.sumsq + (size_t) 0 * g.L + layer, g.sumsq + (size_t) 1 * g.L + layer);
++}
++
++bool capture_fetch(std::vector<double>& sum, std::vector<double>& sumsq, std::string& err) {
++    if (!g.on) { err = "capture: not armed"; return false; }
++    sum.assign((size_t) 2 * g.L * g.n, 0.0);
++    sumsq.assign((size_t) 2 * g.L, 0.0);
++    cudaDeviceSynchronize();
++    if (cudaMemcpy(sum.data(), g.sum, sum.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess ||
++        cudaMemcpy(sumsq.data(), g.sumsq, sumsq.size() * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
++        err = "capture: readback failed";
++        return false;
++    }
++    return true;
++}
++
++}  // namespace basalt::kernels
+diff --git a/src/models/qwen4exp/load/prefill.cpp b/src/models/qwen4exp/load/prefill.cpp
+index 781b7c98..83242978 100644
+--- a/src/models/qwen4exp/load/prefill.cpp
++++ b/src/models/qwen4exp/load/prefill.cpp
+@@ -1,5 +1,8 @@
+ #include "basalt/models/qwen4exp/shared_names.hpp"
+ #include "context.hpp"
++#include "basalt/models/qwen4exp/kernels/capture.hpp"
++
++#include <cstdio>
+ 
+ namespace basalt::models::qwen4exp::generate {
+ 
+@@ -88,6 +91,18 @@ int prefill(Context& context) {
+                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
+             };
+         }
++        const bool capturing = !o.capture_out.empty();
++        if (capturing) {   // --capture-out: the residual after every layer, averaged over the two spans (kernels/capture.hpp)
++            const int64_t* sp = o.capture_span;
++            if (sp[0] < 0 || sp[1] < sp[0] || sp[2] < sp[1] || sp[3] < sp[2] || sp[3] > n_batched) {
++                basalt::log::error("basalt generate", "--capture-spans A0 A1 B0 B1 must satisfy 0 <= A0 <= A1 <= B0 <= B1 <= %lld (the last token is not read)",
++                                   (long long) n_batched);
++                return 2;
++            }
++            if (!basalt::kernels::capture_arm((int) g.n_layers, g.n_embd, (int) g.hc, err) ||
++                !basalt::kernels::capture_begin(sp[0], sp[1], sp[2], sp[3], err))
++                return fatal_start_error(err);
++        }
+         const Clock::time_point tp0 = Clock::now();
+         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
+             return fatal_start_error(err);
+@@ -113,6 +128,52 @@ int prefill(Context& context) {
+                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
+         }
+         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
++        if (capturing) {
++            // PREFIX.bin: float32 [2][n_layer-1][n_embd] (span 0 = think, 1 = answer; row i = layer i+1: the numbering of
++            // direction.N), each = mean over the span's tokens of the mean over the hc streams; PREFIX.idx.jsonl: llama-steering-capture's
++            // fields plus `sumsq` [2][n_layer-1] (sum over the span's tokens of the squared L2 norm of that token's stream mean)
++            const int64_t* sp = o.capture_span;
++            const int L = (int) g.n_layers;
++            const int64_t N = g.n_embd;
++            std::vector<double> sum, sumsq;
++            if (!basalt::kernels::capture_fetch(sum, sumsq, err)) return fatal_start_error(err);
++            const int64_t cnt[2] = {sp[1] - sp[0], sp[3] - sp[2]};
++            std::vector<float> rec((size_t) 2 * (L - 1) * N);
++            for (int k = 0; k < 2; ++k)
++                for (int l = 1; l < L; ++l)
++                    for (int64_t d = 0; d < N; ++d)
++                        rec[((size_t) k * (L - 1) + (l - 1)) * N + d] =
++                            cnt[k] > 0 ? (float) (sum[((size_t) k * L + l) * N + d] / (double) cnt[k]) : 0.0f;
++            std::FILE* fb = std::fopen((o.capture_out + ".bin").c_str(), "ab");
++            std::FILE* fi = std::fopen((o.capture_out + ".idx.jsonl").c_str(), "ab");
++            if (!fb || !fi) return fatal_start_error("cannot open --capture-out " + o.capture_out);
++            std::fseek(fb, 0, SEEK_END);
++            const long off = std::ftell(fb);
++            std::fwrite(rec.data(), sizeof(float), rec.size(), fb);
++            std::string js = "{\"id\": \"" + o.capture_id + "\", \"offset\": " + std::to_string(off) + ", \"n_layers\": " +
++                             std::to_string(L - 1) + ", \"n_embd\": " + std::to_string(N) + ", \"n_prompt\": " + std::to_string(sp[0]) +
++                             ", \"n_think\": " + std::to_string(cnt[0]) + ", \"n_answer\": " + std::to_string(cnt[1]) + ", \"has_close\": " +
++                             (o.capture_close ? "true" : "false") + ", \"tf_n\": 0, \"tf_top1\": 0, \"tf_mean_lp\": 0.0, \"tf_first_ok\": 0" +
++                             ", \"seconds\": " + std::to_string(prefill_batched_ms / 1000.0) + ", \"n_tokens_read\": " + std::to_string(n_batched) +
++                             ", \"sumsq\": [";
++            for (int k = 0; k < 2; ++k) {
++                js += k ? ", [" : "[";
++                for (int l = 1; l < L; ++l) {
++                    char b[40];
++                    std::snprintf(b, sizeof b, "%s%.17g", l > 1 ? ", " : "", sumsq[(size_t) k * L + l]);
++                    js += b;
++                }
++                js += "]";
++            }
++            js += "]}\n";
++            std::fwrite(js.data(), 1, js.size(), fi);
++            std::fclose(fb);
++            std::fclose(fi);
++            basalt::kernels::capture_disarm();
++            basalt::log::info("basalt generate", "capture %s: %lld tokens read, think %lld, answer %lld -> %s.bin", o.capture_id.c_str(),
++                              (long long) n_batched, (long long) cnt[0], (long long) cnt[1], o.capture_out.c_str());
++            return 0;
++        }
+         prefill_ms += prefill_batched_ms;
+         pos_start = n_batched;
+         tok = o.tokens[(size_t) pos_start];
+diff --git a/src/models/qwen4exp/prefill/layer.cpp b/src/models/qwen4exp/prefill/layer.cpp
+index d707645b..8aade64a 100644
+--- a/src/models/qwen4exp/prefill/layer.cpp
++++ b/src/models/qwen4exp/prefill/layer.cpp
+@@ -4,6 +4,7 @@
+ #include "basalt/core/progress.hpp"
+ #include "basalt/models/qwen4exp/decode/layout.hpp"
+ #include "basalt/models/qwen4exp/kernels/cvec.hpp"
++#include "basalt/models/qwen4exp/kernels/capture.hpp"
+ #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+ #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
+ #include <algorithm>
+@@ -54,7 +55,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         // control vector)
+         const int64_t nl = half == 0 ? l : l + 1;
+         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+-                          !(half == 1 && basalt::kernels::cvec().covers(l));
++                          !(half == 1 && basalt::kernels::cvec().covers(l)) &&
++                          !(half == 1 && basalt::kernels::capture_active());   // capture reads the final residual
+         const core::WeightRef* wnn = nullptr;
+         if (fuse) {
+             const core::LayerView vn(*m.wt, nl);
+@@ -69,6 +71,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
+         }
+         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
+             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
++        if (half == 1 && basalt::kernels::capture_active())   // activation capture (after the control vector)
++            basalt::kernels::capture_apply(m.R, l, T, D, p0, m.cs);
+         for (size_t k = 0; half == 1 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
+             if (owner.df_layers_[k] == l) {   // the block drafter's taps: the chunk's last rows
+                 const int64_t nt = owner.dflash2_tap_rows(T);
+diff --git a/src/models/qwen4exp/qwen4exp.cmake b/src/models/qwen4exp/qwen4exp.cmake
+index ee1aa3a7..775d0a6c 100644
+--- a/src/models/qwen4exp/qwen4exp.cmake
++++ b/src/models/qwen4exp/qwen4exp.cmake
+@@ -34,6 +34,7 @@ add_library(model_qwen4exp_kernels STATIC
+   src/models/qwen4exp/kernels/kv_q4.cu
+   src/models/qwen4exp/kernels/fused_gr.cu
+   src/models/qwen4exp/kernels/cvec.cu
++  src/models/qwen4exp/kernels/capture.cu
+   src/models/qwen4exp/kernels/qsa_decode_attn.cu
+   src/models/qwen4exp/kernels/qsa_dec_attn.cu
+   src/models/qwen4exp/kernels/qsa_dec_fused.cu
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 36a7a4b8..6c460b1c 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -45,6 +45,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const
+         else if (a == "--diag-tier-ram") o.diag_tier_ram = std::atoi(next("--diag-tier-ram"));
+         else if (a == "--diag-tier-vram") o.diag_tier_vram = std::atoi(next("--diag-tier-vram"));
+         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
++        else if (a == "--capture-out") o.capture_out = next("--capture-out");
++        else if (a == "--capture-id") o.capture_id = next("--capture-id");
++        else if (a == "--capture-close") o.capture_close = 1;
++        else if (a == "--capture-spans") { for (int k = 0; k < 4; ++k) o.capture_span[k] = std::atoll(next("--capture-spans")); }
+         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
+         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
+         else if (a == "--diag-batch-check") o.diag_batch_check = true;
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index 19ce4505..50089f31 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -160,6 +160,8 @@ void usage() {
+                  "                       each slot reaching the whole --max-context (default on); off: every slot holds\n"
+                  "                       its own KV for the whole --max-context, fixed at start (needs --max-running 2+)\n"
+                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
++                 "  --capture-out PREFIX --capture-spans A0 A1 B0 B1 [--capture-id ID] [--capture-close]  qwen4exp: read --tokens as a prompt\n"
++                 "                       (prefill only, the last token is not read) and append the per-layer span means to PREFIX.bin/.idx.jsonl\n"
+                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
+                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
+                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+-- 
+2.55.0
+
