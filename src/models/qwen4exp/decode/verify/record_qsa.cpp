@@ -244,6 +244,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     stamp(l, 10);
     bool fused_gate = false;
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
+    const QsaAttnPools pools = qsa_attn_pools(st);
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
@@ -251,10 +252,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
         stamp(l, 12);
-        fused_gate = true;
-        attn_q8 = true;
-        qsa_dec_attn_seg(v_.qcur_, seg_tab, true, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs, v_.qfull_,
-                         v_.attn32_, v_.xq_);
+        fused_gate = attn_q8 = qsa_dec_attn_supported(pools, s);
+        if (fused_gate)
+            qsa_dec_attn_seg(v_.qcur_, seg_tab, st.kv_int8, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
+                             v_.qfull_, v_.attn32_, v_.xq_);
+        else
+            qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs, &seg_tab);
     } else {
     {
         {
@@ -270,7 +273,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
     qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
     stamp(l, 12);
-    const QsaAttnPools pools = qsa_attn_pools(st);
     // staged chunks and the gate in the merge, the same bits
     fused_gate = !st.kv_rot && !st.kv_hybrid &&
                  qsa_dec_attn_supported(pools, s);
