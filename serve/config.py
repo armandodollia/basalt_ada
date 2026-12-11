@@ -25,7 +25,8 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "slot-full-context", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens",
+    "experimental-speed-projection"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -272,6 +273,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
+    if a.experimental_speed_projection is not None:
+        a.sampling_launch["experimental_speed_projection"] = a.experimental_speed_projection
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}
     a.pricing_cli = set()
     for flag, attr in (("--cost-in", "cost_in"), ("--cost-out", "cost_out"),
@@ -644,6 +647,8 @@ def build_parser() -> argparse.ArgumentParser:
             ("seed", "fix the random draw, an integer")):
         ap.add_argument(f"--{key}", type=sampling_option(key.replace("-", "_")), metavar="N", default=None,
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
+    ap.add_argument("--experimental-speed-projection", action=argparse.BooleanOptionalAction, default=None,
+                    help="default experimental_speed_projection for requests that leave it out (when a control vector is loaded)")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
                     help="load an unloaded model only when this much VRAM is free, else answer 503")
     ap.add_argument("--reasoning-effort", type=str.lower, choices=("none", "low", "medium", "high", "xhigh", "max"),
