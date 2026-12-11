@@ -797,6 +797,112 @@ def _text_kinds(schema) -> tuple[bool, bool]:
     return text, null
 
 
+def _allows_array(schema) -> bool:
+    """Whether a parameter schema allows a JSON array (or is absent)."""
+    if not isinstance(schema, dict) or not schema:
+        return True
+    t = schema.get("type")
+    if t == "array" or (isinstance(t, list) and "array" in t) or "items" in schema:
+        return True
+    for k in ("anyOf", "oneOf", "allOf"):
+        branches = schema.get(k)
+        if isinstance(branches, list) and any(_allows_array(b) for b in branches):
+            return True
+    return False
+
+
+def _repair_extra_brace_before_key(text: str):
+    """Repair Qwen4's premature `}` before a trailing `"key":` inside an array of objects, e.g.
+    `[{"arguments": {...}}, "name": "..."}]` -> `[{"arguments": {...}, "name": "..."}]`.
+    Returns `(parsed, True)` on success, else `(None, False)`."""
+    s = text
+    for _ in range(16):
+        try:
+            return json.loads(s), True
+        except json.JSONDecodeError as err:
+            pos = err.pos
+            if pos >= len(s) or s[pos] != ":":
+                return None, False
+            # Walk backward from `:` over whitespace -> `"key"` -> whitespace -> `,` -> whitespace -> `}`.
+            j = pos - 1
+            while j >= 0 and s[j] in " \t\r\n":
+                j -= 1
+            if j < 0 or s[j] != '"':
+                return None, False
+            j -= 1
+            while j >= 0:
+                if s[j] == '"':
+                    bs = 0
+                    k = j - 1
+                    while k >= 0 and s[k] == "\\":
+                        bs += 1
+                        k -= 1
+                    if bs % 2 == 0:
+                        break
+                j -= 1
+            if j < 0 or s[j] != '"':
+                return None, False
+            j -= 1
+            while j >= 0 and s[j] in " \t\r\n":
+                j -= 1
+            if j < 0 or s[j] != ",":
+                return None, False
+            j -= 1
+            while j >= 0 and s[j] in " \t\r\n":
+                j -= 1
+            if j < 0 or s[j] != "}":
+                return None, False
+            s = s[:j] + s[j + 1:]
+    try:
+        return json.loads(s), True
+    except ValueError:
+        return None, False
+
+
+def _repair_json_param(value: str, schema) -> object:
+    """Targeted repair for Qwen4 malformed JSON tool parameters when `json.loads()` fails."""
+    parsed, ok = _repair_extra_brace_before_key(value)
+    if ok:
+        return parsed
+    s = value.strip()
+    if s.startswith("[") and not s.endswith("]") and _allows_array(schema):
+        for suffix in ("]", "}]"):
+            parsed, ok = _repair_extra_brace_before_key(s + suffix)
+            if ok and isinstance(parsed, list) and parsed and all(isinstance(x, dict) for x in parsed):
+                return parsed
+    return value
+
+
+def _repair_tool_call_args(name: str, args: dict, props: dict) -> dict:
+    """Repair Qwen4's sibling-parameter hoist on `tool_call(calls=...)`, where `<parameter=calls>` closes early
+    without `]` (e.g. `[{"arguments": {...}}`) and `"name"` is emitted as a sibling `<parameter=name>`."""
+    if "calls" not in args or "name" not in args:
+        return args
+    if not (name == "tool_call" or ("calls" in props and "name" not in props)):
+        return args
+    if "name" in props:
+        return args
+    sibling_name = args.get("name")
+    if not isinstance(sibling_name, str) or not sibling_name.strip():
+        return args
+    calls = args["calls"]
+    if isinstance(calls, str):
+        calls = _repair_json_param(calls, props.get("calls") or {"type": "array"})
+    if not (isinstance(calls, list) and calls and all(isinstance(c, dict) for c in calls)):
+        return args
+    missing = [c for c in calls if not c.get("name")]
+    if not missing:
+        return args
+    target = calls[-1] if not calls[-1].get("name") else (missing[0] if len(missing) == 1 else None)
+    if target is None:
+        return args
+    target["name"] = sibling_name.strip()
+    repaired = dict(args)
+    repaired["calls"] = calls
+    del repaired["name"]
+    return repaired
+
+
 def _decode_param(value: str, schema) -> object:
     """A parameter's raw text as its declared value: kept as text when the schema allows a string (`null` is None only
     where null is a type), else JSON-decoded when it parses (text when it does not)."""
@@ -806,7 +912,7 @@ def _decode_param(value: str, schema) -> object:
     try:
         return json.loads(value)
     except ValueError:
-        return value
+        return _repair_json_param(value, schema)
 
 
 def _deref(root: dict, schema):
@@ -898,6 +1004,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         if value.endswith("\n"):
             value = value[:-1]
         args[pname] = _decode_param(value, props.get(pname))
+    args = _repair_tool_call_args(name, args, props)
     return ToolCall(name=name, arguments=args)
 
 
@@ -1109,6 +1216,12 @@ class OutputParser(CodeTracker):
                 if b < 0:
                     return out
                 name = rest[a + 10:b]
+                if name == "tool_call":
+                    # Hold `tool_call` until </tool_call> so cross-parameter repairs (e.g. sibling <parameter=name>)
+                    # apply identically in streaming and non-streaming modes.
+                    self.sp += b + 1
+                    self.ss = "defer"
+                    return out
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
@@ -1313,6 +1426,17 @@ class OutputParser(CodeTracker):
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
         unfinished with no "tool_call")."""
         out = self.feed("", final=True)
+        if self.state == "call" and self.stream_tools and self.ss == "defer" and "</function>" in self.buf:
+            try:
+                body = self.buf
+                name = body.strip()[len("<function="):].split(">", 1)[0]
+                call = parse_tool_call(body, self.schemas.get(name))
+                out.append(Event("tool_call", call=call))
+            except ValueError:
+                pass
+            self.buf = ""
+            self._reset_scan()
+            return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 out.append(Event("tool_call", call=self.scall))
