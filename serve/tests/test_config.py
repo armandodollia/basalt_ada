@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -15,11 +17,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
+    ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
     budget_count,
     build_parser,
+    cost_rate,
     check_engine_flags,
     engine_flags_of,
     load_config_file,
@@ -33,6 +37,7 @@ from serve.config import (  # noqa: E402
     server_options,
     split_engine_extras,
     vision_setting,
+    video_tokens,
 )
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
@@ -106,16 +111,16 @@ class ConfigFile(unittest.TestCase):
 
     def test_the_exact_shape(self):
         p = conf({"engine": {"conversation-cache-disk-mib": 32768, "idle-sleep": 300, "pool-workers": 8, "vram-reserve-mib": 500},
-                  "models": [{"alias": "Qwen 3.8 FN", "gpu": "auto", "kv": "int8", "max-context": 262144,
+                  "models": [{"alias": "Qwen 3.8 FN", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144,
                               "model": "a.basalt", "parallel": 4, "slot-full-context": True, "vision": "dynamic"},
-                             {"alias": "DeepSeek V4.1 Flash", "gpu": "auto", "max-context": 1048576,
+                             {"alias": "DeepSeek V4.1 Flash", "gpu": [0, 1], "gpu-mode": "peer", "gpu-share": [3, 1], "max-context": 1048576,
                               "model": "b.basalt", "vision": "dynamic"}],
                   "server": {"host": "0.0.0.0", "port": 8080}})
         (qwen, _, qfile, _), (ds, _, dfile, _) = model_settings(build_parser(), ["--config", p])
-        self.assertEqual((qwen.alias, qwen.parallel, qwen.gpu, qwen.vision, qwen.idle_sleep, qwen.host, qwen.port),
-                         ("Qwen 3.8 FN", 4, "auto", "dynamic", 300, "0.0.0.0", 8080))
-        self.assertEqual((ds.alias, ds.parallel, ds.gpu, ds.vision, ds.idle_sleep, ds.host, ds.port),
-                         ("DeepSeek V4.1 Flash", None, "auto", "dynamic", 300, "0.0.0.0", 8080))
+        self.assertEqual((qwen.alias, qwen.parallel, qwen.gpu, qwen.gpu_mode, qwen.gpu_share, qwen.vision, qwen.idle_sleep, qwen.host, qwen.port),
+                         ("Qwen 3.8 FN", 4, "all", "peer", None, "dynamic", 300, "0.0.0.0", 8080))
+        self.assertEqual((ds.alias, ds.parallel, ds.gpu, ds.gpu_mode, ds.gpu_share, ds.vision, ds.idle_sleep, ds.host, ds.port),
+                         ("DeepSeek V4.1 Flash", None, "0,1", "peer", "3,1", "dynamic", 300, "0.0.0.0", 8080))
         for words in (qfile, dfile):
             self.assertEqual(flag_value(words, "--pool-workers"), "8")
             self.assertEqual(flag_value(words, "--vram-reserve-mib"), "500")
@@ -126,10 +131,10 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # slot-full-context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
 
-    def test_the_ram_guard_switch(self):
-        p = conf({"engine": {"no-ram-guard": True}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]})
+    def test_the_ram_reserve(self):
+        p = conf({"engine": {"ram-reserve-mib": 4096}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]})
         for _, _, words, _ in model_settings(build_parser(), ["--config", p]):
-            self.assertIn("--no-ram-guard", words)
+            self.assertEqual(flag_value(words, "--ram-reserve-mib"), "4096")
 
     def test_version(self):
         ap = build_parser()
@@ -207,7 +212,12 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"model": "x"}}, "in a model entry"),
                          ({"models": [entry], "engine": {"spec": None}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"spec": ""}}, "expected a string or number"),
-                         ({"models": [entry], "engine": {"control-vector-layer-range": []}}, "empty list"),
+                         ({"models": [entry], "engine": {"control-vector-layer-range": []}}, "must be a list \\[start, end\\], got \\[\\]"),
+                         ({"models": [entry], "engine": {"control-vector-layer-range": "4 44"}},
+                          'control-vector-layer-range must be a list \\[start, end\\], got "4 44"'),
+                         ({"models": [entry], "engine": {"control-vector-layer-range": [4]}}, "must be a list"),
+                         ({"models": [entry], "engine": {"kv": ["int8", "x"]}}, 'kv takes one value, got \\["int8", "x"\\]'),
+                         ({"models": [entry, {"model": "b", "control-vector-layer-range": 4}]}, "must be a list"),
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, [44]]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"control-vector-layer-range": [4, True]}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
@@ -233,10 +243,9 @@ class ConfigFile(unittest.TestCase):
 
     def test_list_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
-            "control-vector-layer-range": [4, 44], "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5,
-            "offset": ["-1", -2]}}), build_parser()).models[0].shared_words
+            "control-vector-layer-range": [4, 44], "kv": "int8", "resident_experts": True, "no-x": False, "rate": 0.5}}), build_parser()).models[0].shared_words
         self.assertEqual(engine, ["--control-vector-layer-range", "4", "44", "--kv", "int8", "--resident-experts",
-                                  "--rate", "0.5", "--offset", "-1", "-2"])
+                                  "--rate", "0.5"])
 
 
 class Precedence(unittest.TestCase):
@@ -307,6 +316,9 @@ class Precedence(unittest.TestCase):
             check_engine_flags(["--peer-device", "1"], {"--gpu"}, "cli")
         with self.assertRaisesRegex(ValueError, "gpu is a server setting"):
             check_engine_flags(["--gpu", "0,1"], {"--gpu"}, "--config c.json")
+        for flag in ("--gpu-mode", "--gpu-share"):
+            with self.assertRaisesRegex(ValueError, f"{flag[2:]} is a server setting"):
+                check_engine_flags([flag, "peer"], {flag}, "--config c.json")
 
     def test_extras(self):
         self.assertEqual(split_engine_extras(["--kv", "int8", "--resident-experts", "--seed=3", "--x", "-1"]),
@@ -438,6 +450,13 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slot_share(8192, 4), 2048)
         self.assertEqual(slot_share(512, 4), 256)                                     # never under the least slot
 
+    def test_the_slot_line_shows_each_slots_context(self):
+        from serve.config import slots_text
+        a, *_ = parse(["--parallel", "8", "--max-context", "262144"])
+        self.assertEqual(slots_text(8, 32768, a.shared_context), "slots 8 \u00d7 32768 ctx (slot-full-context: 262144 each)")
+        a, *_ = parse(["--parallel", "8", "--max-context", "262144", "--slot-full-context"])
+        self.assertEqual(slots_text(8, 262144, getattr(a, "shared_context", None)), "slots 8 \u00d7 262144 ctx")
+
     def test_parallel_conflicts_with_batch_and_slots(self):
         for flag in ("--batch", "--slots"):
             with self.assertRaisesRegex(ValueError, f"parallel and engine {flag} both set"):
@@ -460,12 +479,25 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(self.context(["--parallel", "4", "--max-context", "262144"],
                                       {"server": {"slot-full-context": True}}), 262144)
 
-    def test_answer_room_switch(self):
-        """On by default; off by --no-answer-room or the config's "answer-room": false (a switch on by default)."""
-        self.assertTrue(parse([])[0].answer_room)
-        self.assertFalse(parse(["--no-answer-room"])[0].answer_room)
-        self.assertFalse(parse([], {"server": {"answer-room": False}})[0].answer_room)
-        self.assertTrue(parse([], {"server": {"answer-room": True}})[0].answer_room)
+    def test_answer_room_setting(self):
+        """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
+        self.assertEqual(parse([])[0].answer_room, "auto")
+        self.assertEqual(parse(["--answer-room", "auto"])[0].answer_room, "auto")
+        self.assertEqual(parse(["--answer-room", "1024"])[0].answer_room, 1024)
+        self.assertEqual(parse(["--answer-room", "0"])[0].answer_room, 0)
+        self.assertEqual(parse([], {"server": {"answer-room": 4096}})[0].answer_room, 4096)
+        self.assertEqual(parse([], {"server": {"answer-room": "auto"}})[0].answer_room, "auto")
+        self.assertEqual(parse([], {"server": {}, "engine": {"answer-room": 0}})[0].answer_room, 0)
+        self.assertEqual(parse([], {"server": {"answer-room": "100"}})[0].answer_room, 100)
+        for bad in (False, True, -1, "-1", "off", "1.5", 1.5, None, [1], ""):
+            with self.subTest(config=bad), self.assertRaisesRegex(ValueError, "answer-room.*auto"):
+                parse([], {"engine": {"answer-room": bad}})
+        for bad in ("-1", "x", "1.5", "false"):
+            with self.subTest(cli=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse(["--answer-room", bad])
+        a, _, _, cli_words = parse(["--no-answer-room"])      # no longer a server flag: it goes to the engine, which refuses it
+        self.assertEqual(a.answer_room, "auto")
+        self.assertIn("--no-answer-room", cli_words)
 
 
 class EveryOption(unittest.TestCase):
@@ -476,9 +508,13 @@ class EveryOption(unittest.TestCase):
             return [c for c in act.choices][-1]
         if act.type is int or act.type is parallel_count or act.type is budget_count:
             return 7
+        if act.dest == "answer_room":
+            return 7
         if act.type is vision_setting:                      # --vision: a GPU number is a valid sample
             return "1"
-        if act.type is float:
+        if act.type is video_tokens:
+            return 1024
+        if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply
             return 0.5 if SAMPLING_KEYS[act.dest][0] is float else 7
@@ -489,8 +525,8 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and answer-room are on by default: their no- forms differ (test_grammar, test_answer_room_switch)
-            if name in ("api-key", "engine-bin", "grammar", "answer-room"):
+            # grammar is on by default: its no- form differs (test_grammar)
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
@@ -520,6 +556,8 @@ class EveryOption(unittest.TestCase):
             if flag[2:] in server:                         # the server's own: --model, --vision, ...
                 with self.assertRaises(ValueError, msg=flag):
                     load_config_file(conf({"engine": {flag: 1}}), build_parser())
+                continue
+            if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
             cli = [flag, "5"] if takes_value else [flag]
             cfgv = 5 if takes_value else True
@@ -584,17 +622,60 @@ class Startup(unittest.TestCase):
         code, err = self.run_server({"models": [entry]})
         self.assertIn("the server needs --model and the engine binary", err)
         code, err = self.run_server({"models": [{**entry, "gpu": "a,b"}], "server": {"mock-engine": True}})
-        self.assertIn("--gpu a,b: expected numbers", err)
+        self.assertIn('gpu "a,b": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md', err)
+        code, err = self.run_server({"models": [{**entry, "gpu": "0,1"}], "server": {"mock-engine": True}})
+        self.assertIn("gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md", err)
+        code, err = self.run_server({"models": [{**entry, "gpu": 0, "gpu-mode": "peer"}], "server": {"mock-engine": True}})
+        self.assertIn('gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more', err)
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "")
         self.assertEqual(code, 2)
         self.assertIn("--api-key is empty", err)
         code, err = self.run_server({"models": [entry], "server": {"api-key": "k"}})
         self.assertEqual(code, 2)
         self.assertIn("api-key can't be set in a config file", err)
+        code, err = self.run_server({"models": [entry], "server": {"api-key-file": "k.txt"}})
+        self.assertEqual(code, 2)
+        self.assertIn("api-key can't be set in a config file", err)
+        key_file = Path(TMP.name) / "key.txt"
+        key_file.write_text("s3cret\n", encoding="utf-8")
+        code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "k", "--api-key-file", str(key_file))
+        self.assertEqual(code, 2)
+        self.assertIn("give --api-key or --api-key-file, not both", err)
+        code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key-file", str(key_file) + ".missing")
+        self.assertEqual(code, 2)
+        self.assertIn("--api-key-file", err)
         code, err = self.run_server({"models": [entry], "server": {"nope": 1}})
         self.assertIn("not a server option", err)
         code, err = self.run_server({"models": [entry], "server": {"port": "abc"}})
         self.assertEqual(code, 2)
+
+    def test_model_files_are_checked_before_anything_loads(self):
+        d = Path(TMP.name)
+        fake_engine = d / "engine"
+        fake_engine.write_text("")
+        gone, gone2, folder = d / "gone.basalt", d / "gone2.basalt", d / "folder.basalt"
+        folder.mkdir(exist_ok=True)
+        eng = ["--engine-bin", str(fake_engine)]
+        code, err = self.run_server({"models": [{"model": str(gone), "alias": "Big One"}]}, *eng)
+        self.assertEqual(code, 2)
+        self.assertIn(f"[server] error: model 'Big One': file not found: {gone} (the \"model\" key in ", err)
+        self.assertNotIn("Errno", err)
+        code, err = self.run_server({"models": [{"model": str(gone)}, {"model": str(folder)}, {"model": str(gone2)}]}, *eng)
+        self.assertEqual(code, 2)
+        lines = [x for x in err.splitlines() if x.startswith("[server] error:")]
+        self.assertEqual(len(lines), 3)
+        self.assertIn(f"models[0]: file not found: {gone} ", lines[0])
+        self.assertIn(f"models[1]: {folder} is a directory", lines[1])
+        self.assertIn(f"models[2]: file not found: {gone2} ", lines[2])
+        self.assertNotIn("Errno", err)
+
+    def test_model_file_of_the_command_line(self):
+        gone = Path(TMP.name) / "gone.basalt"
+        r = subprocess.run([sys.executable, "-m", "serve.server", "--model", str(gone), "--engine-bin", sys.executable,
+                            "--port", str(free_port())], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(f"[server] error: model: file not found: {gone} (--model)", r.stderr)
+        self.assertNotIn("Errno", r.stderr)
 
 
 if __name__ == "__main__":

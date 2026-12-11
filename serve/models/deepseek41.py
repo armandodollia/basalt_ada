@@ -28,7 +28,7 @@ INVOKE_HEAD = re.compile(r'^' + re.escape(INVOKE_START) + r' name="([^"]*)">')
 PARAM_HEAD = re.compile(r'^' + re.escape(PARAM_START) + r' name="([^"]*)" string="(true|false)">')
 DSML_MARK = "\U000F2000"                # stands for the DSML marker while a message is rendered
 
-# the frontend's levels -> the encoder's scale (low, high, max or 1-100); medium is its default
+# the frontend's levels -> the encoder's scale (low 50, high 75, max 100, or 1-100); medium is the model's default (high)
 EFFORTS = {"low": "low", "medium": None, "high": "high", "max": "max"}
 
 
@@ -38,7 +38,7 @@ class DeepseekTemplate:
     source = "deepseek41 encoder (serve/models/deepseek41_encoding.py)"
 
     def render(self, messages, tools=None, add_generation_prompt=True, enable_thinking=True, reasoning_effort=None,
-               **_):
+               drop_thinking=True, **_):
         msgs = [dict(m) for m in messages]
         if tools:
             wrapped = [{"type": "function", "function": t} for t in tools]
@@ -48,24 +48,13 @@ class DeepseekTemplate:
                 msgs.insert(0, {"role": "system", "content": "", "tools": wrapped})
         mode = "thinking" if enable_thinking is not False else "chat"
         effort = EFFORTS.get(reasoning_effort, reasoning_effort)
-        text = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort)
+        text = enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort, drop_thinking=drop_thinking)
         if not add_generation_prompt and msgs and msgs[-1].get("role") in ("user", "tool", "system"):
             head = enc.ASSISTANT_SP_TOKEN
             cut = text.rfind(head)
             if cut >= 0 and text[cut + len(head):] in (enc.thinking_start_token, THINK_END):
                 text = text[:cut]
         return text
-
-
-def _hold(text: str, tags: tuple[str, ...]) -> int:
-    """Length of the longest suffix of `text` that is a proper prefix of one of `tags`."""
-    best = 0
-    for tag in tags:
-        for n in range(len(tag) - 1, best, -1):
-            if text.endswith(tag[:n]):
-                best = n
-                break
-    return best
 
 
 def _value(text: str, is_string: bool):
@@ -117,7 +106,7 @@ class DeepseekParser:
                 out.append(Event("reasoning", text))
             self.buf, self.state = self.buf[calls + len(CALLS_START):], "call"
             return True
-        keep = _hold(self.buf, (THINK_END, CALLS_GAP + CALLS_START, CALLS_START))
+        keep = frontend.hold_back(self.buf, (THINK_END, CALLS_GAP + CALLS_START, CALLS_START))
         if len(self.buf) > keep:
             out.append(Event("reasoning", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
@@ -131,7 +120,7 @@ class DeepseekParser:
                 out.append(Event("content", text))
             self.buf, self.state = self.buf[calls + len(CALLS_START):], "call"
             return True
-        keep = _hold(self.buf, (CALLS_GAP + CALLS_START, CALLS_START))
+        keep = frontend.hold_back(self.buf, (CALLS_GAP + CALLS_START, CALLS_START))
         if len(self.buf) > keep:
             out.append(Event("content", self.buf[:len(self.buf) - keep]))
             self.buf = self.buf[len(self.buf) - keep:]
@@ -188,7 +177,7 @@ class DeepseekParser:
                 self._args(out, json.dumps(self.args[self.pname], ensure_ascii=False))
             self.buf, self.sub = self.buf[end + len(PARAM_END):], "invoke"
             return True
-        keep = _hold(self.buf, (PARAM_END,))
+        keep = frontend.hold_back(self.buf, (PARAM_END,))
         text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
         self.pvalue += text
         if self.pstring:
@@ -232,10 +221,21 @@ class DeepseekParser:
 
 
 class DeepSeek41(Dialect):
+    name = "deepseek41"
+    # the encoder: DSML tools with several invokes per block, effort 1-100 or low/high/max, a system message,
+    # and `drop_thinking` (off keeps earlier turns' thinking)
+    caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
+            "supports_system_role": True, "supports_preserve_reasoning": True}
+
     def effort_level(self, level):
         return level
 
-    name = "deepseek41"
+    def template_kwargs(self, kwargs):
+        if "preserve_reasoning" not in kwargs:
+            return kwargs
+        out = dict(kwargs)
+        out["drop_thinking"] = not out.pop("preserve_reasoning")
+        return out
     in_engine_vision = True
     image_pad = enc.IMAGE_PLACEHOLDER
     image_start = ""
@@ -244,7 +244,7 @@ class DeepSeek41(Dialect):
     forced_call_ends_reply = True
     nothink_lead = CALLS_GAP
 
-    def template(self, path):
+    def template(self, source):
         return DeepseekTemplate()
 
     def parser(self, thinking, tools, stream_tools=True):

@@ -1,11 +1,11 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
 int resident_plan(Context& context) {
     auto& o = *context.o;
-    auto& set_stream_all_min = context.set_stream_all_min;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& profile = *context.profile;
@@ -14,7 +14,6 @@ int resident_plan(Context& context) {
     auto& stages = *context.stages;
     auto& srcp = *context.srcp;
     auto& pool_store = *context.pool_store;
-    auto& ram_available_at_plan = *context.ram_available_at_plan;
     auto& auto_resident_bytes = *context.auto_resident_bytes;
     auto& peer_prompt_bytes = context.peer_prompt_bytes;
     auto& xcache = *context.xcache;
@@ -23,7 +22,6 @@ int resident_plan(Context& context) {
     auto& peer_split_bytes = context.peer_split_bytes;
     auto& peer_expert_room = context.peer_expert_room;
     auto& peer = *context.peer;
-    auto& xpeers = *context.xpeers;
     auto& drive = *context.drive;
     auto& d_res = *context.d_res;
 
@@ -72,98 +70,72 @@ int resident_plan(Context& context) {
     const int64_t kMaxAutoChunk = basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 32768 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
-    // The peer tier's fill.  `exclusive` (--peer-exclusive): done before the RAM complement, which then leaves the
-    // peer's experts out, so they are read from the file here and held only on the peer.
-    auto open_peer = [&](bool exclusive) -> bool {
-        const auto tp0 = Clock::now();
-        // the GDN mixer split loads the peer's key heads after its tier is filled
+    // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
+    // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
+    // from the file here and held only on the peers.
+    auto open_peer = [&]() -> int {
+        // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        const int peer_reserve = o.peer_reserve_mib + (int) ((peer_split_bytes(d0) + peer_prompt_bytes() + (1 << 20) - 1) >> 20);
-        if (o.peer_devices.size() <= 1) {
-            if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, g.n_embd, g.n_ff, peer_reserve, o.peer_slots,
-                           err, exclusive)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
-                return false;
-            }
-            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (filled in %.1f s); with the primary's "
-                                 "%lld that is %lld of %lld on the GPUs", o.peer_device, (long long) peer.resident(), peer.gib(),
-                         std::chrono::duration<double>(Clock::now() - tp0).count(), (long long) xcache.slots(),
-                         (long long) (peer.resident() + xcache.slots()), (long long) (g.n_layers * g.n_expert));
-            return true;
+        // the RAM copy, when it is registered after the start's pass, maps itself on each card then
+        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        const uint64_t first_keep = (uint64_t) peer_split_bytes(d0) + peer_prompt_bytes();
+        TierPeers::Open in;
+        in.profile = &profile;
+        in.main = &xcache;
+        in.src = srcp;
+        in.reads = context.reads;
+        in.after = context.after;
+        in.n_layers = g.n_layers;
+        in.n_expert = g.n_expert;
+        in.n_embd = g.n_embd;
+        in.n_ff = g.n_ff;
+        in.reserve = (uint64_t) std::max(o.peer_reserve_mib, 128) << 20;
+        in.keep = [pin_map, first_keep](size_t card) -> uint64_t {
+            return ((card == 1 ? first_keep : 0) + pin_map + (1 << 20) - 1) >> 20 << 20;   // whole MiB
+        };
+        // the prompt stages, when the split is still wanted with its stages laid out (prompt_split cuts their layers)
+        in.stages = context.split_want != nullptr && *context.split_want && context.pstages != nullptr && !context.pstages->empty();
+        context.peers->set_open(in);
+        if (!context.peers->peer_open(o.gpus, err)) {
+            basalt::log::error("basalt", "%s", err.c_str());
+            return err.rfind("gpu-mode peer:", 0) == 0 ? 2 : 1;   // a refusal, or a failure
         }
-        // several tiers: every card's buffers first, then the pairs the primary does not hold dealt out by room and
-        // bandwidth (gpu_select.hpp), each card's room shared by the tiers it holds
-        const size_t np = o.peer_devices.size();
-        xpeers.clear();
-        for (size_t i = 1; i < np; ++i) xpeers.push_back(std::make_unique<basalt::core::PeerExperts>());
-        auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
-        for (size_t i = 0; i < np; ++i)
-            if (!tier(i).prepare(o.peer_devices[i], *srcp, g.n_layers, g.n_expert, g.n_embd, g.n_ff, err)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
-                return false;
-            }
-        std::vector<basalt::program::TierRoom> rooms(np);
-        for (size_t i = 0; i < np; ++i) {
-            const int dev = o.peer_devices[i];
-            size_t fb = 0, tb = 0;
-            {
-                const basalt::core::OnDevice on(dev);
-                cudaMemGetInfo(&fb, &tb);
-            }
-            const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
-                                     (dev == o.peer_device ? (uint64_t) peer_split_bytes(d0) + peer_prompt_bytes() : 0);
-            const uint64_t share = (uint64_t) std::count(o.peer_devices.begin(), o.peer_devices.end(), dev);
-            rooms[i].bytes = fb > reserve ? ((uint64_t) fb - reserve) / share : 0;
-            rooms[i].gbps = o.peer_gbps[i];
-        }
-        std::vector<std::pair<int32_t, int32_t>> ranked;
-        std::vector<uint64_t> bytes;
-        for (const auto& pr : profile)
-            if (xcache.slot_of(pr.first, pr.second) < 0) {
-                ranked.push_back(pr);
-                bytes.push_back(basalt::core::PeerExperts::slot_bytes(pr.first));
-            }
-        const std::vector<int> owner = basalt::program::spread_experts(bytes, rooms);
-        int64_t held = xcache.slots();
-        for (size_t i = 0; i < np; ++i) {
-            std::vector<std::pair<int32_t, int32_t>> pick;
-            for (size_t j = 0; j < ranked.size(); ++j)
-                if (owner[j] == (int) i) pick.push_back(ranked[j]);
-            if (!tier(i).fill(pick, err)) {
-                basalt::log::error("basalt generate", "%s", err.c_str());
-                return false;
-            }
-            held += tier(i).resident();
-            basalt::log::info("basalt generate", "peer GPU %d: %lld experts, %.2f GiB (tier %zu of %zu)", o.peer_devices[i],
-                              (long long) tier(i).resident(), tier(i).gib(), i + 1, np);
-        }
-        basalt::log::info("basalt generate", "%zu peer tiers filled in %.1f s; with the primary's %lld that is %lld of %lld "
-                             "on the GPUs", np, std::chrono::duration<double>(Clock::now() - tp0).count(),
-                          (long long) xcache.slots(), (long long) held, (long long) (g.n_layers * g.n_expert));
-        return true;
+        return 0;
     };
-    // every expert of the largest layer: what one prompt layer can read from the file (see platform::file_cache_floor)
-    uint64_t largest_layer_bytes = 0;
+    // what experts left in the file read through the OS file cache: every expert of the largest layer, and one prompt
+    // chunk's reads for the lent slots the copy leaves out (sized below, with the lent slots)
+    basalt::core::FileCache file_cache;
     for (int64_t l = 0; l < g.n_layers; ++l)
-        largest_layer_bytes = std::max<uint64_t>(largest_layer_bytes,
-                                                 (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
-    // what a prompt chunk reads from the file for the lent slots the RAM copy leaves out (see platform::file_cache_floor)
-    uint64_t prompt_file_bytes = 0;
+        file_cache.layer_bytes = std::max<uint64_t>(file_cache.layer_bytes,
+                                                    (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l));
     // --serve: free places in the RAM copy take the evicted experts (no exchange buffers)
     const bool adapt_fast_on = o.serve && o.adapt_every > 0 && o.adapt_swaps > 0;
-    // A server also leaves room for what it allocates after the RAM copy, before it is ready (the top-up below takes
-    // back whatever that does not use), and for what it takes while serving.
-    // Exchange buffers are reserved after the copy when the adaptive swaps do not use spares; the copy leaves them room.
-    const uint64_t exchange_bytes =
-        (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on)
-            ? (uint64_t) std::min<int64_t>(o.adapt_swaps, 96) * basalt::kernels::cpu::expert_layout().max_blob
-            : 0;
-    const uint64_t late = (o.serve ? basalt::platform::kLateHostBytes + serve_growth_bytes(o, g) : 0) + exchange_bytes;
-    const uint64_t resident_headroom_base =
-        o.serve ? std::max(o.resident_headroom, basalt::platform::ram_margin() + late)
-                : std::max(o.resident_headroom, basalt::platform::ram_margin() + basalt::platform::kLateHostBytes) +
-                      exchange_bytes;   // what loads after the copy, and the buffers, fit beside the margin
+    // ---- the host buffers serving takes at its peak, before the RAM copy reads the free memory: RAM held for the prompt
+    // path's two PLE row buffers and a layer split's hand-off buffers at the largest chunk a prompt may be read in, and
+    // the checkpoint blocks of every slot holding all the checkpoints it keeps
+    {
+        const int64_t chunk_max = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
+        bool ok = true;
+        if (o.serve && chunk_max > 0) {
+            for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) chunk_max * (size_t) g.n_embd * sizeof(float));
+            for (size_t i = 0; ok && i < stages.size(); ++i)   // the main card and every stage but the last hand rows on
+                for (int b = 0; ok && b < 2; ++b)
+                    ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
+        }
+        if (ok && o.serve && o.prompt_cache > 0) {
+            const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1);
+            auto reserve = [&](const basalt::core::SessionState& u) {
+                basalt::core::ConversationStateSizes z;
+                std::string ze;
+                return !basalt::core::conversation_session_sizes(g, u, z, ze) ||
+                       basalt::core::CheckpointBytes::allocator_type::reserve(z.gdn, keep, &basalt::core::kCheckpointPin);
+            };
+            ok = reserve(ss);
+            for (size_t i = 0; ok && i < stages.size(); ++i) ok = reserve(stages[i]->ss);
+        }
+        if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
+    }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
@@ -203,7 +175,7 @@ int resident_plan(Context& context) {
         in.ram_total = basalt::platform::total_physical_memory();
         // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
         in.ram_available = basalt::platform::available_memory();
-        if (basalt::core::detail::HostMemory hm; basalt::core::detail::host_available_memory(hm) && hm.available > 0)
+        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm) && hm.available > 0)
             in.ram_available = in.ram_available > 0 ? std::min(in.ram_available, hm.available) : hm.available;
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
@@ -212,11 +184,11 @@ int resident_plan(Context& context) {
         in.e_cores = topo.e_cores;
         in.hybrid = topo.is_hybrid;
         in.cpu_quota = cpu::cgroup_cpu_quota();
-        const uint64_t margin = basalt::platform::ram_margin();
-        const uint64_t head = std::max(resident_headroom_base, margin);
         const uint64_t lent_bytes =
             (lend_from >= 0 ? (uint64_t) (xcache.slots() - lend_from) * basalt::kernels::cpu::expert_layout().max_blob : 0) +
             stage_lent_bytes;
+        file_cache.prompt_file_bytes = std::min<uint64_t>(lent_bytes, basalt::platform::kPromptFileReadBytes);
+        in.file_cache = file_cache;
         in.complement_full = expert_total_bytes - std::min(expert_total_bytes, cache_fill_bytes);
         in.complement_peer_excl = in.complement_full - std::min(in.complement_full, peer_expert_room());
         // the RAM copy also holds the free places the adaptive swaps use (see set_spares)
@@ -227,13 +199,11 @@ int resident_plan(Context& context) {
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
         in.extra_full = lent_bytes + spares_full;
         in.extra_peer_excl = lent_bytes + spares_excl;
-        // the floor when the whole complement is placed is the headroom; with experts left on the SSD the plan adds the file cache's
-        in.floor_bytes = head;
-        in.margin_bytes = margin;
-        in.late_bytes = late;
-        in.layer_bytes = largest_layer_bytes;
-        prompt_file_bytes = std::min<uint64_t>(lent_bytes, basalt::platform::kPromptFileReadBytes);
-        in.prompt_file_bytes = prompt_file_bytes;
+        in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
+            in.ram_available,
+            std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
+                basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
+            o.resident_pin);
         bp::AutoGiven& gv = in.given;
         if (!(in.peer && in.serve) || o.peer_exclusive_given) {   // not applicable, or given
             gv.peer_exclusive = true;
@@ -255,11 +225,7 @@ int resident_plan(Context& context) {
         }
         const bp::AutoPlan plan = bp::choose_auto(in);
         auto_resident_bytes = plan.resident_bytes;
-        ram_available_at_plan = in.ram_available;
-        if (plan.peer_exclusive_src == bp::AutoSource::Auto && plan.peer_exclusive != o.peer_exclusive) {
-            o.peer_exclusive = plan.peer_exclusive;
-            set_stream_all_min();
-        }
+        if (plan.peer_exclusive_src == bp::AutoSource::Auto) o.peer_exclusive = plan.peer_exclusive;
         const cpu::PoolAffinity affinity = plan.pool_affinity == bp::AutoAffinity::All    ? cpu::PoolAffinity::All
                                            : plan.pool_affinity == bp::AutoAffinity::PCores ? cpu::PoolAffinity::PCores
                                                                                             : cpu::PoolAffinity::Auto;
@@ -287,7 +253,7 @@ int resident_plan(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
-        if (!open_peer(true)) return 1;
+        if (const int rc = open_peer()) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
@@ -302,17 +268,14 @@ int resident_plan(Context& context) {
     context.kMaxAutoChunk = &kMaxAutoChunk;
     context.auto_ceiling = &auto_ceiling;
     context.open_peer = open_peer;
-    context.largest_layer_bytes = &largest_layer_bytes;
-    context.prompt_file_bytes = &prompt_file_bytes;
     context.adapt_fast_on = &adapt_fast_on;
-    context.late = &late;
-    context.resident_headroom_base = &resident_headroom_base;
+    context.file_cache = &file_cache;
     context.lend_from = &lend_from;
     context.stage_held = &stage_held;
     context.pool = &pool;
     context.peer_only = &peer_only;
     context.peer_only_bytes = &peer_only_bytes;
-    return resident_load(context);
+    return split_plan(context);
 }
 
 }

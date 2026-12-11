@@ -20,7 +20,7 @@ from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
+TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 CALL = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n"
         "</parameter>\n</function>\n</tool_call>")
@@ -92,7 +92,7 @@ class Parsing(unittest.TestCase):
         for items, param in (([{"type": "item_reference", "id": "msg_1"}], "input[0]"),
                              ([{"type": "web_search_call"}], "input[0].type"),
                              ([{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}],
-                              "input[0].content[0].type"),
+                              "input[0].content[0].file_id"),
                              ([{"role": "robot", "content": "x"}], "input[0].role")):
             with self.assertRaises(ResponsesError) as e:
                 input_messages({"input": items})
@@ -125,7 +125,8 @@ class Parsing(unittest.TestCase):
         self.assertEqual([t["parameters"]["type"] for t in tools], ["object", "object"])
 
     def test_effort_and_text_format(self):
-        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}), {"enable_thinking": False})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}), {"reasoning_effort": "minimal"})
+        self.assertEqual(template_kwargs({"reasoning": {"effort": "none"}}), {"enable_thinking": False})
         self.assertEqual(template_kwargs({"reasoning": {"effort": "high"}}), {"reasoning_effort": "high"})
         self.assertEqual(template_kwargs({"reasoning": {"effort": "max"}}), {"reasoning_effort": "max"})
         self.assertEqual(template_kwargs({"reasoning": {"effort": 40}}), {"reasoning_effort": 40})

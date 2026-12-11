@@ -1,9 +1,10 @@
-"""The image encoder process, and the GPU helpers the engine and encoder environments are built from."""
+"""The image and video encoder process, and the GPU helpers the engine and encoder environments are built from."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -11,9 +12,10 @@ import time
 import uuid
 import queue
 from pathlib import Path
+from typing import NamedTuple
 
 from serve.engine import lifeline
-from serve.engine.image_source import ImageSources, load_image
+from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
 from serve.util.console import tagged
 
@@ -26,6 +28,8 @@ VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
+VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
+VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over all its groups (--video-max-tokens)
 # what Pillow decodes for a client: formats whose header gives the size that decoding will produce, and whose cost is
 # in proportion. Out: EPS (runs Ghostscript), ICO (the size checked is not the size decoded), JPEG 2000 (seconds of
 # work that stall the server).
@@ -33,12 +37,22 @@ PILLOW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP", "TIFF", "AVIF", "HEIF", "
 _decodes = threading.Semaphore(4)               # reads run outside the request turn: this bounds Pillow's memory
 
 
-def model_plan(engine_bin: str, path: str, value, words: list[str]) -> dict:
-    """The engine's choice for the gpu setting (`basalt --gpu-plan`) for a model with its flags: the cards, main first, as
-    "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", plus the lines to print once. The engine parses the flags
-    by the model's own rules first and loads nothing. ValueError with the engine's reason."""
-    text = gpu_text(value)
-    cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else [])
+def _unlink_quietly(path: Path) -> None:
+    """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
+    """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
+    cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
+    lines to print once. The engine parses the flags by the model's own rules first and loads nothing. ValueError with the
+    engine's reason."""
+    text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
+    cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
+        (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
     try:
         run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -65,12 +79,26 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     return f"unknown argument: {group[0]}" in run.stderr
 
 
+class VideoRows(NamedTuple):
+    """An encoded video: `groups` records of `rows` rows each, and each group's time in seconds."""
+    groups: int
+    rows: int
+    times: list
+
+
+def video_rows(line: str) -> VideoRows:
+    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...>` as VideoRows."""
+    w = line.split()
+    return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
+
+
 class Vision:
-    """The resident `basalt-vision` encoder: `ENC <image> <out>` lines in, embeddings out, cached by image hash."""
+    """The resident `basalt-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
+    cached by content hash."""
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
-        args = [cfg["vision_bin"], "--mmproj", cfg["mmproj"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
+        args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
         self.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-"))
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
@@ -84,6 +112,7 @@ class Vision:
         self.cache: dict[str, tuple[Path, int, int]] = {}  # LRU cache: file, image tokens, bytes
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
+        self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
 
     def _start(self):
         args, log, env = self.spawn
@@ -96,6 +125,9 @@ class Vision:
         except RuntimeError:                            # silent: it was ended, and is not left half-started
             self.stopped = True
             raise
+        if line.startswith("VIDEO "):                    # whether it reads video, before READY
+            self.video = line[6:].strip()
+            line = self._readline(VISION_READY_S, "the vision encoder did not start")
         if not line.startswith("READY"):
             raise RuntimeError("the vision encoder did not start: " + line.strip())
         self.ready_s = time.time() - t0
@@ -123,12 +155,22 @@ class Vision:
                 pass
             raise RuntimeError(f"{what}: it said nothing for {timeout:.0f} s") from None
 
+    video = None                                        # "on <release> ..." or "off <reason>", from the encoder
+
     def alive(self) -> bool:
         return not self.stopped and self.proc.poll() is None
 
+    def video_state(self):
+        """Whether the encoder reads video ("on ..." / "off <reason>"); None before it has said."""
+        return self.video
+
+    def read_video(self, source, allowed: ImageSources | None = None) -> bytes:
+        """A video's bytes, read under the request's policy (VIDEO_MAX_BYTES at most). Decoding is the encoder's."""
+        return load_image(source, allowed, VIDEO)
+
     def unload(self):
         """Stop the encoder; encoded images stay cached on disk."""
-        self.close()
+        self._quit()
         self.stopped = True
 
     def restart(self):
@@ -239,6 +281,70 @@ class Vision:
                         del self.pinned[k]
                 self._evict()
 
+    def encode_media(self, jobs: list) -> tuple[Path, list]:
+        """Encode a request's images and videos, (kind, bytes, video options) in prompt order, into one embeddings
+        file; return it and per item an image's token count or a video's VideoRows."""
+        pins = []
+        try:
+            images = self._encode_pinned([data for kind, data, _ in jobs if kind == "image"], pins)
+            parts, k = [], 0
+            for kind, data, opts in jobs:
+                if kind == "image":
+                    parts.append((images[k][0], images[k][1]))
+                    k += 1
+                else:
+                    parts.append(self._encode_video(data, opts or {}, pins))
+            combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
+            try:
+                with open(combined, "wb") as f:
+                    for path, _ in parts:
+                        f.write(path.read_bytes())
+            except BaseException:
+                combined.unlink(missing_ok=True)
+                raise
+            return combined, [r for _, r in parts]
+        finally:
+            with self.lock:
+                for k in pins:
+                    self.pinned[k] -= 1
+                    if not self.pinned[k]:
+                        del self.pinned[k]
+                self._evict()
+
+    def _encode_video(self, data: bytes, opts: dict, pins: list[str]) -> tuple[Path, VideoRows]:
+        """One video through ENCV, cached by its bytes and the sampling asked for."""
+        words = " ".join(f"{k}={opts[k]!r}" if isinstance(opts[k], float) else f"{k}={opts[k]}" for k in sorted(opts))
+        key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
+        with self.lock:
+            self._pin(key, pins)
+            if key in self.cache and key in self.videos:
+                return self.cache[key][0], self.videos[key]
+            tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
+            vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            vid.write_bytes(data)
+            try:
+                line = self._encv(vid, part, words)
+            finally:
+                _unlink_quietly(vid)
+            if not line.startswith("OK"):
+                _unlink_quietly(part)
+                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the vision encoder stopped"))
+            os.replace(part, out)                                      # published whole
+            rows = video_rows(line)
+            self.videos[key] = rows
+            return self._remember(key, out, rows.groups * rows.rows)[0], rows
+
+    def _encv(self, video: Path, out: Path, words: str) -> str:
+        """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
+        self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
+        self.proc.stdin.flush()
+        try:
+            return self._readline(VISION_ENCODE_S, "the video could not be read").strip()
+        except RuntimeError as e:
+            self.stopped = True
+            raise ValueError(str(e)) from None
+
     def _pin(self, key: str, pins: list[str]) -> None:
         self.pinned[key] = self.pinned.get(key, 0) + 1
         pins.append(key)
@@ -254,15 +360,20 @@ class Vision:
             self._pin(key, pins)
             if key in self.cache:
                 return self.cache[key]
-            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
+            # while it reads it, so a second attempt at the same image must not write under that open handle
+            tag = uuid.uuid4().hex[:8]
+            img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
-                line = self._enc(img, out)
+                line = self._enc(img, part)
             finally:                                                   # also when the pipe is gone
-                img.unlink(missing_ok=True)
+                _unlink_quietly(img)
             if not line.startswith("OK"):
+                _unlink_quietly(part)
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
+            os.replace(part, out)                                      # published whole: a reader never sees half of it
             return self._remember(key, out, int(line.split()[1]))
 
     def _enc(self, img: Path, out: Path) -> str:
@@ -289,8 +400,9 @@ class Vision:
             path, _, size = self.cache.pop(k)
             path.unlink(missing_ok=True)
             self.cache_bytes -= size
+            self.videos.pop(k, None)
 
-    def close(self):
+    def _quit(self):
         if self.proc is None:
             return
         try:
@@ -299,6 +411,11 @@ class Vision:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+
+    def close(self):
+        """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
+        self._quit()
+        shutil.rmtree(self.dir, ignore_errors=True)
 
 
 class EngineVision(Vision):
@@ -315,9 +432,18 @@ class EngineVision(Vision):
         self.cache: dict[str, tuple[Path, int, int]] = {}
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
+        self.videos: dict[str, VideoRows] = {}
 
     def attach(self, engine) -> None:
         self.engine = engine
+
+    def video_state(self):
+        """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
+        return getattr(self.engine, "video", None)
+
+    def _encv(self, video: Path, out: Path, words: str) -> str:
+        """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
+        return self.engine.encode_video(video, out, words)
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True
@@ -329,7 +455,8 @@ class EngineVision(Vision):
         pass
 
     def close(self):
-        pass
+        """Shutdown: the work folder goes with the embeddings cached in it."""
+        shutil.rmtree(self.dir, ignore_errors=True)
 
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[Path, int, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
@@ -342,22 +469,28 @@ class EngineVision(Vision):
             for k in keys:
                 self._pin(k, pins)
             todo = [k for k in dict.fromkeys(keys) if k not in self.cache]
-            jobs = [(self.dir / f"{k}.img", self.dir / f"{k}.sve") for k in todo]
+            # per attempt, as on the sidecar path: the engine holds an image while it reads it
+            tag = uuid.uuid4().hex[:8]
+            jobs = [(self.dir / f"{k}-{tag}.img", self.dir / f"{k}-{tag}.part") for k in todo]
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
                 if jobs:
                     lines = self.engine.encode_images(jobs)
-                    for k, (_, out), line in zip(todo, jobs, lines):
-                        self._remember(k, out, int(line.split()[1]))
+                    for k, (_, part), line in zip(todo, jobs, lines):
+                        n = int(line.split()[1])              # an ERR line raises here, as it did before
+                        out = self.dir / f"{k}.sve"
+                        os.replace(part, out)                 # published whole: a reader never sees half of it
+                        self._remember(k, out, n)
             finally:
-                for img, _ in jobs:
-                    img.unlink(missing_ok=True)
+                for img, part in jobs:
+                    _unlink_quietly(img)
+                    _unlink_quietly(part)
             return [self.cache[k] for k in keys]
 
 
 def gpu_text(value) -> str:
-    """The gpu setting as the engine reads it: "" (unset), "auto" or "A,B,..."; a config may give a number or a list."""
+    """A gpu setting as the engine reads it: "" (unset) or the text; a config may give a number or a list of them."""
     if value is None:
         return ""
     if isinstance(value, (list, tuple)):
@@ -365,21 +498,47 @@ def gpu_text(value) -> str:
     return str(value).strip()
 
 
-def check_gpu(value) -> None:
-    """ValueError unless the gpu setting reads as auto or distinct GPU numbers."""
-    text = gpu_text(value)
-    if text in ("", "auto"):
-        return
-    items = [x.strip() for x in text.split(",")]
-    if not all(x.isdigit() for x in items) or len(set(int(x) for x in items)) != len(items):
-        raise ValueError(text)
+GPU_MODES = ("peer", "split", "tensor")
+
+
+def check_gpu(value, mode=None, share=None) -> None:
+    """ValueError with the engine's text unless gpu, gpu-mode and gpu-share read as settings. What needs the cards (`all`)
+    or the model is left to the engine's --gpu-plan."""
+    text, mode_text, share_text = gpu_text(value), gpu_text(mode), gpu_text(share)
+    cards = None                                    # how many cards gpu names; None: not known without the engine
+    if text == "":
+        cards = 1
+    elif text != "all":
+        items = [x.strip() for x in text.split(",")]
+        if not all(x.isdigit() for x in items) or len(set(int(x) for x in items)) != len(items):
+            raise ValueError(f'gpu "{text}": expected a card number like 0, a list like 0,1 (the first is the main card), '
+                             "or all; see docs/configuration/gpus.md")
+        cards = len(items)
+    if mode_text and mode_text not in GPU_MODES:
+        raise ValueError(f'gpu-mode "{mode_text}": expected peer, split or tensor; see docs/configuration/gpus.md')
+    shown = text or "0"
+    if cards is not None and cards > 1 and not mode_text:
+        raise ValueError(f"gpu {text} names {cards} cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md")
+    if cards == 1 and mode_text:
+        raise ValueError(f'gpu-mode {mode_text}: gpu names one card (gpu "{shown}"); a mode needs two or more')
+    if cards == 1 and share_text:
+        raise ValueError(f'gpu-share: gpu names one card (gpu "{shown}"); shares need two or more')
+    if share_text:
+        items = [x.strip() for x in share_text.split(",")]
+        try:
+            numbers = [float(x) for x in items]
+        except ValueError:
+            numbers = []
+        if not numbers or not all(n > 0 and n != float("inf") for n in numbers) or (cards is not None and len(numbers) != cards):
+            n = f" ({cards} cards)" if cards is not None else ""
+            raise ValueError(f'gpu-share "{share_text}": expected one positive number per card of gpu{n}, like 3,1')
 
 
 def gpu_list(cfg: dict) -> list:
     """The cards the engine runs on, main first, as CUDA_VISIBLE_DEVICES names them (nvidia-smi numbers, or a UUID
     where the environment gave one); [] when none was chosen (the mock engine)."""
     g = gpu_text(cfg.get("gpu"))
-    if g in ("", "auto"):
+    if g in ("", "all"):
         return []
     return [int(x) if x.isdigit() else x for x in (w.strip() for w in g.split(",")) if x]
 

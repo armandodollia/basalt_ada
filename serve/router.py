@@ -15,6 +15,7 @@ import threading
 import time
 
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy
+from serve.live import LiveRequests
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 
@@ -48,13 +49,17 @@ class Router:
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
         self.worker = None
+        self.live = LiveRequests()                      # the running requests, for answer now
 
     @property
     def multi(self) -> bool:
         return len(self.services) > 1
 
     def service_for(self, name) -> object | None:
-        """The service answering to `name`: a listed name or a model file's name."""
+        """The service answering to `name`: a listed name or a model file's name. A request that names no model goes to
+        the only one configured; with several configured it names nothing and the request is the caller's 404."""
+        if name is None:
+            return None if self.multi else self.front
         if isinstance(name, str):
             for svc in self.services:
                 if name in svc.served_names():
@@ -148,6 +153,7 @@ class Router:
             self.cv.notify_all()
         for svc in self.services:
             svc.stop()
+        self.stop_telemetry()
 
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too."""
@@ -159,12 +165,18 @@ class Router:
 
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
-        if getattr(self.front, "telemetry", None) is None:
+        current = getattr(self.front, "telemetry", None)
+        if current is None or current.stopped():
             from serve.util.telemetry import Telemetry
             cards = list(dict.fromkeys(i for svc in self.services for i in (getattr(svc, "gpu_indices", None) or [0])))
             sampler = Telemetry(extra=lambda: self.shown().telemetry_extra(), gpu_indices=cards)
             for svc in self.services:
                 svc.telemetry = sampler
+
+    def stop_telemetry(self) -> None:
+        sampler = getattr(self.front, "telemetry", None)
+        if sampler is not None:
+            sampler.stop()
 
     def _start_worker(self) -> None:
         if self.worker is None:
