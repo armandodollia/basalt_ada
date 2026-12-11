@@ -1,0 +1,201 @@
+From c52be5302fd83013cf1645651d5bc66b512fdc68 Mon Sep 17 00:00:00 2001
+From: Cudecnik <>
+Date: Fri, 4 Dec 2026 13:30:33 +0400
+Subject: [PATCH 2/3] qwen4exp: batch capture mode (--capture-manifest): one
+ process, many records
+
+One load of the model, then the prompt path once per record of a JSON-lines manifest
+({"id","tokens_file","spans":[A0,A1,B0,B1],"close"}): own Prefill, own lent cache slots and a
+zeroed session state per record, the configured prefill chunk restored for each record, output
+in the same PREFIX.bin/.idx.jsonl format as one --tokens-file run per record.
+---
+ include/basalt/program/options.hpp   |  6 ++++
+ src/models/qwen4exp/load/prefill.cpp | 21 ++++++++++++
+ src/program/cli/arguments.cpp        | 10 ++++++
+ src/program/cli/help.cpp             |  2 ++
+ src/program/cli/tokens.cpp           | 51 ++++++++++++++++++++++++++++
+ src/program/cli/tokens.hpp           |  4 +++
+ 6 files changed, 94 insertions(+)
+
+diff --git a/include/basalt/program/options.hpp b/include/basalt/program/options.hpp
+index 09502d5c..006a9a9f 100644
+--- a/include/basalt/program/options.hpp
++++ b/include/basalt/program/options.hpp
+@@ -128,6 +128,12 @@ struct CommonOptions {
+     std::string capture_out, capture_id;   ///< --capture-out PREFIX [--capture-id ID]: teacher-forced activation capture of the --tokens prompt (qwen4exp)
+     int64_t capture_span[4] = {0, 0, 0, 0};///< --capture-spans A0 A1 B0 B1: half-open token positions of the think and answer spans
+     int capture_close = 0;                 ///< --capture-close: the response holds a </think> (for the index)
++    /// --capture-manifest FILE (with --capture-out): one process, many records. Each line of FILE is a JSON object
++    /// {"id": ID, "tokens_file": PATH, "spans": [A0, A1, B0, B1], "close": true|false}; the model is loaded once, the session state is zeroed
++    /// before every record and every record is read exactly as a single --tokens-file run would read it (same output files).
++    struct CaptureRecord { std::string id; std::vector<int64_t> tokens; int64_t span[4] = {0, 0, 0, 0}; bool close = false; };
++    std::string capture_manifest;
++    std::vector<CaptureRecord> capture_batch;
+     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
+     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
+     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
+diff --git a/src/models/qwen4exp/load/prefill.cpp b/src/models/qwen4exp/load/prefill.cpp
+index 83242978..60a97b37 100644
+--- a/src/models/qwen4exp/load/prefill.cpp
++++ b/src/models/qwen4exp/load/prefill.cpp
+@@ -30,6 +30,25 @@ int prefill(Context& context) {
+ 
+     // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop then starts at the
+     // last prompt position, whose prediction is the first generated token.
++    // --capture-manifest: the same prompt path once per record of the batch (the model stays loaded; each pass builds its own Prefill, lends and
++    // refills its own cache slots, and starts from a zeroed session), so every record is read exactly as a run of its own would read it.
++    const bool batch_mode = !o.capture_batch.empty();
++    const int64_t n_prompt_outer = n_prompt;
++    const int64_t chunk_configured = o.prefill_chunk;   // the pass below shrinks a fixed chunk to the prompt's size: restart each record from the setting
++    for (size_t batch_i = 0;; ++batch_i) {
++    if (batch_mode) {
++        const auto& rec = o.capture_batch[batch_i];
++        o.tokens = rec.tokens;
++        o.capture_id = rec.id;
++        o.capture_close = rec.close ? 1 : 0;
++        for (int k = 0; k < 4; ++k) o.capture_span[k] = rec.span[k];
++        o.prefill_chunk = chunk_configured;
++        if (batch_i > 0) {   // the first record starts from the state the load zeroed
++            basalt::core::session_zero(ss, g, nullptr, main_cs);
++            cudaStreamSynchronize((cudaStream_t) main_cs);
++        }
++    }
++    const int64_t n_prompt = batch_mode ? (int64_t) o.capture_batch[batch_i].tokens.size() : n_prompt_outer;   // this pass's prompt length
+     int64_t pos_start = 0;
+     basalt::prefill::Prefill prefill;
+     double prefill_batched_ms = 0;
+@@ -172,6 +191,7 @@ int prefill(Context& context) {
+             basalt::kernels::capture_disarm();
+             basalt::log::info("basalt generate", "capture %s: %lld tokens read, think %lld, answer %lld -> %s.bin", o.capture_id.c_str(),
+                               (long long) n_batched, (long long) cnt[0], (long long) cnt[1], o.capture_out.c_str());
++            if (batch_mode && batch_i + 1 < o.capture_batch.size()) continue;
+             return 0;
+         }
+         prefill_ms += prefill_batched_ms;
+@@ -192,6 +212,7 @@ int prefill(Context& context) {
+     // The last prompt token is the first verify window (T = 1).
+     context.spec_pos = &pos_start;
+     return decode(context);
++    }
+ }
+ 
+ }
+diff --git a/src/program/cli/arguments.cpp b/src/program/cli/arguments.cpp
+index 6c460b1c..0eba0133 100644
+--- a/src/program/cli/arguments.cpp
++++ b/src/program/cli/arguments.cpp
+@@ -48,6 +48,16 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const
+         else if (a == "--capture-out") o.capture_out = next("--capture-out");
+         else if (a == "--capture-id") o.capture_id = next("--capture-id");
+         else if (a == "--capture-close") o.capture_close = 1;
++        else if (a == "--capture-manifest") {
++            if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
++            o.capture_manifest = next("--capture-manifest");
++            if (const auto code = load_capture_manifest(o.capture_manifest.c_str(), o.capture_batch)) return *code;
++            // the model is sized for the LONGEST record of the batch; every record is then read as a run of its own
++            size_t longest = 0;
++            for (size_t k = 1; k < o.capture_batch.size(); ++k) if (o.capture_batch[k].tokens.size() > o.capture_batch[longest].tokens.size()) longest = k;
++            o.tokens = o.capture_batch[longest].tokens;
++            have_tokens = true;
++        }
+         else if (a == "--capture-spans") { for (int k = 0; k < 4; ++k) o.capture_span[k] = std::atoll(next("--capture-spans")); }
+         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
+         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
+diff --git a/src/program/cli/help.cpp b/src/program/cli/help.cpp
+index 50089f31..5c8fae92 100644
+--- a/src/program/cli/help.cpp
++++ b/src/program/cli/help.cpp
+@@ -162,6 +162,8 @@ void usage() {
+                  "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
+                  "  --capture-out PREFIX --capture-spans A0 A1 B0 B1 [--capture-id ID] [--capture-close]  qwen4exp: read --tokens as a prompt\n"
+                  "                       (prefill only, the last token is not read) and append the per-layer span means to PREFIX.bin/.idx.jsonl\n"
++                 "  --capture-manifest FILE  with --capture-out: one process, many records; FILE holds JSON lines {\"id\", \"tokens_file\", \"spans\": [A0,A1,B0,B1], \"close\"};\n"
++                 "                       the model loads once, the state is zeroed before each record, the output is that of one run per record\n"
+                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
+                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
+                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
+diff --git a/src/program/cli/tokens.cpp b/src/program/cli/tokens.cpp
+index 1255be10..ac04bd74 100644
+--- a/src/program/cli/tokens.cpp
++++ b/src/program/cli/tokens.cpp
+@@ -42,6 +42,57 @@ std::optional<int> load_tokens_file(const char* path, std::vector<int64_t>& toke
+     return std::nullopt;
+ }
+ 
++namespace {
++// the value text after "key": in a one-line JSON object (no nested objects, ids without quotes/backslashes)
++bool json_field(const std::string& line, const char* key, std::string& out) {
++    const std::string k = std::string("\"") + key + "\"";
++    size_t p = line.find(k);
++    if (p == std::string::npos) return false;
++    p = line.find(':', p + k.size());
++    if (p == std::string::npos) return false;
++    ++p;
++    while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
++    if (p >= line.size()) return false;
++    size_t e;
++    if (line[p] == '"') { e = line.find('"', p + 1); if (e == std::string::npos) return false; out = line.substr(p + 1, e - p - 1); return true; }
++    if (line[p] == '[') { e = line.find(']', p); if (e == std::string::npos) return false; out = line.substr(p + 1, e - p - 1); return true; }
++    e = line.find_first_of(",}", p);
++    out = line.substr(p, e == std::string::npos ? std::string::npos : e - p);
++    return true;
++}
++}  // namespace
++
++std::optional<int> load_capture_manifest(const char* path, std::vector<CommonOptions::CaptureRecord>& out) {
++    std::ifstream in(path);
++    if (!in) { basalt::log::error("basalt", "cannot open --capture-manifest %s", path); return 2; }
++    std::string line;
++    size_t n = 0;
++    while (std::getline(in, line)) {
++        ++n;
++        if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
++        CommonOptions::CaptureRecord r;
++        std::string id, tf, sp, cl;
++        if (!json_field(line, "id", id) || !json_field(line, "tokens_file", tf) || !json_field(line, "spans", sp) || id.empty() ||
++            id.find('\\') != std::string::npos) {
++            basalt::log::error("basalt", "--capture-manifest line %zu: needs id (no backslash), tokens_file and spans", n);
++            return 2;
++        }
++        r.id = id;
++        std::vector<int64_t> spans;
++        std::string e;
++        if (!parse_i64_list(sp.c_str(), spans, e) || spans.size() != 4) {
++            basalt::log::error("basalt", "--capture-manifest line %zu: spans must be four integers", n);
++            return 2;
++        }
++        for (int k = 0; k < 4; ++k) r.span[k] = spans[(size_t) k];
++        r.close = json_field(line, "close", cl) && cl.find("true") != std::string::npos;
++        if (const auto code = load_tokens_file(tf.c_str(), r.tokens)) return code;
++        out.push_back(std::move(r));
++    }
++    if (out.empty()) { basalt::log::error("basalt", "--capture-manifest %s holds no records", path); return 2; }
++    return std::nullopt;
++}
++
+ std::optional<int> load_spec_oracle(const std::string& path, std::vector<int64_t>& oracle) {
+     if (!path.empty()) {
+         std::ifstream in(path);
+diff --git a/src/program/cli/tokens.hpp b/src/program/cli/tokens.hpp
+index 6f71c901..def41304 100644
+--- a/src/program/cli/tokens.hpp
++++ b/src/program/cli/tokens.hpp
+@@ -5,11 +5,15 @@
+ #include <string>
+ #include <vector>
+ 
++#include "basalt/program/options.hpp"
++
+ 
+ namespace basalt::program::cli {
+ 
+ bool parse_i64_list(const char* text, std::vector<int64_t>& out, std::string& error);
+ std::optional<int> load_tokens_file(const char* path, std::vector<int64_t>& tokens);
++/// --capture-manifest: JSON lines {"id", "tokens_file", "spans": [A0, A1, B0, B1], "close"} -> records (ids without quotes or backslashes)
++std::optional<int> load_capture_manifest(const char* path, std::vector<CommonOptions::CaptureRecord>& out);
+ std::optional<int> load_spec_oracle(const std::string& path, std::vector<int64_t>& oracle);
+ 
+ }  // namespace basalt::program::cli
+-- 
+2.55.0
+
