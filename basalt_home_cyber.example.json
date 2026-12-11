@@ -50,11 +50,11 @@
       "reasoning-effort": "low",
       "spec": 8,
       "mtp-window": 32768,
-      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen4-35b-a3b-refusal-projection.gguf:1.0",
+      "control-vector-scaled": "C:/Users/<you>/llm/basalt-models/cvec/qwen4-35b-a3b-cyber-projection.gguf:1.0",
       "control-vector-layer-range": [12, 29],
       "cvec-mode": "project",
       "cvec-dir": "per-layer",
-      "experimental-speed-projection": false
+      "experimental-speed-projection": true
     },
     {
       "resident-experts": true,
