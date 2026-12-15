@@ -1,0 +1,132 @@
+From 1428b2e1fd18318ce2bf59d7d4b8d31d3c31a294 Mon Sep 17 00:00:00 2001
+From: armandodollia <armandodollia@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:12:43 -0600
+Subject: [PATCH] qwen4exp: serve BF16 attn_k/attn_v from the arena with the
+ BF16 GEMV/GEMM
+
+A GGUF that keeps a QSA layer's attn_k/attn_v in BF16 (the source's own type) gets them as resident
+Bf16InF32 rows, which NativeDense does not serve, so the verify windows refused the pack at load
+("blk.3.attn_k.weight is not served natively"). The three readers now take such a tensor through the
+kernels the indexer projections already use on the same input: bf16_gemv_fp32_mmvf in the per-token
+layer, bf16_gemv_fp32_mmvf_multi on the window's FP32 rows in the verify recorder (8 rows a launch, each
+row bitwise its own call), and the BF16 GEMM on mixed_bf in prefill. Quantized K/V take the native path
+as before, so stock packs run the same code.
+
+Release tree 2026-12-15 (on top of the capture patches).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/models/qwen4exp/decode/layer.cpp          | 11 ++++++--
+ .../qwen4exp/decode/verify/record_qsa.cpp     | 28 +++++++++++++------
+ src/models/qwen4exp/prefill/qsa.cpp           |  9 ++++--
+ 3 files changed, 35 insertions(+), 13 deletions(-)
+
+diff --git a/src/models/qwen4exp/decode/layer.cpp b/src/models/qwen4exp/decode/layer.cpp
+index 16de09b..9c3152f 100644
+--- a/src/models/qwen4exp/decode/layer.cpp
++++ b/src/models/qwen4exp/decode/layer.cpp
+@@ -998,12 +998,17 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+ // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
+ project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
+ // ---- 4. K and V, in Q8_K, then norm and rotate K only
+-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
++// a K or V projection the pack keeps in BF16 (the source GGUF's own type) is a resident bf16 tensor, read with the
++// indexer's FP32-activation GEMV; the others are quantized
++const bool k_bf16 = w_attnk->kind == WeightKind::Bf16InF32, v_bf16 = w_attnv->kind == WeightKind::Bf16InF32;
++SForm f_k, f_v, f_o, f_q;    if (!k_bf16 && !sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!v_bf16 && !sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!k_bf16 && !plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!v_bf16 && !plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+ // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
+ // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
+ // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
+-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
+-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
++if (k_bf16) project_bf16(x, (const uint16_t*) w_attnk->data, b.kcur, g.n_embd, g.n_head_kv * g.head_dim, stream);
++    else if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
++    if (v_bf16) project_bf16(x, (const uint16_t*) w_attnv->data, b.vcur, g.n_embd, g.n_head_kv * g.head_dim, stream);
++    else if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
+     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
+ // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).
+diff --git a/src/models/qwen4exp/decode/verify/record_qsa.cpp b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+index 909da9d..b3be4f7 100644
+--- a/src/models/qwen4exp/decode/verify/record_qsa.cpp
++++ b/src/models/qwen4exp/decode/verify/record_qsa.cpp
+@@ -34,9 +34,23 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+                     *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
+                     *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
+     if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+-    if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
+-        !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
++    // K and V may be BF16 tensors the pack keeps in BF16 (the source GGUF's own type): resident in the arena
++    auto bf16_kv = [](const WeightRef* w) { return w->kind == WeightKind::Bf16InF32 && w->data != nullptr; };
++    if (!native_of(wq, v.name("attn_q.weight"), err) ||
++        (!bf16_kv(wk) && !native_of(wk, v.name("attn_k.weight"), err)) ||
++        (!bf16_kv(wv) && !native_of(wv, v.name("attn_v.weight"), err)) || !native_of(wo, v.name("attn_output.weight"), err))
+         return false;
++    // a K or V projection: the native GGUF blocks on the q8_1 rows, or a BF16 tensor with the indexer's
++    // FP32-activation GEMV (up to 8 rows a launch, each row bitwise its own single-row call)
++    auto kv_proj = [&](const WeightRef* w, float* y, cudaStream_t q) {
++        if (!bf16_kv(w)) {
++            dense_proj(32, w->native_type, w->native_data, v_.xq_, y, (int) N, (int) (NKV * HD), n, q);
++            return;
++        }
++        for (int t0 = 0; t0 < n; t0 += 8)
++            bf16_gemv_fp32_mmvf_multi(xm + (size_t) t0 * N, N, (const uint16_t*) w->data, y + (size_t) t0 * NKV * HD,
++                                      NKV * HD, N, NKV * HD, n - t0 < 8 ? n - t0 : 8, q);
++    };
+     auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
+         native_qsa_rms_norm_weighted(data, (const float*) norm->data, data, cols, rows, EPS, cs);
+         native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, cs);
+@@ -101,8 +115,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
+         {
+             PdlScope pz(pdl, true);
+-            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
+-                       n, v_.qs_[1]);
++            kv_proj(wv, v_.vcur_, v_.qs_[1]);
+         }
+         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+         {
+@@ -123,8 +136,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         }
+         {
+             PdlScope pz(pdl, true);
+-            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
+-                       n, v_.qs_[0]);
++            kv_proj(wk, v_.kcur_, v_.qs_[0]);
+         }
+         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
+         {
+@@ -165,8 +177,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8)
+         else for (int t = 0; t < T; ++t)
+             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
+         stamp(l, 7);
+-        dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
+-        dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
++        kv_proj(wk, v_.kcur_, cs);
++        kv_proj(wv, v_.vcur_, cs);
+     }
+     if (fused_pre || fused_q4) {
+         kv_post(kv_post_args(), cs);
+diff --git a/src/models/qwen4exp/prefill/qsa.cpp b/src/models/qwen4exp/prefill/qsa.cpp
+index c23c73c..013169e 100644
+--- a/src/models/qwen4exp/prefill/qsa.cpp
++++ b/src/models/qwen4exp/prefill/qsa.cpp
+@@ -33,8 +33,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
+                           *wiqn = need(v, "indexer.q_norm.weight", err),
+                           *wikn = need(v, "indexer.k_norm.weight", err);
+     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+-    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+-    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
++    // K and V: the native GGUF blocks, or a BF16 tensor the pack keeps in BF16 (the indexer's BF16 GEMM)
++    auto kv_proj = [&](const core::WeightRef* w, float* y, const char* name) {
++        return w->kind == core::WeightKind::Bf16InF32 ? bf16_proj(m.gemm, w, m.mixed_bf, y, T, v.name(name), err)
++                                                      : native_proj(m.gemm, w, m.mixed_h, y, T, v.name(name), err);
++    };
++    if (!kv_proj(wk, m.Kc, "attn_k.weight")) return false;
++    if (!kv_proj(wv, m.Vc, "attn_v.weight")) return false;
+     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
+     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+-- 
+2.55.0.windows.3
+
