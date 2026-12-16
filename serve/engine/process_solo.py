@@ -87,7 +87,7 @@ class EngineSolo:
         if text is not None and (embeddings or not self.info.get("text_prompt")):
             ids, max_new = text.resolve(int(max_new), self.max_context)    # this engine takes ids
             text = None
-        if getattr(self, "batch", 0):
+        if getattr(self, "batch", 0) and not (score_choices or score_paths):   # scoring rows run plain (solo_turn)
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
                                              pin_session=pin_session)
             return

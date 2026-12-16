@@ -1,11 +1,12 @@
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
+import contextlib
 import queue
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineError
+from serve.engine.errors import ClientGone, EngineDied, EngineError
 from serve.prompt import PromptText
 from serve.engine.process_lines import request_err
 
@@ -226,6 +227,36 @@ class EngineSlots:
             self.admitting = max(0, getattr(self, "admitting", 0) - 1)
             self.slot_cv.notify_all()
         self.ctl.release()
+
+    @contextlib.contextmanager
+    def solo_turn(self, cancel):
+        """The request line to plain runs while no batch slot runs (a decision's scoring rows on an engine that runs
+        every request in a slot): the control lines are held, so none is admitted meanwhile. A plain run reads its
+        prompt in the solo session, which is slot 0 on an engine that says slot0_solo=1: that slot's conversation is
+        marked stale after."""
+        while True:
+            if not self.alive():
+                raise EngineDied("the engine is unavailable; this request was not sent")
+            if cancel.is_set():
+                raise ClientGone
+            with self.slot_cv:
+                idle = not any(self.slot_busy)
+            if idle and self.ctl.acquire(timeout=0.5):
+                with self.slot_cv:
+                    if not any(self.slot_busy):         # admissions take the control lines, so none starts now
+                        self.admitting = getattr(self, "admitting", 0) + 1
+                        self.ctl_epoch += 1
+                        break
+                self.ctl.release()
+            with self.slot_cv:
+                self.slot_cv.wait(timeout=0.5)
+        try:
+            yield
+        finally:
+            if self.info.get("slot0_solo") and self.slot_held:
+                with self.slot_cv:
+                    self._hold(0, 0)
+            self._release_control()
 
     SOLO_AGAIN_MAX = 2      # times a request alone in a slot returns to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... and only with this many tokens still allowed

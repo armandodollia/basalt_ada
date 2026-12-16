@@ -128,6 +128,58 @@ for line in sys.stdin:
         self.assertEqual(scores, [[0, 1], [2, 3]])
         self.assertEqual(timing["windows"], 2)
 
+    def _slot_engine(self):
+        """A 0.7.3-style single-slot engine: it runs every request in slot 0 and scores a plain GEN."""
+        script = """
+import sys
+print('INFO decision_scores=1 batch_slots=1 slot_cache=1 slot0_solo=1 solo_any_slot=1 continuous=1')
+print('READY 4096 stop', flush=True)
+for line in sys.stdin:
+    if line.startswith('GEN 1 score_choices=1,2 99'):
+        print('SCORE 0 1')
+    elif line.startswith('QUIT'):
+        break
+    else:
+        continue
+    print('DONE 0 1 1 1 length', flush=True)
+"""
+        popen = subprocess.Popen
+        with mock.patch.object(subprocess, "Popen",
+                               lambda _args, **kwargs: popen([sys.executable, "-c", script], **kwargs)):
+            engine = ProcessEngine("basalt", [])
+        self.addCleanup(engine.close)
+        return engine
+
+    def test_a_single_slot_engine_scores_plain_rows_and_marks_slot_0_stale(self):
+        engine = self._slot_engine()
+        self.assertEqual(engine.batch, 1)
+        engine.slot_held[0] = 7
+        epoch = engine.slot_epoch[0]
+        with engine.solo_turn(threading.Event()):
+            scores, _ = engine.score_paths([99], [((), [1, 2])], threading.Event())
+        self.assertEqual(scores, [[0, 1]])
+        self.assertEqual((engine.slot_held[0], engine.slot_epoch[0]), (0, epoch + 1))
+        self.assertTrue(engine.ctl.acquire(blocking=False))    # the control lines were given back
+        engine.ctl.release()
+
+    def test_the_solo_turn_waits_for_a_running_slot(self):
+        engine = self._slot_engine()
+        with engine.slot_cv:
+            engine.slot_busy[0] = True
+        entered = threading.Event()
+
+        def take():
+            with engine.solo_turn(threading.Event()):
+                entered.set()
+        worker = threading.Thread(target=take)
+        worker.start()
+        self.assertFalse(entered.wait(1.0))
+        with engine.slot_cv:
+            engine.slot_busy[0] = False
+            engine.slot_cv.notify_all()
+        self.assertTrue(entered.wait(5.0))
+        worker.join(5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

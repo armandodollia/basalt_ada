@@ -346,7 +346,8 @@ class ServiceLoad:
     @contextlib.contextmanager
     def decision_scorer(self, cancel):
         """Hold the solo engine's normal turn across a decision's scoring rows (serve/api/decision.py)."""
-        if not (getattr(self.engine, "info", {}) or {}).get("decision_scores") or getattr(self.engine, "batch", 0):
+        # a single-slot engine reports batch_slots=1 (it runs every request in that slot); more slots are refused
+        if not (getattr(self.engine, "info", {}) or {}).get("decision_scores") or getattr(self.engine, "batch", 0) > 1:
             raise ValueError("decisions require a supported engine with one serving slot")
         for _ in self._vram_gate(cancel):
             pass
@@ -354,7 +355,9 @@ class ServiceLoad:
             if self.fifo.acquire(timeout=QUEUE_BEAT_S):
                 try:
                     self.ensure_loaded()
-                    yield self.engine.score_paths
+                    batched = getattr(self.engine, "batch", 0)
+                    with (self.engine.solo_turn(cancel) if batched else contextlib.nullcontext()):
+                        yield self.engine.score_paths
                 finally:
                     self.last_request_at = time.time()
                     self.fifo.release()
