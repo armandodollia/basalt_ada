@@ -373,6 +373,14 @@ class OutputParser(CodeTracker):
                 if b < 0:
                     return out
                 name = rest[a + 10:b]
+                if name == "tool_call":
+                    # hold `tool_call` whole until </tool_call>: its repairs read across parameters (a sibling
+                    # <parameter=name>), and the streamed call must match the non-streamed one
+                    self.sp += b + 1
+                    self.ss = "defer"
+                    if self._scan_tail is not None:
+                        self._scan_tail = rest[b + 1:]
+                    return out
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
@@ -775,6 +783,17 @@ class OutputParser(CodeTracker):
         """End of generation: flush what is held (an unterminated call becomes content; an announced one is left
         unfinished with no "tool_call")."""
         out = self.feed("", final=True)
+        if self.state == "call" and self.stream_tools and self.ss == "defer" and FUNC_END in self.buf:
+            # a held `tool_call` that only misses its </tool_call>
+            try:
+                body = self.buf
+                name = body.strip()[len("<function="):].split(">", 1)[0]
+                out.append(Event("tool_call", call=parse_tool_call(body, self.schemas.get(name))))
+            except ValueError:
+                pass
+            self.buf = ""
+            self._reset_scan()
+            return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
