@@ -23,11 +23,26 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     return pass_sampling, phase_thinking
 
 
-class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+def periodic_loop(buf: list[int], limit: int, max_period: int = 32) -> int:
+    """The period p (2..max_period) of a block `buf` ends in repeating back to back over at least max(limit, 4*p)
+    tokens, else 0: a thinking loop on a phrase, which the one-token run check misses."""
+    if limit <= 0 or not buf:
+        return 0
+    n, last = len(buf), buf[-1]
+    for p in range(2, max_period + 1):
+        span = max(limit, 4 * p)
+        if n >= span and last == buf[n - 1 - p] and all(buf[n - 1 - i] == buf[n - 1 - p - i] for i in range(1, span - p)):
+            return p
+    return 0
 
-    def __init__(self):
+
+class ThinkWatch:
+    """Reads a reply's thinking for a loop: one token repeated, a phrase repeated, or code blocks piling up."""
+
+    def __init__(self, loop_tokens: int = 0):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
+        self.ids: list[int] = []                # the thinking's recent tokens, for the periodic loop check
+        self.keep = max(loop_tokens, 128) + 64
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
     def token(self, t, reasoning: bool) -> None:
@@ -35,8 +50,15 @@ class ThinkWatch:
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
+            self.ids.append(t)
+            if len(self.ids) > self.keep:
+                del self.ids[:len(self.ids) - self.keep]
         else:
             self.run_n = 0
+            self.ids.clear()
+
+    def periodic(self, limit: int) -> int:
+        return periodic_loop(self.ids, limit)
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""
