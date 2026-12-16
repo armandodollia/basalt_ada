@@ -24,7 +24,8 @@ from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
 from serve.service_stream import ServiceStream
-from serve.service_think import ServiceThink, ThinkWatch, at_text_boundary, can_close_thinking, phase_sampling
+from serve.service_think import (ServiceThink, ThinkWatch, at_text_boundary, can_close_thinking,
+                                 periodic_loop, phase_sampling)  # noqa: F401
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
@@ -227,7 +228,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
-                    watch = ThinkWatch()
+                    watch = ThinkWatch(self.thinking_loop_tokens)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -436,7 +437,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                         continue
                                     if not (live is not None and live.answer_now.is_set()):
                                         think_stagnated = watch.stagnated(piece, True, self.thinking_max_codeblocks)
-                                        if not ((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)
+                                        if not ((self.thinking_loop_tokens
+                                                 and (watch.run_n >= self.thinking_loop_tokens
+                                                      or watch.periodic(self.thinking_loop_tokens)))
                                                 or think_stagnated):
                                             pending_pieces.append(piece)
                                             continue
@@ -499,10 +502,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                period = 0 if (think_stagnated or (self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens)) \
+                                    else watch.periodic(self.thinking_loop_tokens)
+                                if (((self.thinking_loop_tokens and (watch.run_n >= self.thinking_loop_tokens or period)) or think_stagnated)
                                         and can_close_thinking(parser, detok)):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = think_stagnated or (f"repeated a {period}-token block" if period
+                                                                      else f"repeated one token {watch.run_n} times")
                                     watch.reset_fences()
                                     break
                                 if reopen_force:
