@@ -57,6 +57,30 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
+    // --capture-out (qwen4exp, kernels/capture.hpp): the common options hold it, read by the model's prompt path
+    case Flag::capture_out: o.capture_out = text; break;
+    case Flag::capture_id: o.capture_id = text; break;
+    case Flag::capture_close: o.capture_close = 1; break;
+    case Flag::capture_spans:
+        for (int k = 0; k < 4; ++k) {
+            model::FlagValue n;
+            int code = 0;
+            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::I64, n, code)) return code;
+            o.capture_span[k] = n.number;
+        }
+        break;
+    case Flag::capture_manifest: {
+        if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+        o.capture_manifest = text;
+        if (const auto code = load_capture_manifest(o.capture_manifest.c_str(), o.capture_batch)) return *code;
+        // the model is sized for the LONGEST record of the batch; every record is then read as a run of its own
+        size_t longest = 0;
+        for (size_t k = 1; k < o.capture_batch.size(); ++k)
+            if (o.capture_batch[k].tokens.size() > o.capture_batch[longest].tokens.size()) longest = k;
+        o.tokens = o.capture_batch[longest].tokens;
+        have_tokens = true;
+        break;
+    }
     case Flag::diag_batch_check: o.diag_batch_check = true; break;
     case Flag::diag_gpu_check: o.diag_gpu_check = true; break;
     case Flag::diag_gpu_same: o.diag_gpu_same = true; break;

@@ -264,6 +264,7 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
+| `experimental-speed-projection` | entry | switch (`--no-experimental-speed-projection`) | the model file's `sampling`, else on | Default `experimental_speed_projection` for a request that leaves it out, per model entry. `false` runs the entry's requests without its control vector. Over the model file's `sampling` value; a request's own wins. |
 | `control-vector` | engine | file | off | Flash-Next only. A vector at scale 1. |
 | `control-vector-scaled` | engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |

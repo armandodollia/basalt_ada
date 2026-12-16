@@ -68,6 +68,11 @@ other slots' work and must not be summed across slots.
 | `--diag-dump DIR` | CLI | DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's). |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
+| `--capture-out PREFIX` | CLI | Flash-Next only. Teacher-forced activation capture: the prompt's per-layer residual means over two token spans, appended to `PREFIX.bin` and `PREFIX.idx.jsonl`. |
+| `--capture-spans A0 A1 B0 B1` | CLI | Flash-Next only. The two capture spans, half-open token positions, `0 <= A0 <= A1 <= B0 <= B1 <=` the last prompt position. |
+| `--capture-id ID` | CLI | Flash-Next only. The capture record's id. |
+| `--capture-close` | CLI | Flash-Next only. Marks the capture record as holding a `</think>`. |
+| `--capture-manifest FILE` | CLI | Flash-Next only. A batch of capture records, one JSON object a line, read in one process. Not with `--tokens` or `--tokens-file`. |
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |

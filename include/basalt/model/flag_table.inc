@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 17f4e699be99899a4bd574ba87f6911ddbf842435ca7c0cfcbbd1cd0293610a5
+// table sha256 d80463e7a7f5b8ebd9bf59c3ef2e8bda1bd61bf8916a64792b109df779b9a76f
 // models sha256 27409313a9addd8fc6878fe9d43672ffdec8bb84d9696dfe6da0c7adc59bfab1
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -13,6 +13,11 @@ BASALT_FLAG(ablate, "--ablate", String, false, false, 0x1, 0x0, 0, "", "", "basa
 BASALT_FLAG(adapt_decay, "--adapt-decay", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_every, "--adapt-every", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(adapt_swaps, "--adapt-swaps", Int, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(capture_close, "--capture-close", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(capture_id, "--capture-id", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(capture_manifest, "--capture-manifest", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(capture_out, "--capture-out", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(capture_spans, "--capture-spans", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(checkpoint_pool_mib, "--checkpoint-pool-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(control_vector, "--control-vector", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(control_vector_layer_range, "--control-vector-layer-range", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")

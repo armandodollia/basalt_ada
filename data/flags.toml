@@ -275,6 +275,21 @@ cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text 
 ablate.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
 ablate.help = "project the post-MoE residual stream away from an external direction bank\n(a controlvector GGUF of direction.<layer> unit rows).\nOff by default"
 ablate.doc = {type = "file", default = "off", text = "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`)."}
+capture-out.flag = {value = "PREFIX", type = "string", models = ["qwen4exp"]}
+capture-out.help = "read --tokens as a prompt (prefill only, the last token is not read) and append the\nper-layer residual means of the --capture-spans to PREFIX.bin and PREFIX.idx.jsonl (steering-vector capture)"
+capture-out.doc = {binary = "CLI", type = "path prefix", default = "off", text = "Flash-Next only. Teacher-forced activation capture: the prompt's per-layer residual means over two token spans, appended to `PREFIX.bin` and `PREFIX.idx.jsonl`."}
+capture-spans.flag = {value = "A0 A1 B0 B1", type = "custom", models = ["qwen4exp"]}
+capture-spans.help = "with --capture-out: the think [A0, A1) and answer [B0, B1) token spans, half-open"
+capture-spans.doc = {binary = "CLI", type = "four integers", default = "0 0 0 0", text = "Flash-Next only. The two capture spans, half-open token positions, `0 <= A0 <= A1 <= B0 <= B1 <=` the last prompt position."}
+capture-id.flag = {value = "ID", type = "string", models = ["qwen4exp"]}
+capture-id.help = "with --capture-out: the record's id in PREFIX.idx.jsonl"
+capture-id.doc = {binary = "CLI", type = "text", default = "empty", text = "Flash-Next only. The capture record's id."}
+capture-close.flag = {models = ["qwen4exp"]}
+capture-close.help = "with --capture-out: the response holds a </think> (written to the index)"
+capture-close.doc = {binary = "CLI", text = "Flash-Next only. Marks the capture record as holding a `</think>`."}
+capture-manifest.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
+capture-manifest.help = "with --capture-out: one process, many records. FILE holds JSON lines\n{\"id\", \"tokens_file\", \"spans\": [A0,A1,B0,B1], \"close\"}; the model loads once, the state\nis zeroed before each record, and the output is that of one run per record"
+capture-manifest.doc = {binary = "CLI", type = "file", default = "off", text = "Flash-Next only. A batch of capture records, one JSON object a line, read in one process. Not with `--tokens` or `--tokens-file`."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}
@@ -657,6 +672,9 @@ force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a mode
 video-max-tokens.flag = {value = "N", type = "video-tokens", scope = "entry"}
 video-max-tokens.help = "the most image tokens one video may take over all its frames (default: the model's own budget, else 8192): frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and max_frames) and scaled down together to fit"
 video-max-tokens.doc = {type = "64 to 262144", default = "the model's own video budget, else 8192", text = "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"}
+experimental-speed-projection.flag = {action = "on-off", scope = "entry"}
+experimental-speed-projection.help = "default experimental_speed_projection for requests that leave it out, when the model loads a control vector: --no-experimental-speed-projection runs them as the stock model"
+experimental-speed-projection.doc = {type = "switch (`--no-experimental-speed-projection`)", default = "the model file's `sampling`, else on", text = "Default `experimental_speed_projection` for a request that leaves it out, per model entry. `false` runs the entry's requests without its control vector. Over the model file's `sampling` value; a request's own wins."}
 answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", scope = "entry"}
 answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
 answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}

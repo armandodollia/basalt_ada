@@ -105,6 +105,7 @@
     "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},
     "thinking-max-codeblocks": {"type": ["string", "number"], "description": "End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`)."},
     "video-max-tokens": {"type": ["string", "number"], "description": "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"},
+    "experimental-speed-projection": {"type": "boolean", "description": "Default `experimental_speed_projection` for a request that leaves it out, per model entry. `false` runs the entry's requests without its control vector. Over the model file's `sampling` value; a request's own wins."},
     "answer-room": {"type": ["string", "integer"], "description": "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
    }
   },
@@ -181,6 +182,11 @@
     "cvec-mode": {"enum": ["project", "add"], "description": "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."},
     "cvec-dir": {"type": ["string", "number"], "description": "Flash-Next only. Each layer's own direction, or layer L's everywhere."},
     "ablate": {"type": ["string", "number"], "description": "Flash-Next and Qwen4-35B-A3B: a `controlvector` GGUF of `direction.<layer>` unit rows at layers 1 to the last (layer 0 carries none), projected out of the stream after the FFN write (`h <- h - (h.v) v`)."},
+    "capture-out": {"type": ["string", "number"], "description": "Flash-Next only. Teacher-forced activation capture: the prompt's per-layer residual means over two token spans, appended to `PREFIX.bin` and `PREFIX.idx.jsonl`."},
+    "capture-spans": {"type": ["string", "number"], "description": "Flash-Next only. The two capture spans, half-open token positions, `0 <= A0 <= A1 <= B0 <= B1 <=` the last prompt position."},
+    "capture-id": {"type": ["string", "number"], "description": "Flash-Next only. The capture record's id."},
+    "capture-close": {"type": "boolean", "description": "Flash-Next only. Marks the capture record as holding a `</think>`."},
+    "capture-manifest": {"type": ["string", "number"], "description": "Flash-Next only. A batch of capture records, one JSON object a line, read in one process. Not with `--tokens` or `--tokens-file`."},
     "prefill": {"type": ["string", "number"], "description": "Flash-Next only. Prompt chunk size."},
     "no-pool": {"type": "boolean", "description": "Skip the CPU expert pool: the GPU-only floor."},
     "dump-mixed": {"type": ["string", "number"], "description": "Write residual or head inputs as f32, for bisecting."},

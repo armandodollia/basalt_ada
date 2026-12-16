@@ -5,6 +5,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/capture.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -144,10 +145,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!moe(l, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
-        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
+        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector or an
+        // activation capture, which reads the final residual)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+        const bool steer = half == 1 && basalt::kernels::cvec().covers(l), capture = half == 1 && basalt::kernels::capture_active();
+        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) && !steer && !capture;
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
@@ -174,9 +176,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
-        if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
+        if (steer || capture) {   // over the FP32 rows: --control-vector-scaled, then the capture (kernels/capture.hpp)
             r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            if (steer) basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+            if (capture) basalt::kernels::capture_apply(m.R, l, T, D, p0, m.cs);
             r_narrow(m.Rb, T * D, m.cs);
         }
     }
