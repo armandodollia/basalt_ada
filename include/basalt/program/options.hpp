@@ -113,6 +113,15 @@ struct CommonOptions {
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
+    std::string capture_out, capture_id;   ///< --capture-out PREFIX [--capture-id ID]: teacher-forced activation capture of the --tokens prompt (qwen4exp)
+    int64_t capture_span[4] = {0, 0, 0, 0};///< --capture-spans A0 A1 B0 B1: half-open token positions of the think and answer spans
+    int capture_close = 0;                 ///< --capture-close: the response holds a </think> (for the index)
+    /// --capture-manifest FILE (with --capture-out): one process, many records. Each line of FILE is a JSON object
+    /// {"id": ID, "tokens_file": PATH, "spans": [A0, A1, B0, B1], "close": true|false}; the model is loaded once, the session state is zeroed
+    /// before every record and every record is read exactly as a single --tokens-file run would read it (same output files).
+    struct CaptureRecord { std::string id; std::vector<int64_t> tokens; int64_t span[4] = {0, 0, 0, 0}; bool close = false; };
+    std::string capture_manifest;
+    std::vector<CaptureRecord> capture_batch;
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
     bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch N sessions (model/batch_check.hpp)

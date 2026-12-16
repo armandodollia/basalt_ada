@@ -15,6 +15,7 @@ first, and the RAM floor decide what stays parked; whatever cannot stay is ended
 from __future__ import annotations
 
 import collections
+import os
 import threading
 import time
 
@@ -74,14 +75,13 @@ class Router:
         return len(self.services) > 1
 
     def service_for(self, name) -> object | None:
-        """The service answering to `name`: a listed name or a model file's name. A request that names no model goes to
-        the only one configured; with several configured it names nothing and the request is the caller's 404."""
-        if name is None:
-            return None if self.multi else self.front
+        """Resolve explicit model names first, then the home installation's compatibility fallback."""
         if isinstance(name, str):
             for svc in self.services:
                 if name in svc.served_names():
                     return svc
+        if os.environ.get("BASALT_ANY_MODEL_NAME") == "1" or (name is None and not self.multi):
+            return self.front
         return None
 
     def shown(self):

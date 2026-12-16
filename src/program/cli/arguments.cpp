@@ -41,6 +41,20 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-tier-ram") o.diag_tier_ram = std::atoi(next("--diag-tier-ram"));
         else if (a == "--diag-tier-vram") o.diag_tier_vram = std::atoi(next("--diag-tier-vram"));
         else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
+        else if (a == "--capture-out") o.capture_out = next("--capture-out");
+        else if (a == "--capture-id") o.capture_id = next("--capture-id");
+        else if (a == "--capture-close") o.capture_close = 1;
+        else if (a == "--capture-manifest") {
+            if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
+            o.capture_manifest = next("--capture-manifest");
+            if (const auto code = load_capture_manifest(o.capture_manifest.c_str(), o.capture_batch)) return *code;
+            // the model is sized for the LONGEST record of the batch; every record is then read as a run of its own
+            size_t longest = 0;
+            for (size_t k = 1; k < o.capture_batch.size(); ++k) if (o.capture_batch[k].tokens.size() > o.capture_batch[longest].tokens.size()) longest = k;
+            o.tokens = o.capture_batch[longest].tokens;
+            have_tokens = true;
+        }
+        else if (a == "--capture-spans") { for (int k = 0; k < 4; ++k) o.capture_span[k] = std::atoll(next("--capture-spans")); }
         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
