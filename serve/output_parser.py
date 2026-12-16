@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 
-from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW, Event,
-                              ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen, _param_end_info,
-                              _tail, _text_kinds, _tool_properties, call_end, hold_back, parse_tool_call)
+from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, THINK_END, THINK_QUOTE_WINDOW,
+                              Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS, _decode_param, _may_reopen,
+                              _param_end_info, _tail, _text_kinds, _tool_properties, call_end, hold_back,
+                              parse_tool_call)
 
 
 class JsonPrefix:
@@ -410,6 +411,14 @@ class OutputParser(CodeTracker):
                 if b < 0:
                     return out
                 name = rest[a + 10:b]
+                if name == "tool_call":
+                    # hold `tool_call` whole until </tool_call>: its repairs read across parameters (a sibling
+                    # <parameter=name>), and the streamed call must match the non-streamed one
+                    self.sp += b + 1
+                    self.ss = "defer"
+                    if self._scan_tail is not None:
+                        self._scan_tail = rest[b + 1:]
+                    return out
                 self.scall = ToolCall(name=name, arguments={})
                 self.sdeclared = _tool_properties(self.schemas.get(name))
                 out.append(Event("tool_start", call=self.scall))
@@ -813,6 +822,17 @@ class OutputParser(CodeTracker):
         unfinished with no "tool_call").  `capped`: the token cap ended the output, so an unterminated call is cut,
         not text, and is dropped as the other dialects' parsers drop one."""
         out = self.feed("", final=True)
+        if self.state == "call" and self.stream_tools and self.ss == "defer" and FUNC_END in self.buf:
+            # a held `tool_call` that only misses its </tool_call>
+            try:
+                body = self.buf
+                name = body.strip()[len("<function="):].split(">", 1)[0]
+                out.append(Event("tool_call", call=parse_tool_call(body, self.schemas.get(name))))
+            except ValueError:
+                pass
+            self.buf = ""
+            self._reset_scan()
+            return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
