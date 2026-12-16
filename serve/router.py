@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import os
 import threading
 import time
 
@@ -219,16 +220,22 @@ class Router(RouterQueue, RouterStatus):
             raise ServerStarting(self.starting_text())
 
     def service_for(self, name) -> object | None:
-        """A listed id first, then a file name. Only a single name may be omitted."""
+        """A listed id first, then a file name. Only a single name may be omitted.
+        BASALT_ANY_MODEL_NAME=1 sends any unmatched or missing name to the first service."""
+        any_name = os.environ.get("BASALT_ANY_MODEL_NAME") == "1"
         if name is None:
-            return self.front if self.one_name else None
+            return self.front if (self.one_name or any_name) else None
         if self.registry is not None:
-            return self.registry.service_for(name)
+            svc = self.registry.service_for(name)
+            return svc if svc is not None else (self.front if any_name else None)
         if isinstance(name, str):
             match = next((svc for group in (self.services, self.adapted) for svc in group if name == svc.model), None)
             if match is not None:
                 return match
-            return next((svc for svc in self.services if name in svc.served_names()), None)
+            match = next((svc for svc in self.services if name in svc.served_names()), None)
+            if match is not None:
+                return match
+        return self.front if any_name else None
 
     def shown(self):
         """The status routes show a swap target, an externally held model, the current model, or the first."""

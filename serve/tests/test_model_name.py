@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -152,6 +154,32 @@ class SeveralModels(Base):
         for path in PATHS:
             with self.subTest(path=path):
                 self.assert_name_404(path, "")
+
+
+class AnyModelName(Base):
+    """BASALT_ANY_MODEL_NAME=1 (the home install): with several models, a missing or unknown name goes to the first
+    one, and a listed name still goes to its own."""
+    MODELS = (("First", "first.basalt"), ("Second", "second.basalt"))
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"BASALT_ANY_MODEL_NAME": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        super().setUp()
+
+    def test_unknown_or_missing_names_go_to_the_first_model(self):
+        for path, body in PATHS.items():
+            for extra in ({}, {"model": None}, {"model": "home-client-alias"}):
+                with self.subTest(path=path, extra=extra):
+                    status, raw = self.post(path, {**body, **extra})
+                    self.assertEqual(status, 200, raw)
+                    if path != "/v1/messages/count_tokens":
+                        self.assertIn('"First"', raw)
+
+    def test_a_listed_name_keeps_its_own_model(self):
+        status, raw = self.post("/v1/chat/completions", {"model": "Second", **PATHS["/v1/chat/completions"]})
+        self.assertEqual(status, 200, raw)
+        self.assertIn('"Second"', raw)
 
 
 if __name__ == "__main__":
