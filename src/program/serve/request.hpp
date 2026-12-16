@@ -59,6 +59,7 @@ protected:
     int req_ppl_t{};
     long long req_score{};
     int req_score_top{};
+    std::vector<int64_t> req_score_choices;   // score_choices=ID,...: the final prompt row's logits of these tokens (a SCORE line)
     int req_clip{};
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};

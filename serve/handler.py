@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+from serve.api import decision as decision_api
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
@@ -224,6 +225,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             """What this request may name as an image, from its own connection."""
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
+
+        def _decision(self, req):
+            """POST /v1/decision: finite-choice fields scored from the candidates' raw logits (serve/api/decision.py)."""
+            parts = decision_api.request_parts(req)
+            self._take_turn()
+            self.svc.load()
+            cancel = self._client_cancel()
+            with self.svc.decision_scorer(cancel) as score:
+                result = decision_api.decide(self.svc, parts, score, cancel)
+            self._json(200, result)
 
         def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
@@ -731,6 +742,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._openai(req)
                     elif path == "/v1/completions":
                         self._completions(req)
+                    elif path == "/v1/decision":
+                        self._decision(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":
                         self._kobold_generate(req)
                     elif path == "/api/extra/tokencount":

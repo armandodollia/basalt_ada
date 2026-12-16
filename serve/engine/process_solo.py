@@ -1,6 +1,7 @@
 """A single run: one request on the engine's request line."""
 from __future__ import annotations
 
+import math
 import queue
 import time
 
@@ -14,15 +15,58 @@ from serve.engine.process_lines import request_err
 class EngineSolo:
     """ProcessEngine's single-request generation."""
 
+    def _score_choices(self, ids, choices, cancel):
+        """Read the final prompt row for the listed tokens, including tokens outside the model's top picks."""
+        scores = None
+        for item in self.generate(ids, 1, {}, cancel, score_choices=choices):
+            if isinstance(item, list):
+                scores = item
+        if cancel.is_set():
+            return []
+        if scores is None or len(scores) != len(choices) or not all(math.isfinite(x) for x in scores):
+            raise EngineError("the engine did not return a finite score for every candidate token")
+        return scores
+
+    def score_paths(self, ids, points, cancel):
+        """Return candidate logits and engine timing for one group of branches with the same prompt: packed in the
+        engine's branch sessions when it says `decision_context=N` and they fit, else one scored prompt per point."""
+        timing = {"prompt_ms": 0, "windows": 0}
+        context = int(self.info.get("decision_context") or 0)
+        if len(ids) + max(len(suffix) for suffix, _ in points) <= context:
+            rows = [row for row in self.generate(ids, 1, {}, cancel, score_paths=points) if isinstance(row, list)]
+            if cancel.is_set():
+                return [], {}
+            if rows == [[]]:
+                timing.update(prompt_ms=self.last["prompt_ms"], reused=self.last.get("reused", 0))
+            else:
+                if len(rows) != len(points) or any(
+                    len(row) != len(choices) or not all(math.isfinite(value) for value in row)
+                    for row, (_, choices) in zip(rows, points)
+                ):
+                    raise EngineError("the engine did not return a finite score for every candidate token")
+                return rows, self.last
+
+        rows = []
+        for suffix, choices in points:
+            if cancel.is_set():
+                break
+            rows.append(self._score_choices(ids + list(suffix), choices, cancel))
+            last = self.last or {}
+            timing.setdefault("reused", last.get("reused", 0))
+            timing["prompt_ms"] += last.get("prompt_ms", 0)
+            timing["windows"] += last.get("windows", 1)
+        return rows, timing
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
-                 pin_session=False):
+                 pin_session=False, score_choices=(), score_paths=()):
         """Yield token ids, and None as a 10 s heartbeat while the engine is quiet. An early-leaving consumer or
         `cancel` makes the engine STOP. `stop_soon` (an Event), once set, makes it STOP too, but the tokens of the
         windows already under way still come and the generator ends at the DONE: the engine holds exactly the prompt
         and every token yielded but the last, so a next request that extends them reads only its new tokens."""
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
-            yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session)
+            yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
+                                           score_choices, score_paths)
             return
         emitted = False
         try:
@@ -35,7 +79,8 @@ class EngineSolo:
             if not cancel.is_set():
                 yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon, pin_session)
 
-    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session):
+    def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
+                       score_choices=(), score_paths=()):
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
@@ -57,6 +102,11 @@ class EngineSolo:
         else:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+            if score_choices:
+                head += " score_choices=" + ",".join(map(str, score_choices))
+            if score_paths:
+                head += " score_paths=" + ";".join(",".join(map(str, suffix)) + ":" + ",".join(map(str, choices))
+                                                   for suffix, choices in score_paths)
             payload = f"{head} {','.join(str(int(t)) for t in ids)}\n"
         proc, wlock = self.proc, self._wlock()
         try:
@@ -114,6 +164,12 @@ class EngineSolo:
                     raise self._died()
                 heard = time.monotonic()                  # any line counts as output
                 beat = heard
+                if (score_choices or score_paths) and line.startswith("SCORE "):
+                    yield [float(value) for value in line.split()[1:]]
+                    continue
+                if score_paths and line.rstrip() == "SCORE_UNAVAILABLE":
+                    yield []
+                    continue
                 if line.startswith("P "):
                     lp = logprob_line(line.split()[1:])
                     continue

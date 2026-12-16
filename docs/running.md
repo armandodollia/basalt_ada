@@ -83,6 +83,31 @@ When the card has free memory for the read's buffers, the read keeps them outsid
 decoding slots' experts where they are, so it does not change their replies. On a card without that room the read
 borrows the cache's last slots, and a reply decoding beside it can then differ by near-ties.
 
+## Finite decisions: `POST /v1/decision`
+
+`POST /v1/decision` scores allowed answers on a qwen4exp engine serving one slot (a model entry without `parallel`). Send a
+model name, instructions, a shared schema, and an array of context strings. Each context gets a decision and a field map.
+Each field includes its selected value, probability, number of scored trie nodes and whether it used the full tree.
+
+```json
+{
+  "model": "home",
+  "instructions": "Choose the color named in the context.",
+  "schema": {
+    "color": {"type": "enum", "description": "Color", "choices": ["red", "light blue", "green"]}
+  },
+  "contexts": ["The color is light blue."]
+}
+```
+
+The schema accepts enums, booleans, bounded integers and numbers on a finite grid, with up to 255 values per field.
+The default `auto` mode scores the full tree up to `tree_max` values (128 by default) and follows the likeliest branch on larger
+fields. Set `mode` to `tree` for the full distribution or `greedy` to follow one path. Probabilities are conditional on the
+allowed choices. A decision holds the same engine turn as a chat request. Each branching point is one scored prompt
+(`GEN 1 score_choices=...`): the engine reads the prompt's new tokens past the cached prefix and returns the candidates'
+raw logits at its last row. `usage.scored_rows` counts the branching points scored and `timings.rounds` the windows that
+evaluated them. A server with several slots answers 400.
+
 ## The console log
 
 Every line starts with `[server]`. Values are `key=value`. Start-up prints a legend, a line per model, `ready`, `loaded`, `kv`, `slots`.

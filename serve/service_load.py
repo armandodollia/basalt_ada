@@ -1,16 +1,17 @@
 """Loading and unloading the model, the VRAM reserve, parking, sleep and wake."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import subprocess
 import threading
 import time
 
-from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, WakeBlocked
+from serve.engine.errors import ClientGone, EngineDied, EngineStartError, EngineStuck, GpuBusy, WakeBlocked
 from serve.util import vram
 from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
-from serve.service_core import Outcome, RamShort
+from serve.service_core import QUEUE_BEAT_S, Outcome, RamShort
 
 
 class ServiceLoad:
@@ -341,6 +342,24 @@ class ServiceLoad:
         """Hold the caller until a running load or wake ends, on the same fifo as a request; raises the load's error."""
         if self.loading:
             self.load()
+
+    @contextlib.contextmanager
+    def decision_scorer(self, cancel):
+        """Hold the solo engine's normal turn across a decision's scoring rows (serve/api/decision.py)."""
+        if not (getattr(self.engine, "info", {}) or {}).get("decision_scores") or getattr(self.engine, "batch", 0):
+            raise ValueError("decisions require a supported engine with one serving slot")
+        for _ in self._vram_gate(cancel):
+            pass
+        while not cancel.is_set():
+            if self.fifo.acquire(timeout=QUEUE_BEAT_S):
+                try:
+                    self.ensure_loaded()
+                    yield self.engine.score_paths
+                finally:
+                    self.last_request_at = time.time()
+                    self.fifo.release()
+                return
+        raise ClientGone
 
     def swap_out(self):
         """End the engine for another model's turn: no request runs (the router drained them). A sleeping engine gets

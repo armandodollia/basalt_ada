@@ -250,7 +250,7 @@ std::string Engine::info_words() {
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
     char line[1200];
     std::snprintf(line, sizeof line,
-                  "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
+                  "decision_scores=1 kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                   "vram_free_mib=%lld cvec=%s ablate=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "

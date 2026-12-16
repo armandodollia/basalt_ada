@@ -7,7 +7,9 @@ Protocol (one line each):
     sessions hold together then (the ceiling of the start's `kv` line).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
-    `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
+    `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `GEN 1 score_choices=<id,...> <ids>` returns
+    `SCORE <logit> ...` in candidate order before the normal reply; `GEN 1 score_paths=<suffix>:<candidates>;... <ids>` (an engine that
+    says `decision_context=N`) one SCORE line per point, or SCORE_UNAVAILABLE when its branch sessions cannot fit. `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
     message ends with the pool's reason); the server answers each as a request over the context (a 400).
