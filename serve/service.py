@@ -30,6 +30,19 @@ from serve.service_prompt import ServicePrompt
 from serve.service_raw import ServiceRaw
 
 
+def periodic_loop(buf: list[int], limit: int, max_period: int = 32) -> int:
+    """The period p (2..max_period) of a block `buf` ends in repeating back to back over at least max(limit, 4*p)
+    tokens, else 0: a thinking loop on a phrase, which the one-token run check misses."""
+    if limit <= 0 or not buf:
+        return 0
+    n, last = len(buf), buf[-1]
+    for p in range(2, max_period + 1):
+        span = max(limit, 4 * p)
+        if n >= span and last == buf[n - 1 - p] and all(buf[n - 1 - i] == buf[n - 1 - p - i] for i in range(1, span - p)):
+            return p
+    return 0
+
+
 def meminfo_mib(field: str) -> int | None:
     """A field of /proc/meminfo in MiB; None where there is no such file."""
     try:
@@ -356,6 +369,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    think_ids: list[int] = []           # the thinking's recent tokens, for the periodic loop check
+                    think_keep = max(self.thinking_loop_tokens, 128) + 64
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
@@ -483,8 +498,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
+                                    think_ids.append(t)
+                                    if len(think_ids) > think_keep:
+                                        del think_ids[:len(think_ids) - think_keep]
                                 else:
                                     run_n = 0
+                                    think_ids.clear()
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -531,10 +550,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceCore
                                     think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
                                     if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
                                         think_stagnated = f"completed {think_fences // 2} code blocks"
-                                if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                period = 0 if (think_stagnated or run_n >= self.thinking_loop_tokens) \
+                                    else periodic_loop(think_ids, self.thinking_loop_tokens)
+                                if (((self.thinking_loop_tokens and (run_n >= self.thinking_loop_tokens or period)) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {run_n} times"
+                                    loop_reason = think_stagnated or (f"repeated a {period}-token block" if period
+                                                                      else f"repeated one token {run_n} times")
                                     think_fences, think_fence_carry = 0, ""
                                     break
                                 if reopen_force:
