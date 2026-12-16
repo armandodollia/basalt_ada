@@ -243,8 +243,8 @@ Flow Request::parse() {
     }
     n = (int64_t) ids.size();
     if (!req_score_choices.empty() &&
-        (max_new != 1 || geni || runtime_.admit_slot >= 0 || req_ppl >= 0 || req_score >= 0 ||
-         req_bias_present || !req_grammar_text.empty() || req_logprobs >= 0)) {
+        (max_new != 1 || geni || runtime_.admit_slot >= 0 || runtime_.solo_slot >= 0 || req_ppl >= 0 ||
+         req_score >= 0 || req_bias_present || !req_grammar_text.empty() || req_logprobs >= 0)) {
         std::printf("ERR score_choices: expected a solo, unmodified text logits request\n");
         return Flow::next;
     }

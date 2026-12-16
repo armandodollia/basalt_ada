@@ -85,8 +85,9 @@ borrows the cache's last slots, and a reply decoding beside it can then differ b
 
 ## Finite decisions: `POST /v1/decision`
 
-`POST /v1/decision` scores allowed answers on a qwen4exp engine serving one slot (a model entry without `parallel`). Send a
-model name, instructions, a shared schema, and an array of context strings. Each context gets a decision and a field map.
+`POST /v1/decision` scores allowed answers on a qwen4exp engine serving one slot (a model entry with `max-running` unset
+or 1). Send a model name, instructions, a shared schema, and an array of context strings. Each context gets a decision
+and a field map.
 Each field includes its selected value, probability, number of scored trie nodes and whether it used the full tree.
 
 ```json

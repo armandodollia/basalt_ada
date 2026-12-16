@@ -1,4 +1,5 @@
 """Finite-choice validation, compiled paths and probability accounting."""
+import contextlib
 import math
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from unittest import mock
 from serve.api.decision import decide, request_parts, score_tree
 from serve.engine.errors import ClientGone
 from serve.engine.process import ProcessEngine
+from serve.service_load import ServiceLoad
 from serve.util.text import ByteTokenizer
 
 
@@ -179,6 +181,29 @@ for line in sys.stdin:
             engine.slot_cv.notify_all()
         self.assertTrue(entered.wait(5.0))
         worker.join(5.0)
+
+    def test_the_scorer_takes_one_slot_and_refuses_more(self):
+        """decision_scorer: a one-slot batch engine scores inside its solo turn; more slots are refused."""
+        turns = []
+
+        @contextlib.contextmanager
+        def solo_turn(_cancel):
+            turns.append("in")
+            yield
+            turns.append("out")
+
+        def svc(batch):
+            engine = SimpleNamespace(info={"decision_scores": 1}, batch=batch, score_paths="score", solo_turn=solo_turn)
+            return SimpleNamespace(engine=engine, fifo=threading.Lock(), _vram_gate=lambda _c: iter(()),
+                                   ensure_loaded=lambda: None, last_request_at=0)
+        one = svc(1)
+        with ServiceLoad.decision_scorer(one, threading.Event()) as score:
+            self.assertEqual((score, turns), ("score", ["in"]))
+        self.assertEqual(turns, ["in", "out"])
+        self.assertFalse(one.fifo.locked())
+        with self.assertRaisesRegex(ValueError, "one serving slot"):
+            with ServiceLoad.decision_scorer(svc(2), threading.Event()):
+                pass
 
 
 if __name__ == "__main__":
