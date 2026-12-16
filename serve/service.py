@@ -23,7 +23,7 @@ from serve.service_status import ServiceStatus
 from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
-from serve.service_think import ServiceThink, ThinkWatch, phase_sampling
+from serve.service_think import ServiceThink, ThinkWatch, periodic_loop, phase_sampling  # noqa: F401
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
@@ -204,7 +204,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
-                    watch = ThinkWatch()
+                    watch = ThinkWatch(self.thinking_loop_tokens)
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -358,10 +358,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     break
                                 think_stagnated = watch.stagnated(piece, parser.state == "reasoning",
                                                                   self.thinking_max_codeblocks)
-                                if (((self.thinking_loop_tokens and watch.run_n >= self.thinking_loop_tokens) or think_stagnated)
+                                period = 0 if (think_stagnated or watch.run_n >= self.thinking_loop_tokens) \
+                                    else watch.periodic(self.thinking_loop_tokens)
+                                if (((self.thinking_loop_tokens and (watch.run_n >= self.thinking_loop_tokens or period)) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
-                                    loop_reason = think_stagnated or f"repeated one token {watch.run_n} times"
+                                    loop_reason = think_stagnated or (f"repeated a {period}-token block" if period
+                                                                      else f"repeated one token {watch.run_n} times")
                                     watch.reset_fences()
                                     break
                                 if reopen_force:
