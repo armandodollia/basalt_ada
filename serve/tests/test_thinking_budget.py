@@ -191,6 +191,38 @@ class ThinkingBudget(unittest.TestCase):
         extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
         self.assertEqual(second, first + self.tok.encode("Let me see. " + "0" * 256) + extra)
 
+    def test_a_phrase_looping_in_the_thinking_ends_it(self):
+        """A block of 2..32 tokens repeated back to back over 256 tokens inside the thinking ends it like a one-token run."""
+        from serve.service_core import REASONING_CLOSE
+        self.engine.THOUGHT = "Let me see. " + "wait, " * 100
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+        thought = msg["reasoning_content"][:-len(REASONING_CLOSE.split("</think>")[0]) or None]
+        self.assertTrue(thought.startswith("Let me see. wait, "))
+        self.assertLess(len(thought), len(self.engine.THOUGHT))   # cut inside the loop
+        self.assertGreaterEqual(len(thought), 256)   # at least the limit of looping tokens
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_a_repeated_phrase_in_the_answer_and_a_varied_thinking_stay(self):
+        self.engine.THOUGHT = "Let me see. " + "".join(f"step {i}, " for i in range(80))
+        self.engine.ANSWER = "ok " * 300
+        code, b = self.openai(max_tokens=3000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_periodic_loop_finds_the_period_only_past_the_limit(self):
+        from serve.service import periodic_loop
+        self.assertEqual(periodic_loop([1, 2, 3] * 85, 256), 0)            # 255 tokens: short of the limit
+        self.assertEqual(periodic_loop([9] + [1, 2, 3] * 86, 256), 3)
+        self.assertEqual(periodic_loop(list(range(40)) * 10, 256), 0)     # period 40: past the 32 checked
+        self.assertEqual(periodic_loop([1, 2] * 200, 0), 0)               # off
+        self.assertEqual(periodic_loop([], 256), 0)
+
     def test_a_shorter_run_in_the_thinking_and_any_run_in_the_answer_stay(self):
         self.engine.THOUGHT = "Let me see. " + "0" * 255 + "1" + "0" * 255
         self.engine.ANSWER = "0" * 600
