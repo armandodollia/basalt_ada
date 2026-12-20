@@ -672,6 +672,9 @@ force-call-on-reopen.doc = {type = "switch", default = "off", text = "For a mode
 video-max-tokens.flag = {value = "N", type = "video-tokens", scope = "entry"}
 video-max-tokens.help = "the most image tokens one video may take over all its frames (default: the model's own budget, else 8192): frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and max_frames) and scaled down together to fit"
 video-max-tokens.doc = {type = "64 to 262144", default = "the model's own video budget, else 8192", text = "The most image tokens one video takes over all its frames. Video needs `vision` and FFmpeg 6, 7, 8 or 9 on the machine. [running](../running.md#video)"}
+experimental-speed-projection.flag = {action = "on-off", scope = "entry"}
+experimental-speed-projection.help = "default experimental_speed_projection for requests that leave it out, when the model loads a control vector: --no-experimental-speed-projection runs them as the stock model"
+experimental-speed-projection.doc = {type = "switch (`--no-experimental-speed-projection`)", default = "the model file's `sampling`, else on", text = "Default `experimental_speed_projection` for a request that leaves it out, per model entry. `false` runs the entry's requests without its control vector. Over the model file's `sampling` value; a request's own wins."}
 answer-room.flag = {value = "auto|N", type = "answer-room", default = "auto", scope = "entry"}
 answer-room.help = "output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget of 0 opts out"
 answer-room.doc = {type = "`auto` or integer", default = "`auto`", text = "Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking)."}
