@@ -1,8 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
-#include "basalt/models/qwen4exp/kernels/capture.hpp"
-
-#include <cstdio>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -30,25 +27,6 @@ int prefill(Context& context) {
 
     // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop then starts at the
     // last prompt position, whose prediction is the first generated token.
-    // --capture-manifest: the same prompt path once per record of the batch (the model stays loaded; each pass builds its own Prefill, lends and
-    // refills its own cache slots, and starts from a zeroed session), so every record is read exactly as a run of its own would read it.
-    const bool batch_mode = !o.capture_batch.empty();
-    const int64_t n_prompt_outer = n_prompt;
-    const int64_t chunk_configured = o.prefill_chunk;   // the pass below shrinks a fixed chunk to the prompt's size: restart each record from the setting
-    for (size_t batch_i = 0;; ++batch_i) {
-    if (batch_mode) {
-        const auto& rec = o.capture_batch[batch_i];
-        o.tokens = rec.tokens;
-        o.capture_id = rec.id;
-        o.capture_close = rec.close ? 1 : 0;
-        for (int k = 0; k < 4; ++k) o.capture_span[k] = rec.span[k];
-        o.prefill_chunk = chunk_configured;
-        if (batch_i > 0) {   // the first record starts from the state the load zeroed
-            basalt::core::session_zero(ss, g, nullptr, main_cs);
-            cudaStreamSynchronize((cudaStream_t) main_cs);
-        }
-    }
-    const int64_t n_prompt = batch_mode ? (int64_t) o.capture_batch[batch_i].tokens.size() : n_prompt_outer;   // this pass's prompt length
     int64_t pos_start = 0;
     basalt::prefill::Prefill prefill;
     double prefill_batched_ms = 0;
@@ -106,21 +84,9 @@ int prefill(Context& context) {
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];
-                if (prefill.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)) return true;   // the draft layer's K/V from the batched prompt path
+                if (prefill.draft_kv(mtp, mtp.main_store(), mtp.first_needed(), R_rows, nxt.data(), T, p0, e)) return true;
                 return e.empty() && mtp.prefill(R_rows, nxt.data(), T, p0, e);
             };
-        }
-        const bool capturing = !o.capture_out.empty();
-        if (capturing) {   // --capture-out: the residual after every layer, averaged over the two spans (kernels/capture.hpp)
-            const int64_t* sp = o.capture_span;
-            if (sp[0] < 0 || sp[1] < sp[0] || sp[2] < sp[1] || sp[3] < sp[2] || sp[3] > n_batched) {
-                basalt::log::error("basalt generate", "--capture-spans A0 A1 B0 B1 must satisfy 0 <= A0 <= A1 <= B0 <= B1 <= %lld (the last token is not read)",
-                                   (long long) n_batched);
-                return 2;
-            }
-            if (!basalt::kernels::capture_arm((int) g.n_layers, g.n_embd, (int) g.hc, err) ||
-                !basalt::kernels::capture_begin(sp[0], sp[1], sp[2], sp[3], err))
-                return fatal_start_error(err);
         }
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
@@ -147,62 +113,6 @@ int prefill(Context& context) {
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
-        if (capturing) {
-            // PREFIX.bin: float32 [2][n_layer-1][n_embd] (span 0 = think, 1 = answer; row i = layer i+1: the numbering of
-            // direction.N), each = mean over the span's tokens of the mean over the hc streams; PREFIX.idx.jsonl: llama-steering-capture's
-            // fields plus `sumsq` [2][n_layer-1] (sum over the span's tokens of the squared L2 norm of that token's stream mean)
-            const int64_t* sp = o.capture_span;
-            const int L = (int) g.n_layers;
-            const int64_t N = g.n_embd;
-            std::vector<double> sum, sumsq;
-            if (!basalt::kernels::capture_fetch(sum, sumsq, err)) return fatal_start_error(err);
-            const int64_t cnt[2] = {sp[1] - sp[0], sp[3] - sp[2]};
-            std::vector<float> rec((size_t) 2 * (L - 1) * N);
-            for (int k = 0; k < 2; ++k)
-                for (int l = 1; l < L; ++l)
-                    for (int64_t d = 0; d < N; ++d)
-                        rec[((size_t) k * (L - 1) + (l - 1)) * N + d] =
-                            cnt[k] > 0 ? (float) (sum[((size_t) k * L + l) * N + d] / (double) cnt[k]) : 0.0f;
-            std::FILE* fb = std::fopen((o.capture_out + ".bin").c_str(), "ab");
-            std::FILE* fi = std::fopen((o.capture_out + ".idx.jsonl").c_str(), "ab");
-            if (!fb || !fi) {
-                if (fb) std::fclose(fb);
-                if (fi) std::fclose(fi);
-                return fatal_start_error("cannot open --capture-out " + o.capture_out);
-            }
-#ifdef _WIN32
-            _fseeki64(fb, 0, SEEK_END);
-            const int64_t off = _ftelli64(fb);
-#else
-            std::fseek(fb, 0, SEEK_END);
-            const int64_t off = (int64_t) std::ftell(fb);
-#endif
-            std::fwrite(rec.data(), sizeof(float), rec.size(), fb);
-            std::string js = "{\"id\": \"" + o.capture_id + "\", \"offset\": " + std::to_string(off) + ", \"n_layers\": " +
-                             std::to_string(L - 1) + ", \"n_embd\": " + std::to_string(N) + ", \"n_prompt\": " + std::to_string(sp[0]) +
-                             ", \"n_think\": " + std::to_string(cnt[0]) + ", \"n_answer\": " + std::to_string(cnt[1]) + ", \"has_close\": " +
-                             (o.capture_close ? "true" : "false") + ", \"tf_n\": 0, \"tf_top1\": 0, \"tf_mean_lp\": 0.0, \"tf_first_ok\": 0" +
-                             ", \"seconds\": " + std::to_string(prefill_batched_ms / 1000.0) + ", \"n_tokens_read\": " + std::to_string(n_batched) +
-                             ", \"sumsq\": [";
-            for (int k = 0; k < 2; ++k) {
-                js += k ? ", [" : "[";
-                for (int l = 1; l < L; ++l) {
-                    char b[40];
-                    std::snprintf(b, sizeof b, "%s%.17g", l > 1 ? ", " : "", sumsq[(size_t) k * L + l]);
-                    js += b;
-                }
-                js += "]";
-            }
-            js += "]}\n";
-            std::fwrite(js.data(), 1, js.size(), fi);
-            std::fclose(fb);
-            std::fclose(fi);
-            basalt::kernels::capture_disarm();
-            basalt::log::info("basalt generate", "capture %s: %lld tokens read, think %lld, answer %lld -> %s.bin", o.capture_id.c_str(),
-                              (long long) n_batched, (long long) cnt[0], (long long) cnt[1], o.capture_out.c_str());
-            if (batch_mode && batch_i + 1 < o.capture_batch.size()) continue;
-            return 0;
-        }
         prefill_ms += prefill_batched_ms;
         pos_start = n_batched;
         tok = o.tokens[(size_t) pos_start];
@@ -221,7 +131,6 @@ int prefill(Context& context) {
     // The last prompt token is the first verify window (T = 1).
     context.spec_pos = &pos_start;
     return decode(context);
-    }
 }
 
 }

@@ -9,7 +9,9 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::vision {
@@ -52,7 +54,8 @@ public:
     const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
-    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
+    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.  A BF16 or F32
+    /// request for an F16 tensor (an F16 projector file) is served from a converted copy, made once on first use.
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
 
 private:
@@ -63,6 +66,13 @@ private:
     Hparams hp_;
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;
+    struct Converted {
+        TensorRef ref;
+        std::vector<uint16_t> bf16;
+        std::vector<float> f32;
+    };
+    mutable std::mutex conversion_mu_;
+    mutable std::map<std::pair<std::string, uint32_t>, Converted> converted_;
 };
 
 }  // namespace basalt::vision

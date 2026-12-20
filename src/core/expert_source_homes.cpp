@@ -214,17 +214,20 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
     const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
-    if (avail == 0) return 0;
+    const uint64_t reserve = top_up_reserve(basalt::platform::ram_reserve());
+    if (avail <= reserve) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
     const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
-    const uint64_t room =
+    uint64_t room =
         ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+    if (pin && (platform::kBoundHostRegistration || platform::gpu_memory_pages()))
+        room = detail::pinned_arena_roof(room, platform::total_physical_memory(), complement_bytes_);
+    if (!room) return 0;
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -252,7 +255,13 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     uint64_t locked = 0;
-    if (pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+    bool try_pin = pin;
+    if constexpr (platform::kBoundHostRegistration) {
+        uint64_t allowance = 0;
+        std::string why;
+        try_pin = pin && host_pin_budget(allowance, why) && total <= allowance;
+    }
+    if (try_pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
         void* alias = nullptr;
         if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
             device = (const uint8_t*) alias;
@@ -266,7 +275,8 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     if (arena == nullptr) {
         arena = std::malloc((size_t) total);
         if (arena == nullptr) return 0;
-        if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
+        if (pin && !platform::kBoundHostRegistration)
+            locked = basalt::platform::lock_resident(arena, total).locked_bytes;
     }
     LoadPlan top_plan;
     const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
@@ -375,6 +385,13 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expe
     spare_free_.pop_back();
     spare_cap_[off] = cap;
     return dst;
+}
+
+bool FileExpertSource::spare_pinned(int64_t layer, uint64_t off, int64_t expert) const {
+    if (!complement_ready_ || layer < 0 || layer >= n_layers_) return false;
+    const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert)
+                                                             : layer_blob_bytes_[(size_t) layer];
+    return offset_pinned(off, need);
 }
 
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {

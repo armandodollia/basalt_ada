@@ -245,8 +245,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (v_.df_tap_hc_mean_)
                 hc_mean_f32_strided(Rt(0), v_.df_taps_ + k * N, v_.df_ld_, N, (int) HC, n, cs);
             else
-                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                                  (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
         }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);

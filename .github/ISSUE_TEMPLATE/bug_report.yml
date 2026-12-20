@@ -7,6 +7,7 @@ body:
     attributes:
       value: |
         Thanks for reporting an issue with Basalt-Ada! Please fill out the details below so we can reproduce it on Ada (`sm_89`) hardware.
+        If you just want to share performance measurements, choose **Benchmark Report** instead.
 
   - type: textarea
     id: description

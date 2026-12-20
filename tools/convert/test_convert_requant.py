@@ -51,6 +51,37 @@ class PleFp8Test(unittest.TestCase):
         step = np.abs(ref).max(axis=1, keepdims=True) / 127.0
         self.assertTrue((np.abs(deq - ref) <= step * 0.6 + 1e-9).all())
 
+    def test_bf16_rows_round_the_product_once(self):
+        # E4M3 1.125 (code 0x39) times this F32 scale lands just above the BF16 midpoint between
+        # 1.984375 and 1.9921875: one rounding of the exact product gives 1.9921875 (0x3FFF),
+        # a float32 product rounded twice would give 1.984375 (0x3FFE)
+        scale = 1.7673611640930176
+        codes = np.full((1, S.PLE_DIM), 0x39, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x3FFF).all())
+
+    def test_bf16_rows_round_subnormals_on_the_fixed_grid(self):
+        # a product below the BF16 minimum normal (2^-126) lives on the fixed 2^-133 subnormal
+        # grid, not the value-relative grid the significand rounding uses. E4M3 0.5 (0x30) times
+        # this scale is 64.50001526 * 2^-133: one rounding gives 65 (0x0041); rounding the
+        # significand first would land on the 64.5 tie and give 64 (0x0040)
+        scale = struct.unpack("<f", struct.pack("<I", 0x00810002))[0]
+        codes = np.full((1, S.PLE_DIM), 0x30, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x0041).all())
+        # E4M3 1.125 (0x39) times this scale is 0.50001526 * 2^-133: one rounding gives 1 (0x0001)
+        scale = struct.unpack("<f", struct.pack("<I", 0x000071c8))[0]
+        codes = np.full((1, S.PLE_DIM), 0x39, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x0001).all())
+
+    def test_bf16_rows_reject_a_scale_that_overflows_bf16(self):
+        # 448 (the largest finite E4M3) times a scale above ~7.57e35 exceeds the BF16 maximum;
+        # the float64 product is finite, so only the rounded bits reveal the Inf
+        codes = np.full((1, S.PLE_DIM), 0x7E, dtype=np.uint8)
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_bf16(codes, 1e37)
+
     def test_iq4_nl_positive_peak_is_not_clipped(self):
         # the codebook ends at +113 but -127: a block whose largest value is positive takes a negative scale, so the
         # peak lands on -127 instead of being clipped to 113/127 of itself
@@ -93,7 +124,7 @@ class PleFp8Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "t.safetensors"
             path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
-            ple = S.PleFp8(str(path), chunk_rows=4)
+            ple = S.PleFp8(str(path), chunk_rows=4, dim=S.PLE_DIM)
             self.assertEqual(ple.rows, 8)
             self.assertAlmostEqual(ple.scale, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]), places=9)
             got = b"".join(S._ple_job(j) for j in ple.jobs())
@@ -104,7 +135,7 @@ class PleFp8Test(unittest.TestCase):
                 self.assertEqual(b"".join(ple.chunks(pool, depth=2)), want)
 
             # the same table as IQ4_NL rows: 90 bytes a row and the type the engine's own PLE rows are
-            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl")
+            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl", dim=S.PLE_DIM)
             self.assertEqual(iq.row_bytes, 90)
             self.assertEqual((iq.type_name, iq.type_id), ("IQ4_NL", 20))
             self.assertEqual(iq.nbytes, iq.rows * 90)
@@ -112,19 +143,19 @@ class PleFp8Test(unittest.TestCase):
                                for a in shards)
             self.assertEqual(b"".join(S._ple_job(j) for j in iq.jobs()), want_iq)
             with self.assertRaises(S.ConvertError):
-                S.PleFp8(str(path), quant="q4_0")
+                S.PleFp8(str(path), quant="q4_0", dim=S.PLE_DIM)
 
             # a consolidated release spreads the shards over several files; the scale sits in one of them
             a, b = Path(tmp) / "a.safetensors", Path(tmp) / "b.safetensors"
             write(a, [(stem + "shard_1.weight", shards[1], "F8_E4M3")])
             write(b, [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
-            split = S.PleFp8([str(a), str(b)], chunk_rows=4)
+            split = S.PleFp8([str(a), str(b)], chunk_rows=4, dim=S.PLE_DIM)
             self.assertEqual(split.rows, 8)
             self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
             # a missing shard is refused, not silently dropped
             write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
             with self.assertRaises(S.ConvertError):
-                S.PleFp8([str(a), str(b)])
+                S.PleFp8([str(a), str(b)], dim=S.PLE_DIM)
 
 
 class BoundedImapTest(unittest.TestCase):

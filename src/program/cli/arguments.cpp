@@ -57,30 +57,6 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_sleep_refuse: o.diag_sleep_refuse = true; break;
     case Flag::diag_serial_prompt: o.diag_serial_prompt = true; break;
     case Flag::diag_logits: o.diag_logits = text; break;
-    // --capture-out (qwen4exp, kernels/capture.hpp): the common options hold it, read by the model's prompt path
-    case Flag::capture_out: o.capture_out = text; break;
-    case Flag::capture_id: o.capture_id = text; break;
-    case Flag::capture_close: o.capture_close = 1; break;
-    case Flag::capture_spans:
-        for (int k = 0; k < 4; ++k) {
-            model::FlagValue n;
-            int code = 0;
-            if (!model::read_number(row.name, args.next(row.name), model::FlagKind::I64, n, code)) return code;
-            o.capture_span[k] = n.number;
-        }
-        break;
-    case Flag::capture_manifest: {
-        if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
-        o.capture_manifest = text;
-        if (const auto code = load_capture_manifest(o.capture_manifest.c_str(), o.capture_batch)) return *code;
-        // the model is sized for the LONGEST record of the batch; every record is then read as a run of its own
-        size_t longest = 0;
-        for (size_t k = 1; k < o.capture_batch.size(); ++k)
-            if (o.capture_batch[k].tokens.size() > o.capture_batch[longest].tokens.size()) longest = k;
-        o.tokens = o.capture_batch[longest].tokens;
-        have_tokens = true;
-        break;
-    }
     case Flag::diag_batch_check: o.diag_batch_check = true; break;
     case Flag::diag_gpu_check: o.diag_gpu_check = true; break;
     case Flag::diag_gpu_same: o.diag_gpu_same = true; break;
@@ -145,6 +121,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::gpu_mode: o.gpu_mode = text; break;
     case Flag::gpu_share: o.gpu_share = text; break;
     case Flag::gpu_plan: o.gpu_plan = true; break;
+    case Flag::plan_reclaim_mib: {
+        std::string e;
+        if (!parse_plan_reclaim(args.next(row.name), o.plan_reclaim, e)) { basalt::log::error("basalt", "--%s", e.c_str()); return 2; }
+        break;
+    }
     case Flag::diag_gpu_cut: o.diag_gpu_cut = (int) v.number; break;
     case Flag::ppl_base: o.ppl_base = text; break;
     case Flag::ppl_out: o.ppl_out = text; break;
@@ -152,9 +133,10 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::max_running: o.max_running = (int) v.number; break;   // a model of one slot has no slot flags: the table leaves it out
     case Flag::grammar: o.grammar = text == "on"; break;
     case Flag::script_filter:
-        o.script_filter = text == "auto" ? CommonOptions::ScriptFilter::auto_mode
-                          : text == "ban-cjk" ? CommonOptions::ScriptFilter::ban_cjk
-                                              : CommonOptions::ScriptFilter::off;
+        o.script_filter = text == "auto"        ? CommonOptions::ScriptFilter::auto_mode
+                          : text == "ban-cjk"   ? CommonOptions::ScriptFilter::ban_cjk
+                          : text == "ban-latin" ? CommonOptions::ScriptFilter::ban_latin
+                                                : CommonOptions::ScriptFilter::off;
         break;
     case Flag::more_samplers: o.more_samplers = text == "on"; break;
     case Flag::kv_pool: {
@@ -234,6 +216,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
+    case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
@@ -251,7 +234,34 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         o.stop_eos = true;
         break;
     }
-    case Flag::peer_reserve_mib: o.peer_reserve_mib = (int) v.number; break;
+    case Flag::peer_reserve_mib: {
+        // one value for every peer, or a comma-separated list with one per peer in --gpu order
+        const std::string raw = args.next(row.name);
+        std::vector<int> vals;
+        bool ok = !raw.empty();
+        for (size_t pos = 0; ok;) {
+            const size_t comma = raw.find(',', pos);
+            const size_t end = comma == std::string::npos ? raw.size() : comma;
+            int64_t number = 0;
+            const auto r = std::from_chars(raw.data() + pos, raw.data() + end, number);
+            if (end == pos || r.ec != std::errc{} || r.ptr != raw.data() + end || number < 0 || number > INT32_MAX) {
+                ok = false;
+                break;
+            }
+            vals.push_back((int) number);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        if (!ok) {
+            basalt::log::error("basalt", "--peer-reserve-mib needs a nonnegative integer or comma-separated list (like 450,2600)");
+            return 2;
+        }
+        o.peer_reserve_mib = vals[0];
+        o.peer_reserve_given = true;
+        o.peer_reserves_mib.clear();
+        if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
+        break;
+    }
     case Flag::expert_profile: o.expert_profile = text; break;
     case Flag::resident_budget_gib: {
         const char* raw = args.next(row.name);
@@ -327,6 +337,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         int code = 0;
         if (!model::read_flag(*row, arch, args, value, code)) return code;
         if (const std::optional<int> done = store_flag(*row, value, a, args, o, adapter, have_tokens)) return done;
+    }
+    if (!o.plan_reclaim.empty() && !o.gpu_plan) {
+        basalt::log::error("basalt", "--plan-reclaim-mib: only with --gpu-plan");
+        return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)

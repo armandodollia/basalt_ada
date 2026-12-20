@@ -33,8 +33,8 @@ class TraceRoute(unittest.TestCase):
         self.httpd = serve(Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")),
                            port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def post(self, body=b"{}"):
         req = urllib.request.Request(self.base + "/v1/trace", data=body, method="POST",
@@ -75,6 +75,7 @@ class ProcessTrace(unittest.TestCase):
         e.prompt_q = queue.Queue()
         e.slot_q = []
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         e.trace_lock = threading.Lock()
         e.wlock = threading.Lock()
         self.writes = []
@@ -274,6 +275,7 @@ class ProcessStdinLock(unittest.TestCase):
         e.prompt_q = queue.Queue()
         e.slot_q = []
         e.trace_q = queue.Queue()
+        e.cache_q = queue.Queue()
         e.trace_lock = threading.Lock()
         e.prompt_lock = threading.Lock()
         e.wlock = threading.Lock()

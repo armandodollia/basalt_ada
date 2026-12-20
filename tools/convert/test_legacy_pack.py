@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import hc8 as H  # noqa: E402
 import legacy_pack as LP  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter, resplit  # noqa: E402
 
 # tiny geometry: 2 layers, hc 2 x embd 64 = dim 128, low_rank 32
 LAYERS, HC_N, EMBD, LR = 2, 2, 64, 32
@@ -233,6 +233,18 @@ class TestLegacyPack(unittest.TestCase):
         a.into = str(self.pack)
         a.undo_dir = str(self.undo)
         LP.add_legacy_pack(a, self.die)
+
+    def test_parts_are_refused_before_any_write(self):
+        out = self.dir / "parts"
+        out.mkdir()
+        files = [Path(p) for p in resplit(str(self.pack), str(out), 12 << 20)]
+        self.assertGreater(len(files), 1)
+        self.pack = files[0]
+        before = [p.read_bytes() for p in files]
+        with self.assertRaisesRegex(ValueError, "join it first"):
+            self.adapt()
+        self.assertFalse(self.undo.exists())
+        self.assertEqual([p.read_bytes() for p in files], before)
 
     def test_full_adaptation(self):
         self.adapt()

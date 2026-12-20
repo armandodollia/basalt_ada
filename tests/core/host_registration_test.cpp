@@ -4,6 +4,7 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include <cuda_runtime.h>
+#include <cuda.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -194,21 +195,56 @@ int main() {
             vmm::free_host(p, mapped);
         }
         if (host_vmm) {
+            decltype(&cuMemGetAccess) mem_access = nullptr;
+            require(vmm::driver_entry("cuMemGetAccess", mem_access), "query host mapping permissions");
+            ck(cudaSetDevice(0));
             RamAllocation local_span;
             require(local_span.allocate(chunk + 1, true, true, /*all_devices=*/false) && local_span.allocation_pinned(),
                     "single-device host VMM allocation");
             std::memset(local_span.data(), 0x5c, chunk + 1);
             roundtrip(local_span.data(), chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) local_span.data()) == CUDA_SUCCESS,
+                        "read card-local RamAllocation host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local RamAllocation host access");
+            }
             uint64_t mapped = 0;
             uint8_t* p = vmm::alloc_host(chunk + 1, mapped, /*all_devices=*/false);
             require(p && mapped >= chunk + 1 && mapped % vmm::host_granularity() == 0, "single-device host mapping");
             std::memset(p, 0x3a, chunk + 1);
             roundtrip(p, chunk + 1, 1);
+            for (int d = 0; d < cards; ++d) {
+                if (!vmm::host_mappable(d)) continue;
+                CUmemLocation location{CU_MEM_LOCATION_TYPE_DEVICE, d};
+                unsigned long long flags = 0;
+                require(mem_access(&flags, &location, (CUdeviceptr) p) == CUDA_SUCCESS, "read card-local host access");
+                require(flags == (d == 0 ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE),
+                        "card-local host access");
+            }
             vmm::free_host(p, mapped);
         }
         uint64_t mapped = 99;
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");
         require(vmm::alloc_host(~uint64_t(0), mapped) == nullptr && mapped == 0, "host mapping overflow");
+    }
+    // One card under a driver that reports its budget: the host-VMM budget is that budget (no share of the RAM below
+    // it), and the room the expert planner takes from it keeps the allocation's headroom.
+    require(host_pin_one_card() == (kBoundHostRegistration && kPreferHostVmm && cards == 1), "one-card predicate");
+    if (host_pin_one_card() && known) {
+        uint64_t vmm_budget = 0, room = 0;
+        std::string vmm_why;
+        (void) host_pin_budget(allowance, why);
+        require(host_vmm_pin_budget(vmm_budget, vmm_why), "one card: no host-VMM budget");
+        constexpr uint64_t kDrift = 512ull << 20;   // the driver's usage moves between the readings
+        require(vmm_budget + kDrift >= allowance, "one card: the host-VMM budget was capped below the driver's budget");
+        require(host_vmm_pin_room(room) && room + (3ull << 30) <= vmm_budget + kDrift,
+                "one card: the host-VMM room kept no headroom");
+        std::printf("one card: host-VMM budget %llu MiB, room %llu MiB\n", (unsigned long long) (vmm_budget >> 20),
+                    (unsigned long long) (room >> 20));
     }
     ck(cudaGetLastError());
     std::printf("PASS: host registration and endpoints on %d cards\n", cards);

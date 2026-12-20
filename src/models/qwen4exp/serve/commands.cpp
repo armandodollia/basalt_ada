@@ -98,7 +98,24 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     bool any_slept = false;
     if (down)
         for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
-    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
+    bool wakes_joined = false;
+    std::function<bool(std::string&)> finish_wake;
+    if (!down) finish_wake = [&](std::string& err) {
+        if (!wakes_joined) {
+            for (size_t i = 0; i < all_peers.size(); ++i)
+                if (peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
+            wakes_joined = true;
+        }
+        for (size_t i = 0; i < all_peers.size(); ++i)
+            if (!peer_ok[i]) {
+                if (err.empty()) err = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
+                return false;
+            }
+        return true;
+    };
+    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply, finish_wake);
+    // Even if the main refill failed or had no homes to reclaim, join before changing the repin state.
+    if (finish_wake) (void) finish_wake(verr);
     // after vram_command: its shrink step clears the error string on a path it does not fail on, so a
     // refusal said before it would be wiped before the gates below see it
     if (down && o.diag_sleep_refuse && verr.empty())
@@ -118,15 +135,11 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {
-        if (!down && peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
         if (!peer_ok[i]) {
             any_peer_fail = true;
-            if (!down) {
-                if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
-            } else {
+            if (down)
                 basalt::log::warn("basalt serve", "SLEEP: the peer tier on CUDA%d stays as it is (%s)",
                                   all_peers[i]->device(), perrs[i].c_str());
-            }
         }
     }
     if (down && !verr.empty() && any_slept) {
@@ -173,6 +186,7 @@ Engine::~Engine() {
         (void) cudaDeviceSynchronize();
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
+        release_adapt_stage();
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
@@ -195,6 +209,11 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    for (float* dh : df_tap_hosts)
+        if (dh != nullptr) cudaFreeHost(dh);
+    df_tap_hosts.clear();
+    df_pf_tap_dev.clear();
+    df_tap_dev[0] = df_tap_dev[1] = nullptr;
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);
@@ -208,23 +227,6 @@ Engine::~Engine() {
         cudaFree(p);
     }
     fixed_res_d.clear();
-}
-
-void Session::before_request() {
-    const double minutes = e_.o.expert_profile_save_min;
-    if (e_.heat.empty() || !(minutes > 0) ||
-        Clock::now() - e_.profile_saved_at < std::chrono::duration<double>(minutes * 60.0)) return;
-
-    // Let the worker finish publishing swaps before taking a snapshot. A prompt's loan
-    // may still be returning after a short reply. Never rank those slots as missing.
-    e_.ba_join();
-    if (std::none_of(e_.heat.begin(), e_.heat.end(), [](double h) { return h > 0; })) return;
-    std::string err;
-    if (!e_.finish_loan_return(true, err)) {
-        basalt::log::warn("basalt serve", "expert profile save deferred: %s", err.c_str());
-        return;
-    }
-    e_.save_profile("periodic");
 }
 
 void Engine::at_exit() {
@@ -250,7 +252,7 @@ std::string Engine::info_words() {
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
     char line[1200];
     std::snprintf(line, sizeof line,
-                  "decision_scores=1 kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
+                  "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                   "vram_free_mib=%lld cvec=%s ablate=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "

@@ -5,7 +5,7 @@
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
 //                                                 at windows of up to kVerifyDmMaxRows rows, and a two-card window of every width up to them)
-//     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
+//     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant/IQ pairs of the Unsloth files)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
 //                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
@@ -18,7 +18,7 @@
 //   window      (two cards) 48 rings through the peer kernel: the peer rows vs native_expert_grouped on the peer
 //   peers       two further peers: the route's kinds, every ring and doorbell (one launch, split, glue) vs a CPU
 //               reference, and the combine reading their rows as it reads the first peer's
-// All bitwise. The mixed i-quant / Q5_1 pairs, and NVFP4 at 2048 x 512, also check group width, the row a
+// All bitwise. The mixed i-quant / Q5_1 pairs and Q4_K, Q5_K or NVFP4 down at 2048 x 512 also check group width, the row a
 // token lands in, and a dequantized CPU reference (max absolute and relative error).
 // --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
@@ -75,10 +75,22 @@ int main(int argc, char** argv) {
         fmt[0] = {18, 18}; fmt[1] = {16, 17}; fmt[2] = {21, 21}; fmt[3] = {22, 22}; fmt[4] = {19, 16};
         fmt[5] = {29, 21};
         auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
-    } else if (a3b_kq) {   // the pairs of Unsloth's Qwen4-35B-A3B Q4_K_M / Q4_K_XL / Q6_K / Q8_0 files
+    } else if (a3b_kq) {   // K-quant and mixed IQ pairs at Qwen4-35B-A3B geometry
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
-        fmt[6] = {12, 12}; fmt[7] = {13, 13}; fmt[8] = {13, 12};
-        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8}; stress_n = 0;
+        fmt[6] = {23, 12}; fmt[7] = {12, 12}; fmt[8] = {14, 12}; fmt[9] = {13, 12}; fmt[10] = {13, 13};
+        fmt[11] = {20, 12}; fmt[12] = {20, 13}; fmt[13] = {21, 12}; fmt[14] = {21, 13}; fmt[15] = {22, 12}; fmt[16] = {22, 13};
+        for (int i = 0; i < (int) fmt.size() && fmt[i].first >= 0; ++i) {
+            auto_layers.push_back(i);
+            const auto [gt, dt] = fmt[i];
+            // Q4_K and Q5_K down require whole 256-value blocks on every path.
+            if (dt != GGML_TYPE_Q4_K && dt != GGML_TYPE_Q5_K) continue;
+            if (K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, true) ||
+                K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, false) ||
+                K::dec_moe_glue_ok(K::native_expert_layout(gt, dt, 2560, 640))) {
+                std::printf("refusal check failed: gate/up %d, down %d must not be accepted at 2560 x 640\n", gt, dt);
+                ++g_fail;
+            }
+        }
     } else if (kq) {
         fmt[0] = {12, 7}; fmt[1] = {12, 8}; fmt[2] = {13, 8}; fmt[3] = {8, 8}; fmt[4] = {14, 8};
         fmt[5] = {16, 6}; fmt[6] = {22, 6}; fmt[7] = {18, 6}; fmt[8] = {23, 6};
@@ -126,7 +138,8 @@ int main(int argc, char** argv) {
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
                     peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        if (!tail_ok || (!a3b && !peer_ok)) { ++g_fail; continue; }
+        const bool a3b_k_down = a3b_kq && (dt == GGML_TYPE_Q4_K || dt == GGML_TYPE_Q5_K);
+        if (!tail_ok || ((!a3b || a3b_k_down) && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
         std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : a3b_mx8 ? mxfp8_blobs(L, NX, rng)
@@ -223,7 +236,7 @@ int main(int argc, char** argv) {
             }
             const bool iq_ref = kq && dt == GGML_TYPE_Q5_1 &&
                                 (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S);
-            if (d == 0 && (iq_ref || (nvfp4 && a3b))) {
+            if (d == 0 && (iq_ref || a3b_k_down || (nvfp4 && a3b))) {
                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
                 check_iq_q5_reference(L, blobs, xq, G, b, l, dv[d].blob);
 
@@ -246,7 +259,7 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(s), "singleton peer math");
                 const auto singleton = down(dv[d].out2, (size_t) K::kDmCap * H);
                 report("peer math (alone vs group)", l, ndiff_rows(b, singleton, rows), rows.size() * H);
-                if (nvfp4 && a3b) {
+                if ((nvfp4 && a3b) || a3b_k_down) {
                     // the same entries, written to other rows: a token's row does not follow its place in the window
                     std::vector<int32_t> shifted((size_t) e);
                     for (int i = 0; i < e; ++i) shifted[(size_t) i] = (G.dst[(size_t) i] + 17) % (int) K::kDmCap;

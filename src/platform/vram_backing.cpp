@@ -77,9 +77,8 @@ bool evicted_now(uint64_t& bytes) {
     return known && any;
 }
 
-// Every page outside the working set: the CPU never touched the region.  Whether an eviction wrote into it is the
-// caller's test (evicted_now): an evicted page the OS paged out is outside the working set too.
-bool untouched(uint8_t* base, SIZE_T size, SIZE_T page, std::vector<PSAPI_WORKING_SET_EX_INFORMATION>& q) {
+// Trimming can make a live driver buffer nonresident too.
+bool nonresident(uint8_t* base, SIZE_T size, SIZE_T page, std::vector<PSAPI_WORKING_SET_EX_INFORMATION>& q) {
     constexpr SIZE_T kBatch = 16384;
     const SIZE_T pages = size / page;
     for (SIZE_T first = 0; first < pages; first += kBatch) {
@@ -114,6 +113,14 @@ ULONG CALLBACK on_power(PVOID, ULONG type, PVOID) {
 
 bool vram_backing_supported() { return true; }
 
+void protect_vram_context() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    MEMORY_BASIC_INFORMATION m{};
+    for (uint8_t* p = nullptr; VirtualQuery(p, &m, sizeof m) == sizeof m; p = (uint8_t*) m.BaseAddress + m.RegionSize)
+        if (m.Type == MEM_PRIVATE && m.AllocationProtect == kBackingProtect)
+            g_judged.insert((uintptr_t) m.AllocationBase);
+}
+
 BackingSweep release_vram_backing() {
     BackingSweep s;
     std::lock_guard<std::mutex> lk(g_mu);
@@ -144,7 +151,12 @@ BackingSweep release_vram_backing() {
             g_released.erase(was);
         }
         uint8_t* base = (uint8_t*) m.BaseAddress;
-        if (quiet && untouched(base, m.RegionSize, page, q) && VirtualFree(base, m.RegionSize, MEM_DECOMMIT)) {
+        // Later streams can add small command buffers. Keep those and any split reservations.
+        constexpr SIZE_T kMinBacking = 64ull << 20;
+        MEMORY_BASIC_INFORMATION next{};
+        if (quiet && m.RegionSize >= kMinBacking &&
+            VirtualQuery(base + m.RegionSize, &next, sizeof next) == sizeof next && next.AllocationBase != base &&
+            nonresident(base, m.RegionSize, page, q) && VirtualFree(base, m.RegionSize, MEM_DECOMMIT)) {
             g_released[key] = m.RegionSize;
             s.released_bytes += m.RegionSize;
             ++s.released_regions;
@@ -204,6 +216,7 @@ bool restore_vram_backing_on_suspend(std::string& why) {
 }
 #else
 bool vram_backing_supported() { return false; }
+void protect_vram_context() {}
 BackingSweep release_vram_backing() { return {}; }
 uint64_t restore_vram_backing(uint64_t* refused) {
     if (refused) *refused = 0;

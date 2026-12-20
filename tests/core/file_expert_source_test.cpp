@@ -140,6 +140,8 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const int32_t advised[] = {0, 1, 2};
+    source.advise_cpu(0, advised, 3);
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -147,6 +149,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, advised, 3);
     source.close();
 }
 
@@ -223,6 +226,9 @@ void test_v8_mixed_layout() {
 
 void test_complement_plan() {
     using namespace basalt::core::detail;
+    require(in_pinned_prefix(32, 32, 64), "last fully registered blob should be pinned");
+    require(!in_pinned_prefix(32, 33, 64), "a blob crossing the pin boundary must be staged");
+    require(!in_pinned_prefix(64, 1, 64) && !in_pinned_prefix(UINT64_MAX, 2, 64), "invalid pinned range");
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -287,6 +293,30 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places - 1, experts + places) == 0, "a budget one short of the places kept it");
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
+    // the page-locked roof: 45% of total RAM caps the room; the lend region stays under it, or shrinks to fit
+    require(pinned_arena_roof(100, 100, 42) == 3 && pinned_arena_roof(2, 100, 42) == 2,
+            "top-up shares the complement roof and respects available room");
+    require(pinned_arena_roof(100, 100, 45) == 0 && pinned_arena_roof(100, 100, 60) == 0,
+            "a full or oversized complement cannot grow");
+    require(pinned_arena_roof(100, 0) == 100, "no total RAM reading: the room stands");
+    require(pinned_arena_roof(100, 64) == 28 && pinned_arena_roof(20, 64) == 20, "the roof is 45% of total, or the room if lower");
+    {
+        const uint64_t roof = pinned_arena_roof(100000, 64 * 100);   // 2880
+        const uint64_t cx = 570, sp = 60;                          // complement and swap places
+        require(roof == 2880, "roof value");
+        require(budget_lend_room(roof, cx + sp) == roof, "a complement under the roof kept no lend region");
+        const std::vector<uint64_t> lent(100, 20);                 // a lend region of 2000
+        bool fit2 = false;
+        const int64_t keep = choose_resident_room(lent, cx, roof, 0, sp, fit2);
+        require(fit2 && keep == 0, "a lend region that fits the roof beside the places must be kept whole");
+        const int64_t shrunk = choose_resident_room(lent, cx, 1500, 0, sp, fit2);   // roof 1500: 870 left for slots
+        require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
+        require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
+        require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
+        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
+        require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
+    }
 }
 
 // A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS
@@ -848,6 +878,8 @@ void test_v8_spare_best_fit() {
     uint64_t off_small = 0, off_large = 0;
     uint8_t* p_small = src.spare_take(0, off_small, 2);
     require(p_small != nullptr, "spare_take for small expert failed");
+    require(!src.spare_pinned(0, off_small, 2), "pageable spare reported as pinned");
+    require(!src.spare_pinned(-1, off_small, 2), "invalid layer reported as pinned");
     uint8_t* p_large = src.spare_take(0, off_large, 0);
     require(p_large != nullptr && off_large != off_small,
             "spare_take for large expert failed (small take consumed the large spare)");

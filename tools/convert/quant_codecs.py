@@ -1,6 +1,8 @@
 """The numeric codecs: Q2_0, Q8_0, IQ4_NL and Q6_K quantizers and the FP8 E4M3 table."""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 
 
@@ -61,31 +63,85 @@ def q8_0(x: np.ndarray) -> bytes:
     if nb == 0:
         return b""
     out = np.empty((nb, 34), dtype=np.uint8)
-    step = min(nb, 4096)
+    out_d16 = out[:, :2].view(np.float16)[:, 0]
+    out_i8 = out[:, 2:].view(np.int8)
+    step = min(nb, 1024)
     v = np.empty((step, 32), dtype=np.float32)
     a = np.empty((step, 32), dtype=np.float32)
-    zero, one, half, c127 = np.float32(0.0), np.float32(1.0), np.float32(0.5), np.float32(127.0)
+    d_b = np.empty(step, dtype=np.float32)
+    inv_b = np.empty(step, dtype=np.float32)
+    v_u = v.view(np.uint32)
+    a_u = a.view(np.uint32)
+    d_u = d_b.view(np.uint32)
+    zero, one, c127 = np.float32(0.0), np.float32(1.0), np.float32(127.0)
+    sign_mask = np.uint32(0x80000000)
+    half_bits = np.uint32(0x3F000000)
     for i in range(0, nb, step):
         j = min(i + step, nb)
         n = j - i
-        bc, vc, ac = b[i:j], v[:n], a[:n]
-        np.abs(bc, out=vc)
-        d = vc.max(axis=1) / c127
-        inv = np.where(d > zero, one / np.where(d > zero, d, one), zero).astype(np.float32)
+        bc = b[i:j]
+        vc, ac = v[:n], a[:n]
+        vuc, auc = v_u[:n], a_u[:n]
+        d, du, inv = d_b[:n], d_u[:n], inv_b[:n]
+        # IEEE-754 non-negative float32 bit patterns share uint32 order, including inf and NaN
+        np.abs(bc, out=ac)
+        auc.max(axis=1, out=du)
+        d /= c127
+        nz = d > zero
+        if nz.all():
+            np.divide(one, d, out=inv)
+        else:
+            inv.fill(0.0)
+            np.divide(one, d, out=inv, where=nz)
         np.multiply(bc, inv[:, None], out=vc)
-        np.abs(vc, out=ac)
-        np.add(ac, half, out=ac)
-        np.floor(ac, out=ac)
-        np.sign(vc, out=vc)
-        np.multiply(vc, ac, out=vc)
-        out[i:j, :2] = d.astype(np.float16).view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = vc.astype(np.int8).view(np.uint8)
+        # round half away from zero via trunc(v + copysign(0.5, v)) directly into int8
+        np.bitwise_and(vuc, sign_mask, out=auc)
+        np.bitwise_or(auc, half_bits, out=auc)
+        vc += ac
+        np.copyto(out_d16[i:j], d, casting="unsafe")
+        np.copyto(out_i8[i:j], vc, casting="unsafe")
     return out.tobytes()
 
 
 def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << 16).view(np.float32)
+    if sys.byteorder == "little" and isinstance(u16, np.ndarray) and u16.size >= 131072 and u16.dtype == np.uint16:
+        out = np.zeros(u16.shape, dtype=np.uint32)
+        out.view(np.uint16)[..., 1::2] = u16
+        return out.view(np.float32)
+    out = u16.astype(np.uint32)
+    out <<= np.uint32(16)
+    return out.view(np.float32)
 
+
+def round_bf16(x: np.ndarray) -> np.ndarray:
+    """float32 values -> BF16 bits (uint16), round to nearest even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+
+
+def round_bf16_f64(x: np.ndarray) -> np.ndarray:
+    """float64 values -> BF16 bits (uint16), round to nearest even.
+
+    The rounding happens on the float64 value, so a product wider than float32's 24
+    significand bits (an E4M3 code times an F32 scale) is rounded once, not twice.
+    Values below the BF16 minimum normal (2^-126) are subnormal: their grid spacing is
+    the fixed 2^-133, not the value-relative step the significand rounding uses, so
+    they are rounded on that fixed grid instead.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    m, e = np.frexp(x)                                # x = m * 2^e, m in [0.5, 1)
+    k = np.rint(m * 256.0)                            # significand x 2^7, ties to even
+    xr = k * np.exp2((e - 8).astype(np.float64))      # exact in float64, BF16-representable
+    out = round_bf16(xr.astype(np.float32))
+    sub = np.abs(x) < 2.0 ** -126                     # BF16 subnormal range (and zero)
+    if sub.any():
+        # 2^-126 = 128 * 2^-133 is the smallest normal, so a subnormal's magnitude in
+        # units of 2^-133 rounds to 0..128 and is already its BF16 magnitude field.
+        xs = x[sub]
+        mag = np.rint(np.abs(xs) * 2.0 ** 133).astype(np.uint16)
+        sign = np.signbit(xs).astype(np.uint16) << np.uint16(15)
+        out[sub] = mag | sign
+    return out
 
 
 def _build_fp8_e4m3_table() -> np.ndarray:

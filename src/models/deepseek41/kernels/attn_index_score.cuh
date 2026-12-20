@@ -62,8 +62,9 @@ __device__ __forceinline__ int eff_rows(const int32_t* pos, int n_tokens, int ra
     return min(cap, (pos[n_tokens - 1] + 1) / ratio);
 }
 
-// score[t][j] over j < n_comp for CacheFormat::Fp16 (only rows visible to a token of the call are written);
+// score[t][j] over j < n_comp (only rows visible to a token of the call are written);
 // -inf where the row is not visible to the token or its block is not a candidate.
+template <CacheFormat Format, int Stride = idx_row_bytes(Format)>
 __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                                  const int32_t* __restrict__ pos, const uint8_t* __restrict__ ik, int n_comp,
                                  int ratio, int block_size, const uint8_t* __restrict__ blk_ok, int blk_ld,
@@ -89,16 +90,21 @@ __global__ void idx_score_kernel(const float* __restrict__ iq, const float* __re
         float acc[kIdxHeads];
     #pragma unroll
         for (int h = 0; h < kIdxHeads; ++h) acc[h] = 0.f;
-        const uint8_t* row = ik + (size_t) j * (kIdxDim * 2);
+        const uint8_t* row = ik + (size_t) j * Stride;
         for (int c = 0; c < kIdxDim / 8; ++c) {
             float k[8];
-            const uint4 u = reinterpret_cast<const uint4*>(row)[c];
-            const __half2* hp = reinterpret_cast<const __half2*>(&u);
+            if constexpr (Format == CacheFormat::Fp8) {
+                // Four groups of eight E2M1 values share one exponent byte.
+                rows::fp4p_values<8>(reinterpret_cast<const uint32_t*>(row)[c], row[kIdxDim / 2 + c / 4], k);
+            } else {
+                const uint4 u = reinterpret_cast<const uint4*>(row)[c];
+                const __half2* hp = reinterpret_cast<const __half2*>(&u);
     #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __half22float2(hp[i]);
-                k[2 * i] = f.x;
-                k[2 * i + 1] = f.y;
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(hp[i]);
+                    k[2 * i] = f.x;
+                    k[2 * i + 1] = f.y;
+                }
             }
     #pragma unroll
             for (int h = 0; h < kIdxHeads; ++h) {

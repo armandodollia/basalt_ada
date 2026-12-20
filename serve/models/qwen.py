@@ -7,6 +7,18 @@ from serve.models import Dialect
 from serve.util.text import IM_END
 
 
+class _Renderer(frontend.ChatTemplate):
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        # The Qwen Jinja template serializes OpenAI tool objects; the frontend supplies bare functions.
+        if tools:
+            tools = [
+                tool if tool.get("type") == "function" and isinstance(tool.get("function"), dict)
+                else {"type": "function", "function": tool}
+                for tool in tools
+            ]
+        return super().render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+
+
 class Qwen(Dialect):
     name = "qwen"
     stop_texts = (IM_END, "<|endoftext|>")
@@ -24,7 +36,7 @@ class Qwen(Dialect):
     def template(self, source):
         self._native_high = "'high'" in source or '"high"' in source
         self._native_medium = "'medium'" in source or '"medium"' in source
-        return frontend.ChatTemplate(source)
+        return _Renderer(source)
 
     def effort_level(self, level):
         """Map frontend effort names to the loaded template's effort vocabulary."""

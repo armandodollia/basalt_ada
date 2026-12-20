@@ -4,6 +4,9 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/platform/memory.hpp"
+
+#include <csignal>
 #include "basalt/platform/system.hpp"
 
 #include <cctype>
@@ -77,6 +80,19 @@ int main(int argc, char** argv) {
         basalt::core::progress_at("decode", 17, 64);
         std::abort();
     }
+#if defined(_WIN32)
+    if (argc > 1 && std::strcmp(argv[1], "--crash-watchdog") == 0) {
+        using namespace basalt::platform;
+        install_crash_handler();
+        if (crash_in_progress()) return 2;
+        std::raise(SIGABRT);   // the installed handler returns to the caller of raise
+        if (!crash_in_progress()) return 3;
+        start_memory_watchdog(UINT64_MAX);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        stop_memory_watchdog();
+        return 0;
+    }
+#endif
     if (argc > 1 && std::strcmp(argv[1], "--hard-exit") == 0) {
         std::atexit([] {
             std::fputs("atexit-ran\n", stderr);
@@ -187,6 +203,25 @@ int main(int argc, char** argv) {
     const auto missing = capture_output({temp_dir() + "/basalt_no_such_program_xyz"}, false);
     check(!missing.has_value(), "capture_output returns nullopt for missing program");
 
+#if defined(_WIN32)
+    {
+        const std::string path = temp_dir() + "/basalt_crash_watchdog.err";
+        PipedChild child;
+        std::string why;
+        if (spawn_piped({self, "--crash-watchdog"}, path, child, why)) {
+            check(child_wait(child.child, 10000) == 0, "watchdog leaves crash exit alone");
+            close_fd(child.in_fd);
+            close_fd(child.out_fd);
+            child_close(child.child);
+            std::ifstream f(path);
+            const std::string log((std::istreambuf_iterator<char>(f)), {});
+            check(log.find("SIGABRT") != std::string::npos && log.find("RAM ran out") == std::string::npos,
+                  "watchdog preserves the original crash report");
+            f.close();
+            std::remove(path.c_str());
+        } else check(false, "watchdog child starts: " + why);
+    }
+#endif
     const std::string crash_log = temp_dir() + "/basalt_process_crash_test.err";
     PipedChild crashed;
     std::string crash_err;

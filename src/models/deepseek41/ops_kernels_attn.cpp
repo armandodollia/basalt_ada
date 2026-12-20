@@ -220,7 +220,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     return true;
 }
 
-/// Pre-allocates the card's expert staging and small mapped host buffers before any card's ExpertTier pins host RAM.
+/// Small pinned expert staging buffers for this card, separated so split loads can allocate every card's staging
+/// before any card's ExpertTier pins host RAM.
 bool KernelOps::ensure_staging(std::string& err) {
     core::OnDevice here(dev_);
     const int rows = m_.batch_rows();
@@ -263,24 +264,17 @@ bool KernelOps::ensure_staging(std::string& err) {
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
-    if (!shared.h_x) {
-        if (cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) {
-            shared.h_x = nullptr;
-            err = "deepseek41: cannot allocate the pinned expert staging";
-            return false;
-        }
-    }
-    if (!shared.h_rows) {
-        if (cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess) {
-            shared.h_rows = nullptr;
-            err = "deepseek41: cannot allocate the pinned expert staging";
-            return false;
-        }
+    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
+        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        err = "deepseek41: cannot allocate the pinned expert staging";
+        return false;
     }
     h_x_ = shared.h_x;
     h_rows_ = shared.h_rows;
     if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
         err = "deepseek41: cannot map the expert rows";
         return false;
     }
@@ -290,15 +284,15 @@ bool KernelOps::ensure_staging(std::string& err) {
 /// The expert staging and the card's tier, built on first use.
 bool KernelOps::ensure_tier(std::string& err) {
     if (tier_) return true;
-    core::OnDevice here(dev_);
     if (!ensure_staging(err)) return false;
+    core::OnDevice here(dev_);
+    const int rows = m_.batch_rows();
+    const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
     DsModel::SharedTier& shared = m_.shared_tier(card_);
     if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
         tier_ = shared.tier;
         return true;
     }
-    const int rows = m_.batch_rows();
-    const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
     auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
     const core::ExpertTier::Reserve r = tier_reserve();

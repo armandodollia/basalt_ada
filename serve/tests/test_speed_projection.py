@@ -88,13 +88,14 @@ class ConfigEntry(unittest.TestCase):
     def test_each_entry_keeps_its_own_default(self):
         got = self.entries([True, False, None])
         self.assertEqual([a.sampling_launch.get(KEY) for a, *_ in got], [True, False, None])
-        for _, _server_argv, file_engine, cli_engine in got:   # the engine's words: file, then command line
+        for _, _server_argv, file_engine, cli_engine in got:
             for w in (file_engine, cli_engine):
                 self.assertFalse(any("speed-projection" in str(x) for x in w), w)
 
     def test_a_non_boolean_is_refused(self):
         with self.assertRaises(ValueError):
             self.entries(["yes"])
+
 
 if __name__ == "__main__":
     unittest.main()

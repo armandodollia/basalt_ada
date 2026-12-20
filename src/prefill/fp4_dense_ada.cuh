@@ -57,7 +57,7 @@ __device__ __forceinline__ void ada_mma_f16(float (&c)[4], unsigned a0, unsigned
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constant__ AdaParams p) {
     constexpr int kAdaBT = 64, kAdaBR = 64, kAdaBK = 64;
     constexpr int kBBranches = SWIGLU ? 2 : 1;
@@ -155,6 +155,11 @@ __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constan
                     const float uu1 = __fmul_rn(acc[mm][f + 4][2 * h + 1], au);
                     const float v0 = __fmul_rn(kernels::silu_quotient(gg0), uu0);
                     const float v1 = __fmul_rn(kernels::silu_quotient(gg1), uu1);
+                    if constexpr (F32) {   // swiglu_f32: the values unrounded
+                        *reinterpret_cast<float2*>(static_cast<float*>(p.dst) + (int64_t) t * p.ld + r0 + 8 * f) =
+                            make_float2(v0, v1);
+                        continue;
+                    }
                     const __nv_bfloat162 hv = __floats2bfloat162_rn(v0, v1);
                     m = fmaxf(m, fmaxf(fabsf(__low2float(hv)), fabsf(__high2float(hv))));
                     *reinterpret_cast<__nv_bfloat162*>(out + 8 * f) = hv;
@@ -194,7 +199,7 @@ __global__ void __launch_bounds__(128) fp4_dense_ada_kernel(const __grid_constan
         }
 }
 
-template <bool SWIGLU, bool ADD, bool BF = false>
+template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false>
 void launch_ada(const void* w0, const void* w1, const float* ws0, const float* ws1, int64_t rows, int64_t K,
                 const void* act, const float* gs, int64_t tokens, void* dst, int64_t ld, float* amax, cudaStream_t s) {
     AdaParams p{};
@@ -212,6 +217,6 @@ void launch_ada(const void* w0, const void* w1, const float* ws0, const float* w
     p.tokens = (int) tokens;
     p.tok_tiles = (int) ((tokens + 63) / 64);
     const int row_tiles = (int) (rows / 64);
-    fp4_dense_ada_kernel<SWIGLU, ADD, BF><<<(unsigned) (row_tiles * p.tok_tiles), 128, 0, s>>>(p);
+    fp4_dense_ada_kernel<SWIGLU, ADD, BF, F32><<<(unsigned) (row_tiles * p.tok_tiles), 128, 0, s>>>(p);
     ck(cudaGetLastError(), "product");
 }

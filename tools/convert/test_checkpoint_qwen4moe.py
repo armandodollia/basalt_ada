@@ -18,7 +18,7 @@ import checkpoint as C  # noqa: E402
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, small_checkpoint, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -227,6 +227,45 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
         self.assertEqual(got, want)
+
+    def test_ple_table_from_bf16_shards_as_bf16(self):
+        """--ple-q bf16: the table's BF16 rows come back byte for byte, as stored."""
+        s = self.spec
+        ple = C.ple_table(self.ck, s.ple_head_dim, quant="bf16")
+        self.assertEqual((ple.type_name, ple.type_id, ple.nbytes),
+                         ("BF16", 30, s.ple_rows(0) * s.ple_head_dim * 2))
+        with multiprocessing.Pool(2) as pool:
+            got = b"".join(ple.chunks(pool))
+        L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        want = b"".join(bf16(self.v[L + f"shard_{i}.weight"].reshape(-1)).tobytes() for i in range(s.ple_parts))
+        self.assertEqual(got, want)
+
+    def test_f32_table_rejects_bf16_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            x = np.full((1, 128), np.finfo(np.float32).max, dtype=np.float32)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", x.shape, x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            with multiprocessing.Pool(1) as pool, self.assertRaisesRegex(S.ConvertError, "overflows BF16"):
+                b"".join(ple.chunks(pool))
+
+    def test_ple_table_from_f32_shards_as_bf16_rounds_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # raw F32 patterns around BF16 midpoints, with their nearest-even codes fixed independently of the
+            # production rounding: a tie to even down, a value just above that tie, a tie to even up, and a tie
+            # carrying into the exponent. Truncation would give 0x3F80, 0x3F80, 0x3F81, 0x3FFF instead.
+            pats = np.tile(np.array([0x3F808000, 0x3F808001, 0x3F818000, 0x3FFF8000], np.uint32), 3 * 128 // 4)
+            x = pats.view(np.float32).reshape(3, 128)
+            want = np.tile(np.array([0x3F80, 0x3F81, 0x3F82, 0x4000], "<u2"), 3 * 128 // 4)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", (3, 128), x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            self.assertEqual((ple.type_name, ple.nbytes), ("BF16", 3 * 128 * 2))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ple.chunks(pool))
+            self.assertEqual(got, want.tobytes())
 
 
 class Bf16ExpertsTest(unittest.TestCase):
@@ -469,6 +508,41 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+
+    def test_pack_with_sections_from_uses_config_ple_head_dim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, base, out = Path(tmp) / "ck", Path(tmp) / "base.basalt", Path(tmp) / "out.basalt"
+            d.mkdir()
+            spec, _ = build(d)
+            self.assertNotEqual(spec.ple_head_dim, S.PLE_DIM)
+            tokenizer_files(d, spec.vocab)
+            conv = str(Path(__file__).resolve().parent / "convert.py")
+            r1 = subprocess.run([sys.executable, conv, "--checkpoint", str(d), "--out", str(base), "--workers", "2"],
+                                capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            r2 = subprocess.run([sys.executable, conv, "--sections-from", str(base), "--checkpoint", str(d),
+                                 "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
+            self.assertEqual(meta["checkpoint"]["sections_from"]["path"], base.name)
+
+    def test_pack_records_hyper_connection_side_file_in_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            hc_key = PREFIX + "layers.0.attn_hyper_connection.hc_norm.weight"
+            spec, _ = build(d, drop=(hc_key,))
+            sh = spec.tensors()[hc_key]
+            write_safetensors(d / "model-00001-weights.safetensors",
+                              {hc_key: ("BF16", sh, bytes(2 * int(np.prod(sh))))})
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual([s["path"] for s in meta["sources"]],
+                             ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
 
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:

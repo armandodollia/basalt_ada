@@ -3,6 +3,7 @@
 #include "mmq_common.cuh"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda.h>
 
@@ -73,15 +74,35 @@ struct CachingPool : ggml_cuda_pool {
     struct Buf { void * p; size_t size; bool used; };
     std::vector<Buf> bufs;
     std::mutex mu;
-    void * alloc(size_t size, size_t * actual_size) override {
+    cudaError_t acquire(size_t size, size_t * actual_size, void ** out) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)
-            if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
+            if (!b.used && b.size >= size) {
+                b.used = true;
+                *actual_size = b.size;
+                *out = b.p;
+                return cudaSuccess;
+            }
         const basalt::core::OnDevice od(device);
-        void * p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, size));
-        bufs.push_back({p, size, true});
+        const cudaError_t status = cudaMalloc(out, size);
+        if (status != cudaSuccess) return status;
+        bufs.push_back({*out, size, true});
         *actual_size = size;
+        return cudaSuccess;
+    }
+    bool reserve(size_t size) override {
+        void * p = nullptr;
+        size_t actual = 0;
+        if (acquire(size, &actual, &p) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        free(p, actual);
+        return true;
+    }
+    void * alloc(size_t size, size_t * actual_size) override {
+        void * p = nullptr;
+        CUDA_CHECK(acquire(size, actual_size, &p));
         return p;
     }
     void free(void * ptr, size_t) override {
@@ -101,3 +122,19 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 }
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+
+namespace basalt::prefill::mmq {
+
+size_t Context::fixup_bytes(int device) {
+    const auto& info = ggml_cuda_info();
+    if (device < 0 || device >= info.device_count) return 0;
+    return (size_t) info.devices[device].nsm * kMaxFixupElements * sizeof(float);
+}
+
+bool Context::reserve_fixup() {
+    auto& ctx = *static_cast<ggml_backend_cuda_context*>(ctx_);
+    const size_t bytes = fixup_bytes(ctx.device);
+    return bytes != 0 && ctx.pool().reserve(bytes);
+}
+
+}  // namespace basalt::prefill::mmq

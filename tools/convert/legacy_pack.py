@@ -41,7 +41,7 @@ import hc8 as H
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from model_file import ENTRY, HEADER, HEADER_BYTES, TENSOR_ALIGN, ModelFile, append_section  # noqa: E402
+from model_file import ENTRY, HEADER, TENSOR_ALIGN, ModelFile, append_section  # noqa: E402
 
 TYPE_F32, TYPE_Q8_0, TYPE_BF16 = 0, 8, 30
 
@@ -96,11 +96,13 @@ def _rewrite_section_index(pack: pathlib.Path, section: str, new_text: bytes, un
     Refuses (die) when the new bytes would run into the next section. The original bytes are kept in the
     undo directory so the rewrite can be undone by hand.
     """
-    m = ModelFile(str(pack))
+    m = ModelFile(str(pack), one_file=True)
     off, size = m.section(section)
     nxt = min((o for o, _, _ in m.sections.values() if o > off), default=None)
     if nxt is not None and off + len(new_text) > nxt:
         die(f"{section}: adapted index ({len(new_text)} bytes) does not fit before the next section at {nxt}")
+    entry_at = HEADER.size + m.names().index(section) * ENTRY.size
+    entry = ENTRY.pack(section.encode(), off, len(new_text), hashlib.sha256(new_text).digest(), 0, b"\0" * 15)
     undo_dir.mkdir(parents=True, exist_ok=True)
     (undo_dir / (section.replace("/", "_") + ".orig")).write_bytes(m.read(section))
     with open(pack, "r+b") as f:
@@ -108,17 +110,8 @@ def _rewrite_section_index(pack: pathlib.Path, section: str, new_text: bytes, un
         f.write(new_text)
         if len(new_text) < size:  # zero the tail past the new end (the section shrank)
             f.write(b"\0" * (size - len(new_text)))
-        f.seek(0)
-        file_head = f.read(HEADER_BYTES)
-        _, _, n_sec, _, _ = HEADER.unpack_from(file_head, 0)
-        for i in range(n_sec):
-            name, eoff, _, digest, _ = ENTRY.unpack_from(file_head, HEADER.size + i * ENTRY.size)
-            if name.rstrip(b"\0").decode() == section:
-                entry = ENTRY.pack(name, eoff, len(new_text), hashlib.sha256(new_text).digest(), b"\0" * 16)
-                f.seek(HEADER.size + i * ENTRY.size)
-                f.write(entry)
-                return
-    die(f"{section}: no header entry found")
+        f.seek(entry_at)
+        f.write(entry)
 
 
 def _hc8_section(m: ModelFile, meta: dict, die) -> bytes:
@@ -413,7 +406,7 @@ def add_legacy_pack(a, die) -> None:
     if not pack.is_file():
         die(f"missing input: {pack}")
     undo_dir = pathlib.Path(a.undo_dir)
-    m = ModelFile(str(pack))
+    m = ModelFile(str(pack), one_file=True)
     meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":

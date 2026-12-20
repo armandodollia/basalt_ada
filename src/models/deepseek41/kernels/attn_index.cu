@@ -180,6 +180,19 @@ struct IdxWs {
     uint8_t* blk_ok;
     SelState* sel;
 };
+
+// Both decode and prefill consume the row format written by put_idx.
+void score_rows(const IndexerArgs& a, const IdxWs& w, const int32_t* pos, int n_tokens, int n_blk,
+                float w_scale, cudaStream_t s) {
+    const dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
+    auto kernel = idx_score_kernel<CacheFormat::Fp16>;
+#if BASALT_CUDA_CC < 100
+    if (a.format == CacheFormat::Fp8) kernel = idx_score_kernel<CacheFormat::Fp8>;
+#endif
+    kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
+                                a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale, w.scores);
+}
+
 size_t sel_bytes(int max_rows) {
     const size_t groups = (size_t) (max_rows + kSelThreads - 1) / kSelThreads + 1;
     return sizeof(SelState) + groups * (16 + 2) * sizeof(uint32_t);
@@ -248,12 +261,10 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     const int n_blk = (a.n_comp + a.block_size - 1) / a.block_size;
     const float w_scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
 #if BASALT_CUDA_CC >= 100
-#if BASALT_CUDA_CC >= 100
     if (a.format == CacheFormat::Fp8 && a.mode == IndexMode::Level2) {
         run_level2_tc(a, w.iq, w.iw, pos, n_tokens, w_scale, w.scores, s);
         return;
     }
-#endif
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
         const int sms = device_sms();
@@ -277,10 +288,7 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
         if (a.mode == IndexMode::Level2)
             mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                         a.block_size, w.blk_ok);
-        dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio, a.block_size,
-                                              a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk, w_scale,
-                                              w.scores);
+        score_rows(a, w, pos, n_tokens, n_blk, w_scale, s);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {
@@ -380,7 +388,6 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
 #endif
     if (a.mode == IndexMode::Level2) mark_blocks_kernel<<<n_tokens, 256, 0, s>>>(a.cand_ids, a.cand_n, n_blk, pos, a.n_comp, a.ratio,
                                                           a.block_size, w.blk_ok);
-    // the fp16 cache keeps idx_score_kernel
 #if BASALT_CUDA_CC >= 100
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
@@ -390,10 +397,7 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     } else
 #endif
     {
-        dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
-        idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
-                                              a.block_size, a.mode == IndexMode::Level2 ? w.blk_ok : nullptr, n_blk,
-                                              w_scale, w.scores);
+        score_rows(a, w, pos, n_tokens, n_blk, w_scale, s);
     }
     check_launch("idx_score");
     if (a.mode == IndexMode::Level1) {

@@ -44,7 +44,27 @@ int main() {
         std::printf("skip: no CUDA device\n");
         return 0;
     }
-    release_vram_backing();   // the context's own allocations, so the next sweep sees only the one below
+    auto wc_buffer = [](SIZE_T bytes) {
+        auto* b = (uint8_t*) VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        if (b) b[0] = 0x6a;
+        return b;
+    };
+    auto* context = wc_buffer(64ull << 20);
+    protect_vram_context();
+    auto* command = wc_buffer(2ull << 20);
+    check(K32EmptyWorkingSet(GetCurrentProcess()) != 0, "trim the working set");
+    for (auto* b : {context, command}) {
+        PSAPI_WORKING_SET_EX_INFORMATION q{};
+        q.VirtualAddress = b;
+        check(b && QueryWorkingSetEx(GetCurrentProcess(), &q, sizeof q) && !q.VirtualAttributes.Valid,
+              "touched driver-like buffer is outside the working set");
+    }
+    release_vram_backing();
+    for (auto* b : {context, command}) {
+        MEMORY_BASIC_INFORMATION m{};
+        check(b && VirtualQuery(b, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && b[0] == 0x6a,
+              "trimmed buffer remains committed and intact");
+    }
     const size_t n = (size_t) 1 << 30;
     uint8_t* d = nullptr;
     check(cudaMalloc((void**) &d, n) == cudaSuccess, "cudaMalloc 1 GiB");
@@ -86,6 +106,8 @@ int main() {
     check(back >= 2 * n && refused == 0, "restore commits every released region again");
     check(private_bytes() >= low + 2 * n, "the commit is charged again");
     check(release_vram_backing().released_bytes == 0, "a restored region is never released again");
+    for (auto* b : {context, command})
+        if (b) VirtualFree(b, 0, MEM_RELEASE);
     check(cudaFree(d) == cudaSuccess && cudaFree(d3) == cudaSuccess, "cudaFree after release and restore");
 #endif
     std::printf("%s\n", fail ? "FAILED" : "all passed");
