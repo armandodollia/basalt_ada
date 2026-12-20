@@ -69,5 +69,33 @@ class Http(unittest.TestCase):
                 self.assertNotIn("cvec=", self.sent(**extra))
 
 
+class ConfigEntry(unittest.TestCase):
+    """A model entry's `experimental-speed-projection` is that entry's default for requests that leave it out; it
+    stays a server setting and never reaches the engine's flags."""
+
+    def entries(self, values):
+        import tempfile
+        from serve import config
+        models = [{"model": f"/packs/m{i}.basalt", "alias": f"m{i}"} for i in range(len(values))]
+        for m, v in zip(models, values):
+            if v is not None:
+                m["experimental-speed-projection"] = v
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "basalt.json"
+            path.write_text(json.dumps({"version": 2, "models": models}), encoding="utf-8")
+            return config.model_settings(config.build_parser(), ["--config", str(path)])
+
+    def test_each_entry_keeps_its_own_default(self):
+        got = self.entries([True, False, None])
+        self.assertEqual([a.sampling_launch.get(KEY) for a, *_ in got], [True, False, None])
+        for _, _server_argv, file_engine, cli_engine in got:
+            for w in (file_engine, cli_engine):
+                self.assertFalse(any("speed-projection" in str(x) for x in w), w)
+
+    def test_a_non_boolean_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.entries(["yes"])
+
+
 if __name__ == "__main__":
     unittest.main()
