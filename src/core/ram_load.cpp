@@ -115,18 +115,15 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
 }
 
+bool host_pin_one_card() {
+    if constexpr (!platform::kBoundHostRegistration || !platform::kPreferHostVmm) return false;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return count == 1;
+}
+
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices) {
-    const bool known = query_host_pin_budget(limit, why, /*current_only=*/!all_devices);
-    if constexpr (platform::kBoundHostRegistration) {
-        // WDDM caps per-adapter shared system-memory commit at 50% of physical RAM even when DXGI Budget reports higher.
-        const uint64_t half_ram = platform::total_physical_memory() / 2;
-        if (half_ram > 0 && (!known || half_ram < limit)) {
-            limit = half_ram;
-            if (why.empty()) why = "WDDM 50% physical RAM shared-memory cap";
-        }
-        return known || half_ram > 0;
-    }
-    return known;
+    return query_host_pin_budget(limit, why, /*current_only=*/!all_devices);
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
@@ -353,6 +350,12 @@ uint64_t host_vmm_cap(uint64_t budget, bool shared) {
     return budget > safety ? budget - safety : 0;
 }
 
+uint64_t vram_cap_from(uint64_t nvml_vf, uint64_t cuda_vf, bool has_nvml) {
+    if (has_nvml) return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * kNvmlPinRatio : 0;
+    constexpr uint64_t kCudaHeadroom = 256ull << 20;
+    return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
+}
+
 struct HostVmmTrack {
     uint64_t pinned = 0;
     uint64_t initial_budget = 0;
@@ -370,16 +373,6 @@ constexpr int kMaxTrackedDevices = 16;
 std::mutex g_host_vmm_mu;
 HostVmmTrack g_host_vmm_dev[kMaxTrackedDevices]{};
 HostVmmTrack g_host_vmm_shared{};
-
-// The per-device budgets cannot see the other cards' private mappings. Caller holds g_host_vmm_mu.
-uint64_t aggregate_vmm_room(bool shared) {
-    const uint64_t half = platform::total_physical_memory() / 2;
-    if (!half) return ~uint64_t(0);
-    const uint64_t cap = host_vmm_cap(half, shared);
-    uint64_t pinned = g_host_vmm_shared.pinned;
-    for (const auto& track : g_host_vmm_dev) pinned += track.pinned;
-    return cap > pinned ? cap - pinned : 0;
-}
 }  // namespace
 
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit) {
@@ -411,6 +404,34 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
     return extra;
 }
 
+bool host_vmm_pin_room(uint64_t& room) {
+    room = 0;
+    if constexpr (!platform::kPreferHostVmm) return false;
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxTrackedDevices) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    uint64_t budget = 0;
+    std::string why;
+    if (!host_vmm_pin_budget(budget, why)) return false;
+    room = host_vmm_cap(budget, /*shared=*/false);
+    const HostVmmTrack& track = g_host_vmm_dev[dev];
+    if (track.pinned > 0) {
+        if (track.budget_known)
+            room = std::min(room, track.initial_budget > track.pinned ? track.initial_budget - track.pinned : 0);
+        return true;
+    }
+    if (platform::kBoundHostRegistration && !host_pin_one_card()) {
+        size_t vf = 0, vt = 0, nf = 0;
+        if (cudaMemGetInfo(&vf, &vt) != cudaSuccess) { (void) cudaGetLastError(); room = 0; return true; }
+        const bool has_nvml = nvml_device_memory(nf, vt);
+        room = std::min(room, vram_cap_from((uint64_t) nf, (uint64_t) vf, has_nvml));
+    }
+    return true;
+}
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -433,8 +454,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
     if constexpr (platform::kPreferHostVmm) {
-        const uint64_t granularity = pin ? vmm::host_granularity() : 0;
-        if (granularity > 0) {
+        if (pin && vmm::host_granularity() > 0) {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             int dev_count = 0;
             const bool multi_gpu = (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 1);
@@ -489,11 +509,6 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
-            const auto vram_cap_from = [](uint64_t nvml_vf, uint64_t cuda_vf, bool has_nvml) -> uint64_t {
-                if (has_nvml) return nvml_vf > kNvmlHeadroom ? (nvml_vf - kNvmlHeadroom) * kNvmlPinRatio : 0;
-                constexpr uint64_t kCudaHeadroom = 256ull << 20;
-                return cuda_vf > kCudaHeadroom ? (cuda_vf - kCudaHeadroom) * 64ull : 0;
-            };
             if (track.pinned == 0) {
                 track.initial_host_cap = host_cap;
                 track.initial_why = why;
@@ -506,7 +521,12 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
                     bool has_nvml = false;
                     if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
-                        const uint64_t vram_cap = vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
+                        // One card takes the driver's budget alone: the share of free VRAM was set for pages several
+                        // cards map, and it would leave experts in files beside free RAM. The check after the
+                        // allocation still rolls back a pin the card cannot hold.
+                        const uint64_t vram_cap = host_pin_one_card()
+                                                      ? ~uint64_t(0)
+                                                      : vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
                         track.initial_vram_ok = true;
                         track.initial_has_nvml = has_nvml;
                         track.initial_nvml_free = min_nvml_vf;
@@ -520,7 +540,6 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.initial_budget = 0;
                     }
                 } else {
-                    (void) vram_cap_from;
                     track.budget_known = known;
                     track.initial_budget = cur_safe;
                 }
@@ -531,11 +550,9 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     track.initial_budget > track.pinned ? track.initial_budget - track.pinned : 0;
                 remaining = std::min(remaining, tracked);
             }
-            if constexpr (platform::kBoundHostRegistration)
-                remaining = std::min(remaining, aggregate_vmm_room(shared));
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
-            if (bytes <= remaining / granularity * granularity) {
+            if ((!track.budget_known && !known) || bytes <= remaining) {
                 data_ = vmm::alloc_host(bytes, capacity_, all_devices);
                 if (data_ != nullptr) {
                     bool post_ok = true;
@@ -697,17 +714,12 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
     uint64_t budget = 0;
     std::string why;
     const size_t n = std::min(spans.size(), bytes.size());
-    bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
+    const bool known = platform::kBoundHostRegistration ? host_pin_budget(budget, why) : platform::pin_budget(budget, why);
     std::vector<RamPin> pins(spans.size());
     uint64_t pinned = 0;
     if constexpr (platform::kBoundHostRegistration) {
         {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
-            const uint64_t room = aggregate_vmm_room(false);
-            if (room != ~uint64_t(0)) {
-                budget = known ? std::min(budget, room) : room;
-                known = true;
-            }
             if (known) {
                 if (g_host_vmm_shared.budget_known) {
                     const uint64_t tracked = g_host_vmm_shared.initial_budget > g_host_vmm_shared.pinned

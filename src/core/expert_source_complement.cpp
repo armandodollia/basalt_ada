@@ -119,27 +119,36 @@ bool FileExpertSource::plan_cache_complement(
     // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
     // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
     // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
-    // total RAM there, under the page-lock ceiling.  A native Linux driver pins whatever RAM is free and charges no
-    // other limit, so there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
+    // total RAM there, under the page-lock ceiling.  With one card under a driver that reports its budget
+    // (host_pin_one_card), what the allocation will pin is that bound: the 45% share was met by a second card's
+    // streams created after the pin.  A native Linux driver pins whatever RAM is free and charges no other limit, so
+    // there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
     const bool wddm_pin = platform::kBoundHostRegistration || platform::gpu_memory_pages();
     if (wddm_pin && budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         uint64_t physical = 0;
         if (available_memory_bytes(physical, pin)) {
             uint64_t room = ram_tier_room(physical, headroom_bytes, pin);
             const uint64_t total = basalt::platform::total_physical_memory();
-            room = detail::pinned_arena_roof(room, total);
-            if (total > 0)
-                basalt::log::info("basalt",
-                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
-                                  "%.2f GiB total RAM, %.2f GiB pinnable",
-                                  (double) room / 1073741824.0,
-                                  (unsigned long long) detail::kPinnedArenaRoofPercent,
-                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
-            else
-                basalt::log::info("basalt",
-                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
-                                  "(no total RAM reading, no roof)",
-                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
+            uint64_t driver_room = 0;
+            if (host_pin_one_card() && host_vmm_pin_room(driver_room)) {
+                room = std::min(room, driver_room);
+                basalt::log::info("basalt", "FileExpertSource: one card: the page-locked complement is bounded by the "
+                                     "driver's pin budget, %.2f GiB", (double) room / 1073741824.0);
+            } else {
+                room = detail::pinned_arena_roof(room, total);
+                if (total > 0)
+                    basalt::log::info("basalt",
+                                      "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
+                                      "%.2f GiB total RAM, %.2f GiB pinnable",
+                                      (double) room / 1073741824.0,
+                                      (unsigned long long) detail::kPinnedArenaRoofPercent,
+                                      (double) total / 1073741824.0, (double) physical / 1073741824.0);
+                else
+                    basalt::log::info("basalt",
+                                      "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
+                                      "(no total RAM reading, no roof)",
+                                      (double) room / 1073741824.0, (double) physical / 1073741824.0);
+            }
             budget_bytes = room;
             synthesized_budget = true;
             budget_physical = physical;
