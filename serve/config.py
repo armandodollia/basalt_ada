@@ -383,6 +383,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
+    if a.experimental_speed_projection is not None:   # the entry's default for requests that leave it out
+        a.sampling_launch["experimental_speed_projection"] = a.experimental_speed_projection
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}
     a.pricing_cli = set()
     for flag, attr in (("--cost-in", "cost_in"), ("--cost-out", "cost_out"),
