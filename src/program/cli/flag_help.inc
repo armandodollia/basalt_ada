@@ -20,6 +20,8 @@
 "                       (vs int8's 1,056); works with --kv-resident\n"
 "  --kv k8v5            hybrid: rotated Q8_0 K + rotated Q5_1 V, 45.3% of fp16;\n"
 "                       experimental, one card, not with --kv-resident\n"
+"  --kv zha             experimental hierarchical attention for Inkling 2 and Muse Glimmer\n"
+"                       with INT8 leaves in host RAM, one card and one slot, --spec 0\n"
 "  --kv fp8             compressed-attention caches (their default): FP8 window rows and FP4\n"
 "                       compressed rows and index keys, rounded as the model's reference; fp16 keeps\n"
 "                       them unrounded. Each model takes its own --kv values (docs/models)\n"

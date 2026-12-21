@@ -172,9 +172,17 @@ bool Session::init(std::string& err) {
                 c.cs = c.vcs = ring_cs;
             } else {
                 c.cap = m_.context();
-                c.k = full_at[full_next++];
-                c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs;
+                if (g_.hierarchical) {
+                    const int step = zha::summary_step(g_.n_kv);
+                    auto* ks = static_cast<uint8_t*>(full_at.front()) + full_next * step * zha::chunk;
+                    const auto& a = m_.hierarchy().bind(l, ks, ks + step * zha::chunk, (int) full_cs);
+                    c.k = a.k, c.v = a.v, c.cs = c.vcs = a.stride;
+                    full_next += 2;
+                } else {
+                    c.k = full_at[full_next++];
+                    c.v = full_at[full_next++];
+                    c.cs = c.vcs = full_cs;
+                }
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it

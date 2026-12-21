@@ -70,7 +70,7 @@ struct TierExperts::Impl {
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
-    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    const Pack* pack = nullptr;
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
@@ -125,7 +125,7 @@ struct TierExperts::Impl {
                 peer_on = peer_on || kind[p] == 2;
             }
             std::string err;
-            if (peer_on && !peer->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (peer_on && !peer->launch_layout(layer, pack->experts[(size_t) layer].layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -249,6 +249,10 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->reads_open() && !tier->await_reads(err)) {
+            fail(err);
+            return false;
+        }
         tier->settle();
         if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
         return place(stream, err);
@@ -337,8 +341,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.on_card.assign(tab_n, 0);
     p.on_peer.assign(tab_n, 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    kernels::native_expert_gateless(p.layout, g.clamp);
+    p.pack = &m.pack();
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
@@ -372,7 +375,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     tier.settle();
     if (!tier.peers().empty()) {
         std::string why;
-        p.pd = PeerDirect::make(tier, g, why);
+        p.pd = PeerDirect::make(tier, m.pack(), why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
@@ -393,11 +396,19 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 bool TierExperts::off_card() const { return impl_->off; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
-bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
+bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
+    // When experts spill to disk (reads_open()), learn() starts async SSD->RAM refills that overwrite victim slots
+    // in ram_[] in place. Running it here after log_done (inside learn()) guarantees the prior window's doorbell
+    // thread is done reading p.blob[], and ready() settles those reads and rebuilds p.blob[] before the next window.
+    // Skip on draft windows so a mixed batch's non-drafting sessions still record settle_rows() before learn() clears h_log.
+    if (!draft && p.tier->reads_open() && !p.learn(err)) {
+        p.fail(err);
+        return false;
+    }
     return p.ready(stream, err, true);
 }
 
@@ -453,6 +464,9 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, cudaStr
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (!p.off) return;
+    // Defer learn() when file-backed experts are active so read_misses() cannot overwrite a RAM victim slot while
+    // the active window's doorbell thread is concurrently reading p.blob[].
+    if (p.tier->reads_open()) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
@@ -486,6 +500,13 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
+    if (p.tier->reads_open()) {
+        if (!p.learn(err)) {
+            p.fail(err);
+            return false;
+        }
+        return p.ready(stream, err);
+    }
     return p.ready(stream, err) && p.learn(err);
 }
 

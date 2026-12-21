@@ -34,6 +34,8 @@ public:
     bool staged() const { return impl_ != nullptr; }
     const Geometry& geometry() const;
     void set_lender(basalt::vision::RegionLender lender);
+    /// Model-owned allocation of region_bytes() bytes, borrowed exclusively between open and release.
+    void set_workspace(uint8_t* workspace);
     uint64_t weights_bytes() const;
     /// The device bytes of the region for a picture of `cells` cells (default the largest picture).
     uint64_t region_bytes(int cells = 0) const;

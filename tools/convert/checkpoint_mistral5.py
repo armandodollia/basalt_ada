@@ -105,22 +105,26 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
 class Checkpoint:
     """Mistral's consolidated release: consolidated-NNNNN-of-NNNNN.safetensors, params.json, tekken.json."""
 
-    def __init__(self, d):
+    def __init__(self, d, components=None):
         self.dir = pathlib.Path(d)
         for f in ("params.json", "tekken.json"):
             if not (self.dir / f).is_file():
                 raise S.ConvertError(f"{self.dir / f} not found")
         self.params = json.loads((self.dir / "params.json").read_text(encoding="utf-8"))
-        self.files = sorted(p for p in self.dir.glob("consolidated-*.safetensors"))
+        self.files = sorted(self.dir.glob("consolidated-*.safetensors")) if components is None else components
         if not self.files:
             raise S.ConvertError(f"{self.dir}: no consolidated-*.safetensors")
         self.t: dict[str, tuple[str, int, str, list[int], int]] = {}
         for p in self.files:
+            if not p.is_file():
+                raise S.ConvertError(f"missing component {p}")
             head, base = S.read_safetensors_header(p)
             for k, v in head.items():
                 if k == "__metadata__":
                     continue
                 a, b = v["data_offsets"]
+                if k in self.t:
+                    raise S.ConvertError(f"{p}: duplicate tensor {k}")
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
 
     def need(self, name: str, dtype, shape=None):
@@ -387,6 +391,8 @@ def drain_on_convert_error(pool):
 
 def _job(args):
     kind = args[0]
+    if callable(kind):
+        return kind(args[1])
     if kind == "experts":
         out = []
         for label, spec in args[1]:
@@ -415,12 +421,14 @@ def _job(args):
 class Experts:
     """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry):
+    def __init__(self, ck: Checkpoint, g: Geometry, *, mtp_only=False):
         self.ck, self.g = ck, g
         self.up_row = g.latent // 32 * 17
         self.d_row = g.ff_exp // 32 * 17
         self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
-        self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+        self.prefixes = [] if mtp_only else [f"layers.{i}." for i in g.moe]
+        if g.mtp:
+            self.prefixes.append("mtp_layers.0.")
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
@@ -428,14 +436,14 @@ class Experts:
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                     ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
                     ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
-            self.layers.append((li, off, self.blob_bytes))
+            self.layers.append((li, MXFP4, MXFP4, off, self.blob_bytes))
             off += self.blob_bytes * g.n_expert
         self.total = off
 
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
-        return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
+        return (head + "".join(f"{l} {up} {dn} {o} {b}\n" for l, up, dn, o, b in self.layers)).encode()
 
     def jobs(self):
         g = self.g
@@ -589,21 +597,32 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
     return kv
 
 
-def build(a, Job, fingerprint, die) -> None:
+def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
     import tokenizer
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     vision = not a.no_vision
     try:
-        ck = Checkpoint(a.checkpoint)
-        g = Geometry(ck.params)
-        plan = Plan(ck, g, vision)
-        experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
-        kv = model_kv(ck, g, name, vision)
+        if gguf_paths:
+            import mistral5_gguf as G
+            ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+        else:
+            ck = Checkpoint(a.checkpoint)
+            g = Geometry(ck.params)
+            plan = Plan(ck, g, vision)
+            experts = Experts(ck, g)
+            name = a.name or "Mistral-5-Nano-Preview MXFP4"
+            kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
+
+    def tensor_chunks(fn, label, size):
+        data = fn()
+        if len(data) != size:
+            raise S.ConvertError(f"{label}: {len(data)} bytes, expected {size}")
+        yield data
+
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -633,10 +652,7 @@ def build(a, Job, fingerprint, die) -> None:
                             yield blob
                     parts.append(Stream(nbytes, mx_chunks()))
                 else:
-                    data = fn()
-                    if len(data) != nbytes:
-                        raise S.ConvertError(f"{name_}: {len(data)} bytes, expected {nbytes}")
-                    parts.append(data)
+                    parts.append(Stream(nbytes, tensor_chunks(fn, name_, nbytes)))
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             for (name_, type_name, shape, _, how), off in zip(plan.items, offs):
@@ -655,12 +671,15 @@ def build(a, Job, fingerprint, die) -> None:
                 "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
                 "params": ck.params,
                 "checkpoint": {
-                    "dir": pathlib.Path(a.checkpoint).name,
+                    "dir": ck.dir.name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
-                    "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
-                    "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                    **({"gguf": "Native up/down blocks, dense projections converted to MXFP8 or BF16",
+                        "mtp": "Released MXFP4 experts"} if gguf_paths else {
+                        "experts_mxfp4": "E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                        "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
+                        "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                    }),
                 },
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

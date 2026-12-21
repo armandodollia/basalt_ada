@@ -1,18 +1,24 @@
 // tests/models/museglimmer/forward_test.cpp - the text model end to end on a pack: the greedy tokens of a short prompt
 // as Meta's weights in float pick them, and the same logits bits when the window is run again or the prompt is read in
 // two calls cut inside a chunk. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77
-// without either. Cases follow PierpaoloPernici's community port.
+// without either. A second argument (picture path) tests a 64K GGUF vision loan and graph replay.
+// Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/kv_floor.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +39,7 @@ void check(bool ok, const std::string& what) {
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
@@ -68,6 +75,14 @@ int main(int argc, char** argv) {
     req.paths = {pack};
     req.max_context = 1024;
     req.sessions = 1;
+    if (argc > 2) {
+        req.vision = true;
+        req.max_context = 65536;
+        req.kv_floor = core::kKvFloorFull;
+        req.kv = argc > 3 ? argv[3] : "int8";
+        req.vram_reserve_given = true;
+        req.vram_reserve_mib = 256;
+    }
     model::Started started;
     if (const model::Result e = a->start(req, started); !e.ok()) {
         std::fprintf(stderr, "start: %s\n", e.message.c_str());
@@ -106,6 +121,25 @@ int main(int argc, char** argv) {
     window(prompt, 5, 0, n3, &again);
     check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
           "the window again from position 0: the same logits bits");
+    if (req.vision) {
+        const auto& loaded = static_cast<const mg::MuseGlimmerModel&>(*started.model);
+        std::printf("vision workspace: %s\n", loaded.shared_region() ? "shared with GGUF weights" : "ordinary dynamic allocation");
+        std::ifstream image(argv[2], std::ios::binary);
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(image)), std::istreambuf_iterator<char>());
+        if (data.empty()) return 1;
+        std::vector<float> rows;
+        int n = 0;
+        model::ImageGrid grid{};
+        const auto result = s.encode_image(data.data(), data.size(), rows, n, grid);
+        s.images_done();
+        check(result.ok() && n > 0, result.ok() ? "encode a picture" : result.message);
+        window(prompt, 5, 0, n3, &again);
+        check(n3 == next && std::memcmp(first.data(), again.data(), first.size() * sizeof(float)) == 0,
+              "replay the captured window after vision with bit-identical logits");
+        size_t free = 0, total = 0;
+        check(cudaMemGetInfo(&free, &total) == cudaSuccess && free >= (size_t(req.vram_reserve_mib) << 20),
+              "VRAM reserve survives full KV allocation, graph capture and vision");
+    }
     // a prompt read in one call, or cut inside a chunk with a call for the rest (the server's turn checkpoint): the
     // same logits bits for the window after it
     std::vector<int32_t> text(40);
@@ -126,6 +160,47 @@ int main(int argc, char** argv) {
     window(text.data() + 39, 1, 39, n3, &cut);
     check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
           "a prompt cut one row before its end: the same logits bits as in one call");
+    if (req.kv == "zha") {
+        text.resize(1281);
+        for (size_t i = 0; i < text.size(); ++i) text[i] = 1000 + int32_t((i * 7919) % 30000);
+        read(0, 1280);
+        std::vector<core::ConversationKv> saved;
+        core::RunningState state;
+        std::string why;
+        check(s.running_state(1280, true, state).ok(), "snapshot ZHA rings");
+        std::vector<uint8_t> bytes(state.bytes());
+        check(core::running_copy_out(state, bytes.data(), why), "copy ZHA rings");
+        check(s.save_cells(saved, 1280).ok(), "save ZHA leaves");
+        window(text.data() + 1280, 1, 1280, n3, &whole);
+        std::swap(text[0], text[5]);
+        read(0, 97);
+        std::swap(text[0], text[5]);
+        check(s.restore_cells(saved, 1280).ok(), "restore ZHA leaves");
+        core::RunningState restored;
+        check(s.running_state(1280, false, restored).ok() && restored.bytes() == bytes.size() &&
+                  core::running_copy_in(restored, bytes.data(), why) &&
+                  s.running_restored(1280, bytes.data()).ok(), "restore ZHA rings and summaries");
+        window(text.data() + 1280, 1, 1280, n3, &cut);
+        check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
+              "ZHA logits after restoring a different conversation");
+        read(0, 1100);
+        read(1100, 180);
+        window(text.data() + 1280, 1, 1280, n3, &cut);
+        float delta = 0.f;
+        for (size_t i = 0; i < whole.size(); ++i) delta = std::max(delta, std::abs(whole[i] - cut[i]));
+        std::printf("split max logit diff %.8g\n", delta);
+        std::vector<core::ConversationKv> other;
+        if (s.save_cells(other, 1280).ok()) {
+            for (size_t i = 0; i < saved.size(); ++i) {
+                if (saved[i].k != other[i].k || saved[i].v != other[i].v) {
+                    std::printf("first differing global layer %zu\n", i);
+                    break;
+                }
+            }
+        }
+        check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
+              "logits match across a split through a far chunk");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

@@ -175,7 +175,11 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
-        attn_rows(a, qd, rows, st);
+        if (g_.hierarchical && !s.window)
+            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, nullptr, nullptr, nullptr, nullptr,
+                                             a.gate, a.ld_gate, a.act}, rows, st);
+        else
+            attn_rows(a, qd, rows, st);
         product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);

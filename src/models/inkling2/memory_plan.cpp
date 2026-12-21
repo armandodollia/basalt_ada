@@ -110,9 +110,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "inkling2: the KV pool needs virtual memory management, which this card does not offer";
         return;
     }
-    const Geometry& g = pack.geo;
+    Geometry g = pack.geo;
+    g.hierarchical = ask.kv == "zha";
+    if (g.hierarchical && (req.sessions > 1 || ask.cards.size() > 1 || req.spec > 0 || req.draft)) {
+        p.reason = "--kv zha needs one session, one GPU and --spec 0";
+        return;
+    }
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
-    const bool fp8 = ask.kv == "fp8", int8 = ask.kv == "int8", nvfp4 = ask.kv == "nvfp4";
+    const bool fp8 = ask.kv == "fp8", int8 = ask.kv == "int8" || g.hierarchical, nvfp4 = ask.kv == "nvfp4";
     const uint64_t gran = core::vmm::granularity();
     const bool bf16_trunk = trunk_bf16(pack);
     const std::vector<int> visits = layer_visits(g);
@@ -185,6 +190,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     c.reserve = spare;
+    int global = 0;
+    for (const Visit& v : g.visits)
+        if (!g.swa[v.layer]) ++global;
+    const uint64_t staging = g.hierarchical ? core::cuda_malloc_bytes(zha::scratch_bytes(true, kKvHeads, global)) : 0;
+    if (g.hierarchical) p.host.pinned += 2ull * want * global * zha::row_bytes(true, kKvHeads);
     // plan()'s allocations on the main card before the context: the head (BF16 rounded to Q8_0), every layer's dense rows,
     // the F32 tensors and the loop controls' BF16 rows (each its own allocation), the drafter's weights
     c.weights = core::cuda_malloc_bytes((uint64_t) g.n_vocab * kQ8Row) +
@@ -208,7 +218,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     int n_sess = n_sess_asked;
     int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit tries smaller ones)
     const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv)); };
-    const auto kept = [&] { return own * (uint64_t) n_sess + shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + spare; };
+    const auto kept = [&] { return staging + own * (uint64_t) n_sess + shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + spare; };
     // every expert as load_experts maps it, each layer's range rounded to the granule past what the products read beyond it
     uint64_t full = 0;
     std::vector<uint64_t> resident;
@@ -256,7 +266,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     SpillPlan spill;
     const uint64_t short_b = short_now();
-    c.workspace = shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + own * (uint64_t) n_sess;
+    c.workspace = staging + shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + own * (uint64_t) n_sess;
     c.kv = pool_on();
     c.kv_per_token = one_at(2, 1) - one_at(1, 1);
     c.runtime = vmm_margin(pool_on());

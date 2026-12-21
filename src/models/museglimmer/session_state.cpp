@@ -137,6 +137,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, "museglimmer: writing a cache back failed"};
         ++i;
     }
+    if (g_.hierarchical) m_.hierarchy().rebuild(positions, stream_);
     return {};
 }
 

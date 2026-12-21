@@ -136,6 +136,20 @@ Freeing VRAM can reduce the spill.
   segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on an RTX 5090 with images on the card holds
   28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
 
+## Experimental ZHA on Ada
+
+Use `--kv zha --max-running 1 --spec 0` on a single GPU. This mode is opt-in. It disables
+automatic drafting and rejects an explicit drafting window or multiple slots. Choose a context
+that fits host RAM. For example, start with
+`basalt serve PACK --kv zha --max-context 65536 --max-running 1 --spec 0`.
+
+Global attention keeps its INT8 keys and values in mapped, pinned host RAM. The GPU keeps the
+sliding windows, a recent ring, and summaries of older chunks. Host storage for eight global visits
+is 18 KiB per token (1,152 MiB at 64K, 4.5 GiB at 256K), allocated at startup for the full
+configured context. Budget separately for the experts in RAM.
+The tradeoff is PCIe traffic and [approximate attention](../precision/inkling2.md#experimental-zha).
+A VRAM saving does not guarantee faster generation.
+
 ## Two cards
 
 `gpu` names two cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)): `"gpu": "0,1", "gpu-mode": "peer"` or

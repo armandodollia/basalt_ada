@@ -17,6 +17,7 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --hf-dir MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--workers N]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
@@ -625,7 +626,7 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
-    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+    ap.add_argument("--hf-dir", metavar="DIR", help="Hy4-flash directory or NemoChonk release components (params, Tekken, MTP, optional vision)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
@@ -981,6 +982,14 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "nemochonk":
+        if (not a.hf_dir or a.dry_run or a.mmproj or a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab
+                or a.dspark or a.dfly or a.drafter or a.head or a.compat_bf16):
+            ap.error("nemochonk needs --gguf and --hf-dir with params.json, tekken.json, mtp.safetensors and "
+                     "vision.safetensors (unless --no-vision), or the consolidated release")
+        import checkpoint_mistral5 as M5
+        M5.build(a, Job, fingerprint, die, source_paths(a.gguf))
+        return
     if src_arch == "muse-glimmer":
         if len(a.gguf) != 1 or a.sections_from or a.dry_run or a.mtp_source or a.compat_bf16 or a.head or a.dfly or a.dspark or (a.mmproj and a.no_vision):
             ap.error("Muse Glimmer needs one --gguf, optional --drafter and --mmproj, and --out")

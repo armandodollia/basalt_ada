@@ -101,6 +101,7 @@ endif()
 # kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
+    src/kernels/cuda/zha.cu
                         src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
@@ -225,6 +226,11 @@ if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()
 if(BUILD_TESTING)
+  add_executable(zha_test tests/kernels/zha_test.cpp)
+  target_include_directories(zha_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(zha_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME zha_test COMMAND zha_test)
+  set_tests_properties(zha_test PROPERTIES SKIP_RETURN_CODE 77)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)

@@ -67,10 +67,28 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 // ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
 // embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
+namespace {
+// A failed or cancelled image must also return the projections before any decode graph can run.
+struct ReturnWorkspace {
+    vision::ImageEncoder* encoder;
+    ~ReturnWorkspace() { if (encoder) encoder->release(); }
+};
+}  // namespace
+
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
+    if (m_.shared_region()) {
+        if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "museglimmer: prompt buffers still in use"};
+        enc.set_lender({[](uint64_t, std::string&) { return true; }, [model = &m_] {
+            if (!model->restore_projections()) {
+                basalt::log::error("basalt museglimmer", "cannot restore GGUF projections after vision, stopping before decode");
+                std::abort();
+            }
+        }});
+        return {};
+    }
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
@@ -99,6 +117,7 @@ model::Result Session::lend_encoder() {
 
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
+    ReturnWorkspace guard{m_.shared_region() ? &m_.encoder() : nullptr};
     std::string err;
     if (!m_.encoder().encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
     grid = {};
@@ -112,6 +131,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
                                     model::ImageGrid& grid, std::vector<double>& times) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     vision::ImageEncoder& enc = m_.encoder();
+    ReturnWorkspace guard{m_.shared_region() ? &enc : nullptr};
     const vision::Geometry& vg = enc.geometry();
     basalt::vision::VideoOptions vo;
     const int most = std::min(max_frames, vg.video_max_frames);

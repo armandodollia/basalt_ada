@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from json.encoder import encode_basestring
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -43,7 +44,7 @@ OWN_TOKENS = (BOS, END_TEXT, START, MESSAGE, EOM, EOT, IMAGE_PAD, VIDEO_PAD)
 MARK0 = 0xF2600                         # the marks of the dialect's own tokens while a message is rendered
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
-_PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
+_PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 
 
@@ -53,26 +54,9 @@ def _unattr(s: str) -> str:
             .replace("&amp;", "&"))
 
 
-def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
-    """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
-    calls = []
-    for m in _INVOKE.finditer(body):
-        end = body.find(INVOKE_END, m.end())
-        if end < 0:
-            break
-        name = _unattr(m.group(1))
-        props = frontend._tool_properties(tools.get(name))
-        args = {}
-        for p in _PARAM.finditer(body[m.end():end]):
-            key = _unattr(p.group(1))
-            args[key] = frontend._decode_param(p.group(2), props.get(key))
-        calls.append((name, args))
-    return calls or None
-
-
 class GlimmerParser:
     """The reply's messages. `state` is "header" (a message's header is arriving), "reasoning" or "content" (a text
-    message's body) or "call" (a tool message's body, read whole at its end); text is held back while it may still be
+    message's body) or "call" (an Atem invocation); text is held back while it may still be
     the start of a marker."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
@@ -81,6 +65,10 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.call: ToolCall | None = None
+        self.called = False
+        self.key = None
+        self.parts: list[str] = []
 
     def _header(self, out: list) -> bool:
         b = self.buf
@@ -107,6 +95,7 @@ class GlimmerParser:
             self.state = "content"
         else:
             self.state = "call"
+            self.called = False
         return True
 
     def _end(self) -> tuple[int, int]:
@@ -131,24 +120,64 @@ class GlimmerParser:
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
-    def _emit_calls(self, out: list, body: str) -> None:
-        calls = parse_calls(body, self.tools)
-        if calls is None:                   # a message to a tool with no call in it: text
-            if body:
-                out.append(Event("content", body))
-            return
-        for name, args in calls:
-            call = ToolCall(name=name, arguments=args)
-            if self.stream_tools:
-                out.append(Event("tool_start", call=call))
-                out.append(Event("tool_args", json.dumps(args, ensure_ascii=False, separators=(",", ":")), call=call))
-            out.append(Event("tool_call", call=call))
+    def _args(self, out: list, piece: str) -> None:
+        if self.stream_tools and piece:
+            out.append(Event("tool_args", piece, call=self.call))
 
     def _call(self, out: list) -> bool:
         i, n = self._end()
+        body = self.buf[:i] if i >= 0 else self.buf
+        if self.call is None:
+            m = _INVOKE.search(body)
+            if m:
+                name = _unattr(m.group(1))
+                self.call = ToolCall(name=name, arguments={})
+                self.props = frontend._tool_properties(self.tools.get(name))
+                if self.stream_tools:
+                    out.append(Event("tool_start", call=self.call))
+                    self._args(out, "{")
+                self.buf = self.buf[m.end():]
+                return True
+        elif self.key is None:
+            end = body.find(INVOKE_END)
+            m = _PARAM.search(body, 0, end if end >= 0 else len(body))
+            if m:
+                self.key = _unattr(m.group(1))
+                self.schema = self.props.get(self.key)
+                # Nullable strings and typed values need the entire value before encoding.
+                self.string = frontend._text_kinds(self.schema) == (True, False)
+                prefix = "," if self.call.arguments else ""
+                self._args(out, prefix + encode_basestring(self.key) + (':"' if self.string else ':'))
+                self.buf = self.buf[m.end():]
+                return True
+            if end >= 0:
+                self._args(out, "}")
+                out.append(Event("tool_call", call=self.call))
+                self.call, self.called = None, True
+                self.buf = self.buf[end + len(INVOKE_END):]
+                return True
+        else:
+            end = body.find(PARAM_END)
+            cut = end if end >= 0 else len(body) - frontend.hold_back(body, (PARAM_END, EOM, EOT, START))
+            if cut:
+                piece = body[:cut]
+                self.parts.append(piece)
+                if self.string and self.stream_tools:
+                    self._args(out, encode_basestring(piece)[1:-1])
+                self.buf = self.buf[cut:]
+            if end >= 0:
+                value = frontend._decode_param("".join(self.parts), self.schema)
+                self.call.arguments[self.key] = value
+                self._args(out, '"' if self.string else json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+                self.key, self.parts = None, []
+                self.buf = self.buf[len(PARAM_END):]
+                return True
+            i -= cut
         if i < 0:
             return False
-        self._emit_calls(out, self.buf[:i])
+        if not self.called and self.call is None and body:
+            out.append(Event("content", body))
+        self.call, self.key, self.parts = None, None, []
         self.buf, self.state = self.buf[i + n:], "header"
         return True
 
@@ -169,13 +198,10 @@ class GlimmerParser:
         """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
         cut before that is dropped, not sent as text."""
         out: list[Event] = []
-        if self.state == "call":
-            if parse_calls(self.buf, self.tools):
-                self._emit_calls(out, self.buf)
-        elif self.state in ("reasoning", "content"):
+        if self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
-        elif self.buf.strip() and MESSAGE not in self.buf:
+        elif self.state == "header" and self.buf.strip() and MESSAGE not in self.buf:
             text = self.buf
             if text.startswith(START):
                 text = text[len(START):]

@@ -102,12 +102,9 @@ public:
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
-    /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
-    void latent(const float* lat, int rows, cudaStream_t st);
-    const void* lat_planes() const { return xq_lat_; }
-    /// The routed experts of MoE layer `l` on the planes latent() wrote: choices `ids` [rows][k] (expert_products) into
+    /// The routed experts of MoE layer `l` on latent rows `lat` with choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    void experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
@@ -115,6 +112,10 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
+    void iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    bool selective_ = false;   // native text layers, without peer homes
+    uint8_t* file_buf_ = nullptr;   // pinned [2][stage_n_] for the settled tier's SSD reader
+    int64_t used_ = 0, transfers_ = 0, file_count_ = 0;
     cudaError_t alloc_all();
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();

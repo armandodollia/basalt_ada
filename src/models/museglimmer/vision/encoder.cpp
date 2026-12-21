@@ -70,6 +70,7 @@ struct ImageEncoder::Impl {
     basalt::vision::RegionLender lender;
     bool lent = false;
     uint8_t* base = nullptr;       // the open region
+    uint8_t* workspace = nullptr;
     int region_patches = 0;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
@@ -146,7 +147,7 @@ struct ImageEncoder::Impl {
         if (!base) return;
         if (s) cudaStreamSynchronize(s);
         if (cs) cudaStreamSynchronize(cs);
-        cudaFree(base);
+        if (!workspace) cudaFree(base);
         base = nullptr;
         region_patches = 0;
     }
@@ -158,7 +159,8 @@ struct ImageEncoder::Impl {
             lent = true;
             if (!lender.room(bytes, err)) return false;
         }
-        if (cudaMalloc((void**) &base, bytes) != cudaSuccess) {
+        base = workspace;
+        if (!base && cudaMalloc((void**) &base, bytes) != cudaSuccess) {
             cudaGetLastError();
             base = nullptr;
             err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
@@ -174,6 +176,7 @@ struct ImageEncoder::Impl {
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
+void ImageEncoder::set_workspace(uint8_t* workspace) { impl_->workspace = workspace; }
 
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
 void ImageEncoder::set_lender(basalt::vision::RegionLender lender) {

@@ -103,7 +103,7 @@ uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool i
 }
 
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card) {
-    const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
+    const uint64_t cells = (uint64_t) positions * (g.hierarchical ? zha::summary_step(kKvHeads) : kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4));
     uint64_t n = 0;
     for (const Visit& v : g.visits)
         if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += 2 * ((cells + gran - 1) / gran * gran);
@@ -236,7 +236,27 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     ldev_ = device_;
     fp8_ = req.kv == "fp8";
     nvfp4_ = req.kv == "nvfp4";
+    pack_.geo.hierarchical = req.kv == "zha";
     const Geometry& g = pack_.geo;
+    if (g.hierarchical) {
+        if (req.sessions > 1 || req.gpus.cards.size() > 1 || req.spec > 0 || req.draft)
+            return {model::Status::Error, "--kv zha needs one session, one GPU and --spec 0"};
+        const int64_t length = req.max_context > 0 ? req.max_context : kDefaultContext;
+        int slots = 0, layers = 0;
+        for (const auto& v : g.visits) {
+            slots = std::max(slots, v.slot + 1);
+            if (!g.swa[v.layer]) ++layers;
+        }
+        if (length > g.context_length && g.context_length > 0)
+            return {model::Status::Error, "--kv zha: requested context exceeds the pack limit"};
+        bool known = false;
+        const uint64_t available = platform::ram_budget(&known);
+        const uint64_t budget = known ? available : UINT64_MAX;
+        if (!hierarchy_.init(true, kKvHeads, slots, layers, length, budget, err))
+            return {model::Status::Error, "inkling2: " + err};
+        basalt::log::info("basalt inkling2", "experimental ZHA: %llu MiB mapped INT8 leaves, %d global layers, approximate attention",
+                          (unsigned long long) ((2ull * layers * length * zha::row_bytes(true, kKvHeads)) >> 20), layers);
+    }
     desc_.arch = "inkling2";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -435,7 +455,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     ldev_ = device_;
     cudaSetDevice(device_);
     fp8_ = req.kv == "fp8";
-    int8_ = req.kv == "int8";
+    int8_ = req.kv == "int8" || g.hierarchical;
     nvfp4_ = req.kv == "nvfp4";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)

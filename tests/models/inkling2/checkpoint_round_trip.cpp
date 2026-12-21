@@ -178,7 +178,9 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    // A short checkpoint copies only the occupied prefix of the window rings. running_bytes is capacity.
+    check(!state.empty() && state.size() <= s.running_bytes() && (at < 2048 || state.size() == s.running_bytes()),
+          "running state fits capacity and fills it after ring wrap" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
@@ -242,10 +244,11 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
     check(again == first, "greedy continuation is identical after restore" + tag);
 }
 
-void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draft) {
+void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draft, bool zha = false) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 4096;
+    if (zha) req.kv = "zha";
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
@@ -259,7 +262,7 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
         std::exit(1);
     }
     exercise_length(*s, 777, draft);
-    if (draft) exercise_length(*s, 2297, true);   // past the 2048-cell sliding window (ring wraparound)
+    if (draft || zha) exercise_length(*s, 2297, draft);   // past the 2048-cell sliding window (ring wraparound)
 }
 
 }  // namespace
@@ -279,8 +282,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::inkling2::make_adapter();
-    round_trip(*a, pack, false);
-    round_trip(*a, pack, true);
+    if (argc > 2 && std::string(argv[2]) == "zha") round_trip(*a, pack, false, true);
+    else {
+        round_trip(*a, pack, false);
+        round_trip(*a, pack, true);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

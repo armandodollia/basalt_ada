@@ -38,6 +38,10 @@ the accepted drafts save.
 A GGUF pack uses one GPU. If VRAM is tight, the GPU can read the embedding and then layer matrices
 from mapped system RAM over PCIe. This slows generation, especially when layers spill. The default
 placement budget is up to 4 GiB of mapped RAM, keeping at least 4 GiB available when planning.
+With one slot and drafting off, Basalt caches mapped matrices on the GPU, prioritizing layer
+projections over the embedding. It uses the vision workspace during text and checks remaining
+space after allocating scratch, preserving the configured context and VRAM reserve. The
+`GGUF text` log line reports final placement. Cached matrices retain their mapped RAM copies.
 `--resident-budget-gib` sets the mapped weight budget. A larger context, vision or drafting can
 increase the spill. For example, the Unsloth NVFP4 GGUF on a 12 GiB card used about 5.6 GiB of
 mapped RAM with `--max-context 2048 --kv int8 --spec 0 --vram-reserve-mib 256 --resident-budget-gib 8`.
@@ -100,6 +104,20 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
 
+## Experimental ZHA on Ada
+
+Use `--kv zha --max-running 1 --spec 0` on a single GPU. This mode is opt-in. It disables
+automatic drafting and rejects an explicit drafting window or multiple slots. Choose a context
+that fits host RAM. For example, start with
+`basalt serve PACK --kv zha --max-context 65536 --max-running 1 --spec 0`.
+
+Global attention keeps its INT8 keys and values in mapped, pinned host RAM. The GPU keeps the
+sliding windows, a recent ring, and summaries of older chunks. Host storage for 13 global layers
+is 6.91 KiB per token (442 MiB at 64K, 1,768 MiB at 256K), allocated at startup for the full
+configured context. Leave room for any mapped weights and the vision encoder.
+The tradeoff is PCIe traffic and [approximate attention](../precision/museglimmer.md#experimental-zha).
+A VRAM saving does not guarantee faster generation.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A
@@ -126,7 +144,8 @@ so greedy output is the target's token for token.
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. Pictures are sized and cut as Meta's
+model budgets beside its caches. When this space holds GGUF weights, encoding borrows it and
+restores the weights at the same addresses before text resumes. Pictures are sized and cut as Meta's
 processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).

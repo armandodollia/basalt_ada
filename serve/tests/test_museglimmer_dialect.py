@@ -1,6 +1,7 @@
 """Muse Glimmer 1.5's dialect: the template rendered with the dialect's variables, the effort levels, and the reply's
 recipient blocks parsed into reasoning, content and Atem tool calls, whole and streamed. Text only: no engine, no pack.
 Test cases follow PierpaoloPernici's community port."""
+import json
 import unittest
 from pathlib import Path
 
@@ -14,8 +15,8 @@ WEATHER = [{"name": "get_weather", "description": "w", "parameters": {"type": "o
     "city": {"type": "string"}, "n": {"type": "integer"}, "opts": {"type": "object"}}, "required": ["city"]}}]
 
 
-def parse(text, chunk=None, tools=None, thinking=True):
-    p = GlimmerParser(thinking, tools)
+def parse(text, chunk=None, tools=None, thinking=True, stream_tools=True):
+    p = GlimmerParser(thinking, tools, stream_tools)
     events = []
     if chunk is None:
         events += p.feed(text)
@@ -124,9 +125,43 @@ class Parse(unittest.TestCase):
         head = " to=commentary" + MESSAGE + "Looking." + EOM + START + "assistant to=get_weather" + MESSAGE
         for end in (0, 10, whole.index("Paris") + 2, whole.index("</atem:invoke>")):
             for chunk in (None, 1, 7):
-                events = parse(head + whole[:end], chunk, WEATHER)
+                events = parse(head + whole[:end], chunk, WEATHER, stream_tools=False)
                 self.assertEqual(merged(events), [("content", "Looking.")], (end, chunk))
                 self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")], (end, chunk))
+                streamed = parse(head + whole[:end], chunk, WEATHER)
+                self.assertEqual(merged(e for e in streamed if e.kind not in ("tool_start", "tool_args")),
+                                 [("content", "Looking.")])
+                with self.assertRaises(json.JSONDecodeError):
+                    json.loads("".join(e.text for e in streamed if e.kind == "tool_args"))
+
+    def test_file_draft_precedes_completion_and_round_trips(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}, "extra": {"type": ["string", "null"]}}}}]
+        head = (MuseGlimmer().forced_opening("write_file") + '<atem:parameter name="path">page.html</atem:parameter>'
+                '<atem:parameter name="content">')
+        text = '<style>svg {width:100%}</style>\n"\\雪</atem:parX'
+        tail = ('</atem:parameter><atem:parameter name="extra">null</atem:parameter></atem:invoke>'
+                '<atem:invoke name="write_file"><atem:parameter name="content">two</atem:parameter></atem:invoke>'
+                '</atem:function_calls>' + EOM + START + 'assistant to=user' + MESSAGE + 'Done' + EOT)
+        for chunk in (1, 3, 23, 512):
+            parser = GlimmerParser(tools=tools)
+            events = []
+            for part in (head, text, tail):
+                for i in range(0, len(part), chunk):
+                    events.extend(parser.feed(part[i:i + chunk]))
+                if part == text:
+                    draft = "".join(e.text for e in events if e.kind == "tool_args")
+                    self.assertIn(json.dumps(text, ensure_ascii=False)[1:-1], draft)
+                    self.assertFalse(any(e.kind == "tool_call" for e in events))
+            events.extend(parser.finish())
+            calls = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual([c.arguments for c in calls], [
+                {"path": "page.html", "content": text, "extra": None}, {"content": "two"}])
+            self.assertEqual([e.call.id for e in events if e.kind == "tool_start"], [c.id for c in calls])
+            for c in calls:
+                args = "".join(e.text for e in events if e.kind == "tool_args" and e.call.id == c.id)
+                self.assertEqual(json.loads(args), c.arguments)
+            self.assertEqual(merged(events)[-1], ("content", "Done"))
 
     def test_plain_text_and_cut_off(self):
         self.assertEqual(merged(parse("plain words")), [("content", "plain words")])

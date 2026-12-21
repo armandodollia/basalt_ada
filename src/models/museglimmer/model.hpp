@@ -2,6 +2,7 @@
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
+#include "basalt/kernels/zha.hpp"
 
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
@@ -40,6 +41,14 @@ struct Mat {
     bool native() const { return type != 45; }
 };
 
+// A fixed address for each cached projection, including across replays of captured graphs.
+struct VisionCopy {
+    Mat* mat;
+    const void* host;
+    uint64_t bytes, offset = 0;
+};
+uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region);
+
 void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float* out, cudaStream_t st, bool norm = true);
 void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
 void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
@@ -76,6 +85,7 @@ public:
     std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
 
     const Pack& pack() const { return pack_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
@@ -110,6 +120,8 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    uint8_t* shared_region() const { return shared_region_; }
+    bool restore_projections() const;
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
 
@@ -133,12 +145,15 @@ private:
     int64_t split_want_ = 0;
     uint64_t split_vision_ = 0;
 
+    mutable zha::Cache hierarchy_;
     Pack pack_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::set<std::string> mapped_;
     std::vector<void*> pinned_;
+    std::vector<VisionCopy> mapped_copies_, vision_copies_;
+    uint8_t* shared_region_ = nullptr;   // prompt scratch followed by projection copies, reused for pictures
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
@@ -176,6 +191,7 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
+uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, uint64_t gran);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so

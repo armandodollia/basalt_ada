@@ -62,6 +62,20 @@ projector is converted to BF16 and uses BF16 matrix products with FP32 accumulat
 Greedy replay and source-byte checks cover repeatability and conversion. A paired quality run against
 the BF16 model is still needed to quantify the difference in output distributions.
 
+## Experimental ZHA
+
+`--kv zha` changes attention and can change generated tokens. The figures for ordinary INT8
+on this page do not apply. Quality against the full BF16 reference has not been measured.
+
+The Ada implementation uses 64-token chunks and a single zero reference vector, so the
+FP16 summary is the mean key and mean value with a log mass of log(64). Each query head
+refines the highest-scoring chunk in each group of up to 16 older chunks from INT8 host
+leaves. The other chunks contribute their summaries. At least the newest 1,024 tokens
+use individual INT8 keys and values. The attention gate follows the weighted sum.
+The sliding-window layers retain their normal INT8 path.
+The `zha_test` GPU test compares the approximation with a double-precision implementation
+on synthetic inputs. That check measures implementation error, not the quality cost of sparsity.
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64

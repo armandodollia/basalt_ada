@@ -34,6 +34,35 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+### NemoChonk GGUF on Ada
+
+Convert the text weights from [Unsloth's NemoChonk Nano Preview GGUFs](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+The converter accepts UD-IQ2_XXS, UD-IQ3_XXS, UD-Q2_K_XL, UD-Q3_K_XL, UD-Q4_K_XL and UD-Q8_K_XL.
+For a split quant, put both shards in the same directory and pass the first shard.
+
+```sh
+python3 tools/convert/convert.py \
+  --gguf ./NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  --hf-dir ./Mistral-5-Nano-Preview \
+  --out models/NemoChonk-UD-IQ2_XXS.basalt
+```
+
+Use the matching Mistral release directory for `params.json`, `tekken.json` and the MTP and vision weights.
+The converter reads those weights from the consolidated release or from extracted `mtp.safetensors` and
+`vision.safetensors`. With `--no-vision` the extracted MTP file alone suffices alongside both JSON files.
+Separate GGUF projectors and GGUF MTP files are outside this conversion path.
+
+The pack preserves each layer's original routed up and down blocks. The converter rounds dense matrices to
+the engine's MXFP8 or BF16 formats and stores norms and residual coefficients as F32. The MTP experts stay
+MXFP4. Existing mixed Nano packs with this layout can be used directly. On a system with limited RAM,
+check the startup log for how many experts spill to disk before comparing prompt speeds.
+
+On a single GPU, if none of the text layers has both expert projections in MXFP4, the engine groups
+each prompt chunk by the experts the router actually selected. It reads those experts in groups of up to
+32, overlapping disk reads with GPU work. The MTP layer does not affect this choice. The
+`prompt experts` log reports how many experts the prompt used, copied and read from the file.
+Packs with an MXFP4 pair in a text layer and setups with peer experts use the layer staging described below.
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -60,7 +89,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  of up to 16,384 rows. With layer staging, up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.

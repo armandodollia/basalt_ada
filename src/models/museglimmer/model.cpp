@@ -43,11 +43,14 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMi
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
-    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+    return kv == "fp8" ? KvType::F8 : (kv == "int8" || kv == "zha") ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
 // A cell of a window layer (`window`) or a global one under --kv `kv`
-uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) {
+    if (g.hierarchical && !window) return zha::summary_step(g.n_kv);
+    return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd);
+}
 
 // One conversation's caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
@@ -287,6 +290,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
             return false;
         }
         pinned_.push_back(host);
+        mapped_copies_.push_back({&m, host, t->bytes});
     } else if (!(p = device_buf(t->bytes))) {
         err = "out of device memory loading " + name;
         return false;
@@ -309,12 +313,22 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
+// One plain GGUF slot: attach_bytes includes lay_own. Budget the same three page-rounded
+// regions and graph allowance as attach(). place_native still protects against allocator drift.
+static bool exact_slot(const Geometry& g, int sessions, bool drafter) {
+    return g.native && sessions == 1 && !drafter;
+}
+
+uint64_t conversation_budget(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, uint64_t gran) {
+    if (exact_slot(pack.geo, sessions, drafter))
+        return kv_floor_shape(pack, kv, context, sessions, drafter, gran).plan.conv(context) + kSessionGraphs;
+    return kSessionOwn + conv_bytes(pack.geo, context, kv, drafter);
+}
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter) + (exact_slot(g, sessions, drafter) ? 0 : 256 * kMiB);
 }
 
 namespace {
@@ -378,7 +392,23 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
+    pack_.geo.hierarchical = req.kv == "zha";
     const Geometry& g = pack_.geo;
+    if (g.hierarchical) {
+        if (req.sessions > 1 || req.gpus.cards.size() > 1 || req.spec > 0 || req.draft)
+            return {model::Status::Error, "--kv zha needs one session, one GPU and --spec 0"};
+        const int64_t length = req.max_context > 0 ? req.max_context : kDefaultContext;
+        const int slots = g.n_layers, layers = (int) std::count(g.swa.begin(), g.swa.end(), false);
+        if (length > g.context_length && g.context_length > 0)
+            return {model::Status::Error, "--kv zha: requested context exceeds the pack limit"};
+        bool known = false;
+        const uint64_t available = platform::ram_budget(&known);
+        const uint64_t budget = known ? available : UINT64_MAX;
+        if (!hierarchy_.init(false, g.n_kv, slots, layers, length, budget, err))
+            return {model::Status::Error, "museglimmer: " + err};
+        basalt::log::info("basalt museglimmer", "experimental ZHA: %llu MiB mapped INT8 leaves, %d global layers, approximate attention",
+                          (unsigned long long) ((2ull * layers * length * zha::row_bytes(false, g.n_kv)) >> 20), layers);
+    }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
@@ -410,15 +440,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         core::gpu_mem_info(&free, &total);
         const auto reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
                                                            models::kMuseglimmerReserve.mib, 0);
-        const uint64_t need = shared_bytes(g, want, kv_, std::max(req.sessions, 1), draft) + (uint64_t) reserve.mib * kMiB +
-                              vision_room(pack_, req.vision, draft) + kSessionOwn + conv_bytes(g, want, kv_, draft) +
+        const int slots = std::max(req.sessions, 1);
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        const uint64_t need = shared_bytes(g, want, kv_, slots, draft) + (uint64_t) reserve.mib * kMiB +
+                              vision_room(pack_, req.vision, draft) + conversation_budget(pack_, want, kv_, slots, draft, gran) +
                               slot_room(g, req.sessions, kv_, draft);
         uint64_t weights = card_weights(pack_, want, draft);
         const uint64_t pinned = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
                                              weights, &mapped_);
         if (weights > free || need > free - weights)
             return fail("GGUF weights and context exceed available VRAM and mapped RAM budget; try --spec 0 or a smaller quant");
-        if (pinned) basalt::log::info("basalt museglimmer", "GGUF: %llu MiB in mapped RAM (%zu matrices, read over PCIe)",
+        if (pinned) basalt::log::info("basalt museglimmer", "GGUF: %llu MiB in mapped RAM (%zu matrices before caching)",
                                       (unsigned long long) (pinned >> 20), mapped_.size());
     }
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
@@ -512,8 +544,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra +
+                              conversation_budget(pack_, want, kv_, (int) n_sess, has_drafter(), gran);
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
@@ -529,12 +562,59 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, g.native ? "GGUF" : "NVFP4", (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+                      (double) weight_bytes_ / (double) kGiB, g.native ? "GGUF" : "NVFP4", (long long) ctx_, (unsigned long long) n_sess, g.hierarchical ? "zha" : kv_name(kv_));
     return {};
+}
+
+uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, uint64_t region) {
+    uint64_t used = 0, end = prompt;
+    size_t kept = 0;
+    for (auto copy : copies) {
+        const uint64_t padding = (256 - end % 256) % 256;
+        if (end > region || padding > region - end) break;
+        copy.offset = end + padding;
+        if (copy.bytes > region - copy.offset) continue;
+        end = copy.offset + copy.bytes;
+        used += copy.bytes;
+        copies[kept++] = copy;
+    }
+    copies.resize(kept);
+    return used;
+}
+
+bool MuseGlimmerModel::restore_projections() const {
+    for (const auto& c : vision_copies_)
+        if (core::device_copy(shared_region_ + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    return cudaStreamSynchronize(nullptr) == cudaSuccess;
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
+    // The loader has filled the mapped weights. Allocate the prompt and vision allowance together
+    // before graph capture. If a contiguous allocation fails, keep the ordinary mapped path.
+    const bool cache = cards == 1 && exact_slot(geo(), std::max(1, req.sessions), has_drafter()) && !mapped_copies_.empty();
+    // Every projection is read in full each token. The embedding only needs a single row.
+    if (cache && mapped_copies_.front().mat == &embd_)
+        std::rotate(mapped_copies_.begin(), mapped_copies_.begin() + 1, mapped_copies_.end());
+    if (cache && vis_.staged()) {
+        vision_copies_ = mapped_copies_;
+        const uint64_t region = vis_.region_bytes();
+        const uint64_t cached = place_vision_copies(vision_copies_, PromptPath::bytes(geo(), false), region);
+        if (cached) {
+            shared_region_ = static_cast<uint8_t*>(device_buf(region));
+            if (shared_region_) {
+                if (!restore_projections()) return {model::Status::Error, "museglimmer: cannot populate vision workspace"};
+                for (const auto& c : vision_copies_) c.mat->w = shared_region_ + c.offset;
+                vis_.set_workspace(shared_region_);
+                pool_spares_[0] = card_spare_;   // vision is already allocated, keep the user reserve
+                basalt::log::info("basalt museglimmer", "GGUF: %llu MiB (%zu mapped matrices) cached in vision workspace",
+                                  (unsigned long long) (cached >> 20), vision_copies_.size());
+            } else {
+                cudaGetLastError();
+                basalt::log::warn("basalt museglimmer", "cannot share the vision workspace, keeping weights mapped");
+            }
+        }
+    }
     clear_streams_.assign((size_t) cards, nullptr);
     for (int c = 0; c < cards; ++c) {
         const core::OnDevice on(device_of(c));
@@ -565,6 +645,44 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     }
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
+    // The actual scratch and driver overhead are now known. Spend leftover planning headroom
+    // on whole matrices before the first graph capture, checking real free memory after each allocation.
+    if (cache) {
+        const uint64_t keep = one_conv(0) + floor_extras_[0];
+        uint64_t room = pool_room(), remaining = 0, cached = 0;
+        size_t count = 0;
+        auto shared = vision_copies_.begin();   // place_vision_copies preserves the load order
+        for (const auto& c : mapped_copies_) {
+            if (shared_region_ && shared != vision_copies_.end() && shared->mat == c.mat) {
+                ++shared;
+                cached += c.bytes;
+                continue;
+            }
+            if (room >= keep && core::cuda_malloc_bytes(c.bytes) <= room - keep) {
+                auto* dst = static_cast<uint8_t*>(device_buf(c.bytes));
+                if (dst) {
+                    room = pool_room();
+                    if (room >= keep) {
+                        if (core::device_copy(dst, c.host, c.bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+                            return {model::Status::Error, "museglimmer: cannot cache a mapped weight"};
+                        c.mat->w = dst;
+                        cached += c.bytes;
+                        continue;
+                    }
+                    cudaFree(dst);
+                    dev_.pop_back();
+                } else {
+                    cudaGetLastError();
+                }
+                room = pool_room();
+            }
+            remaining += c.bytes;
+            ++count;
+        }
+        basalt::log::info("basalt museglimmer", "GGUF text: %.2f GiB on device including %llu MiB cached, %llu MiB (%zu %s) over PCIe",
+                          (double) (weight_bytes_ + cached) / (double) kGiB, (unsigned long long) (cached >> 20),
+                          (unsigned long long) (remaining >> 20), count, count == 1 ? "matrix" : "matrices");
+    }
     std::vector<core::KvFloorCheck> floors;
     uint64_t all = 0;
     for (int c = 0; c < cards; ++c) {
@@ -638,7 +756,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     const Pack& pack = read.pack;
-    const Geometry& g = pack.geo;
+    Geometry g = pack.geo;
+    g.hierarchical = ask.kv == "zha";
+    if (g.hierarchical && (req.sessions > 1 || ask.cards.size() > 1 || req.spec > 0 || req.draft)) {
+        p.reason = "--kv zha needs one session, one GPU and --spec 0";
+        return;
+    }
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
     p.kv = ask.kv;
@@ -663,18 +786,23 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
+    Pack shape_pack;
+    shape_pack.geo = g;
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter) +
+                            (g.hierarchical ? core::cuda_malloc_bytes(zha::scratch_bytes(false, g.n_kv, (int) std::count(g.swa.begin(), g.swa.end(), false))) : 0);
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const uint64_t conv = conversation_budget(shape_pack, want, kv, (int) n_sess, drafter, gran);
     uint64_t need = shared + c.reserve + conv;
     if (g.native)
         p.host.pinned = place_native(pack, c.free, need + slot_room(g, req.sessions, kv, drafter),
                                      mapped_budget(ask.host_available, req.resident_budget), c.weights, nullptr);
+    if (g.hierarchical) p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(shape_pack, kv, want, (int) n_sess, drafter, gran);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

@@ -47,7 +47,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
     if (g.native) {
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
-        ids_ = c.take<int32_t>(C + 1), bounds_ = c.take<int32_t>(2);
+        ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
@@ -78,7 +78,7 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    if (base_) cudaFree(base_);
+    if (base_ && !m_->shared_region()) cudaFree(base_);
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -135,7 +135,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
 }
 
 void PromptPath::park() {
-    if (!base_) return;
+    if (!base_ || m_->shared_region()) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
     cudaFree(base_);
     base_ = nullptr;
@@ -146,7 +146,8 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     Carve c;
     layout(c, m_->geo(), use_draft);
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+    base_ = m_->shared_region();
+    if (!base_ && cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
         err = "out of memory for the prompt path's buffers";
@@ -226,12 +227,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
+    // Keep a split GGUF prompt on the same MMQ tiles and split-K boundaries. Rotate the
+    // gather and scatter together so each position retains its column in the original chunk.
+    const int grid = g.hierarchical ? prompt_chunk(g) : rows;
+    const int shift = (int) (pos0 % grid);
+    int32_t* ids = ids_;
     if (g.native) {
-        prefill::mmq::iota(ids_, rows + 1, st);
+        prefill::mmq::iota(ids_, grid + 1, st);
+        if (g.hierarchical && shift) {
+            prefill::mmq::iota(ids_ + grid, grid + 1, st);
+            ids += grid - shift;
+        }
         cudaMemsetAsync(bounds_, 0, sizeof(int32_t), st);
-        cudaMemcpyAsync(bounds_ + 1, ids_ + rows, sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
+        cudaMemcpyAsync(bounds_ + 1, ids_ + (ids == ids_ ? grid : 2 * grid), sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     }
-    const auto mul = [&](const Mat& mat, const float* x, float* y, int64_t ld) {
+    const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
         // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
         float* dst = packed && ld != mat.rows ? gate_ : y;
@@ -239,11 +249,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
         } else {
             namespace mmq = prefill::mmq;
-            mmq::quantize(x, nullptr, q8_, mat.type, mat.K, mat.K, rows, st);
+            if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
+            mmq::quantize(x, ids == ids_ ? nullptr : ids, q8_, mat.type, mat.K, mat.K, grid, st);
             mmq::Product p;
             p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
             p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
-            p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids_, p.total_rows = p.max_rows = rows;
+            p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids, p.total_rows = p.max_rows = grid;
             p.dst = dst, p.ld_dst = packed ? mat.rows : ld;
             mmq_->run(p, st);
             if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
@@ -285,7 +296,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        attn_prompt(a, rows, st);
+        if (g.hierarchical && !s.window)
+            zha::attend(m.hierarchy()[l], {pos, a.q, s.n_head, 1.f, a.out, nullptr, nullptr, nullptr,
+                                           a.gate, a.ld_gate}, rows, st);
+        else
+            attn_prompt(a, rows, st);
         if (g.native) mul(w.o, att_, tmp_, E);
         else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);

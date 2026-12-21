@@ -11,7 +11,15 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
+bool expert_type(int t) {
+    switch (t) {
+        case 8: case 10: case 11: case 12: case 13: case 14:  // Q8_0 and K-quants
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:  // IQ
+        case 39:  // MXFP4
+            return true;
+        default: return false;
+    }
+}
 
 }  // namespace
 
@@ -112,7 +120,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     int n_moe = 0;
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
-    if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
+    if (g.n_embd <= 0 || g.n_ff <= 0 || g.n_expert < 1 || g.n_used < 1 || g.n_used > g.n_expert ||
+        g.n_latent <= 0 || g.n_ff_exp <= 0 || !(g.clamp > 0) || n_moe == 0 || g.mtp_layers < 0 || g.mtp_layers > 1 ||
+        g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
         g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
@@ -135,7 +145,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " has no place in the gguf section";
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const uint64_t off = t.get("offset")->u64();
+        if (off > sec->bytes || r.bytes > sec->bytes - off) {
+            err = path + ": tensor " + name + " is outside the gguf section";
+            return false;
+        }
+        r.offset = sec->offset + off;
         p.tensors.emplace(name, std::move(r));
     }
 
@@ -147,17 +162,26 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
     p.experts.assign((size_t) n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) n_layers, false);
+    uint64_t next = 0;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        long long l, gu, dt;
+        int l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || !expert_type(gu) ||
+            !expert_type(dt) || !kernels::native_expert_supported(gu, dt, g.n_latent, g.n_ff_exp)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
+        auto layout = kernels::native_expert_layout(gu, dt, g.n_latent, g.n_ff_exp);
+        kernels::native_expert_gateless(layout, g.clamp);
+        if (by != layout.bytes || off != next || off > p.experts_range.bytes ||
+            by > (p.experts_range.bytes - off) / g.n_expert) {
+            err = "experts.layout: bad size or offset at layer " + std::to_string(l);
+            return false;
+        }
+        next += by * g.n_expert;
+        p.experts[(size_t) l] = {gu, dt, off, by, layout};
         seen[(size_t) l] = true;
     }
     for (int l = 0; l < n_layers; ++l)
@@ -165,6 +189,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    if (next != p.experts_range.bytes) {
+        err = "experts.layout does not cover the experts section";
+        return false;
+    }
     return true;
 }
 

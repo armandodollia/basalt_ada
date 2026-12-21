@@ -249,8 +249,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->latent(w.lat, rows, stream_);
-        prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows);
@@ -294,16 +293,18 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring) {
     }
 }
 
+void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
+                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const int pairs = rows * g.n_used;
+    bk::native_quantize_q8_1(lat, w.exq, g.n_latent, rows, st);
+    bk::moe_plan(ids, rows, g.n_used, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
+    bk::native_expert_grouped(layer.layout, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g.n_expert),
+                              pairs, w.exq, w.ex_scr, out, st);
+}
+
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows) {
-    const int LT = g_.n_latent, k = g_.n_used;
-    TierExperts& ex = *m_.experts();
-    bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
-    bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
-    bk::native_expert_gateless(L, g_.clamp);
-    const int pairs = rows * k;
-    bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
-                              w.ex_scr, w.ex_rows, stream_);
+    grouped_experts(w, g_, m_.pack().experts[(size_t) mw.layer], m_.experts()->tab(mw.layer),
+                    w.lat, w.ids, rows, w.ex_rows, stream_);
 }
 
 // A window's squared ReLU in place, its q8_1 codes in w.xq for the product after it.

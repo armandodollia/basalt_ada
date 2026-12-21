@@ -374,6 +374,10 @@ public:
     const std::vector<int32_t>& residency_table() const { return res_; }
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
+    /// A prompt may borrow the settled reader between windows. Drain it before returning to decode.
+    FileReads* prompt_reader() { return reads_open() ? &reads_ : nullptr; }
+    bool registered_layer(int layer) const { return cuda_pinned(layer); }
+    bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }

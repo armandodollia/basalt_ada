@@ -11,6 +11,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/prompt_iq.hpp"
 
 #include <algorithm>
 
@@ -62,16 +63,19 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.ex_ng = (int32_t*) a(4);
     w.ex_dst = (int32_t*) a((size_t) P * 4);
     w.ex_tok = (int32_t*) a((size_t) P * 4);
-    {
-        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-        bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
-    }
+    if (!chunk) w.ex_scr = a(bk::native_expert_scratch_bytes(RW * g.n_used, g.n_ff_exp));
     w.ex_rows = f(P * g.n_latent);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = f(w.score_cap);
+    // A prompt's attention and expert products run serially. The score buffer can hold the grouped scratch.
+    size_t score_bytes = (size_t) w.score_cap * sizeof(float);
+    if (chunk) {
+        const int entries = std::max(iq::kEntries, kRows * g.n_used);
+        score_bytes = std::max(score_bytes, bk::native_expert_scratch_bytes(entries, g.n_ff_exp));
+    }
+    w.scores = (float*) a(score_bytes);
+    if (chunk) w.ex_scr = w.scores;
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));

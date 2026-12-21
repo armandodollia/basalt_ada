@@ -28,6 +28,7 @@ struct Geometry {
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
     int image_token = -1;
     int64_t context_length = 0;
+    bool hierarchical = false;   // opt-in --kv zha on global layers
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
