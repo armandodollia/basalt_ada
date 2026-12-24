@@ -236,6 +236,21 @@ int main() {
         require(vmm::alloc_host(0, mapped) == nullptr && mapped == 0, "empty host mapping");
         require(vmm::alloc_host(~uint64_t(0), mapped) == nullptr && mapped == 0, "host mapping overflow");
     }
+    // One card under a driver that reports its budget: the host-VMM budget is that budget (no share of the RAM below
+    // it), and the room the expert planner takes from it keeps the allocation's headroom.
+    require(host_pin_one_card() == (kBoundHostRegistration && kPreferHostVmm && cards == 1), "one-card predicate");
+    if (host_pin_one_card() && known) {
+        uint64_t vmm_budget = 0, room = 0;
+        std::string vmm_why;
+        (void) host_pin_budget(allowance, why);
+        require(host_vmm_pin_budget(vmm_budget, vmm_why), "one card: no host-VMM budget");
+        constexpr uint64_t kDrift = 512ull << 20;   // the driver's usage moves between the readings
+        require(vmm_budget + kDrift >= allowance, "one card: the host-VMM budget was capped below the driver's budget");
+        require(host_vmm_pin_room(room) && room + (3ull << 30) <= vmm_budget + kDrift,
+                "one card: the host-VMM room kept no headroom");
+        std::printf("one card: host-VMM budget %llu MiB, room %llu MiB\n", (unsigned long long) (vmm_budget >> 20),
+                    (unsigned long long) (room >> 20));
+    }
     ck(cudaGetLastError());
     std::printf("PASS: host registration and endpoints on %d cards\n", cards);
 }
