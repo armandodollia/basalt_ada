@@ -223,8 +223,8 @@ int main(int argc, char** argv) {
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();
-        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0,
-              "mistral5 peer takes the main card and five peers, no split");
+        check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
+              "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;
@@ -256,12 +256,12 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
-        {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"inkling2", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
-        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;

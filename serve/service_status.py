@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 from serve.engine.console import engine_facts, hardware_view
+from serve.live import request_fields
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
 
@@ -36,10 +37,10 @@ class ServiceStatus:
         return self._rate_of(s, rate)
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, now=None):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
-        now = time.time()
+        now = time.time() if now is None else now
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
@@ -107,8 +108,10 @@ class ServiceStatus:
                 if st.get("slot") is None or st["slot"] >= total:
                     st["slot"] = next((i for i in range(total) if i not in taken), None)
                     taken.add(st["slot"])
-            by_slot = {st["slot"]: (dict(st), rates.get(id(st), [])) for st in running}
+            by_slot = {st["slot"]: ({**st, **request_fields(self.slot_requests.get(id(st)))}, rates.get(id(st), []))
+                       for st in running}
             queue = [{"api": st.get("api"), "model": st.get("model"), "prompt_tokens": st.get("prompt_tokens"),
+                      **request_fields(self.slot_requests.get(id(st)) or st.get("live")),
                       "waited_s": round(now - (st.get("started") or now), 1)}
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
@@ -151,6 +154,8 @@ class ServiceStatus:
                 row["ctx_used"] = view[i]["held"]
             if i in by_slot:
                 st, rate = by_slot[i]
+                if "request_id" in st:
+                    row.update(request_id=st["request_id"], request_state=st["request_state"])
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)
                 decoding = st.get("first_token") is not None
                 done = prompt if decoding else (min(progress[0], prompt) if progress and reading == [i] else None)
@@ -264,7 +269,10 @@ class ServiceStatus:
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
                 "started": int(self.started_at), "totals": totals,
-                "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                # the configured tier sizes under the engine's reported figures: the panel shows a tier as off
+                # from the start, and the engine's CONV lines overwrite the figures when they arrive
+                "conversation": {**(getattr(self.engine, "conv_cfg", None) or {}),
+                                 **(getattr(self.engine, "conversation", None) or {})},
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -321,10 +329,9 @@ class ServiceStatus:
         with self.status_lock:
             s = dict(self.status)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
-        gpus, gpus_static = (tel.get("now") or {}).get("gpus") or [], (tel.get("static") or {}).get("gpus") or []
+        now, static = self.telemetry.current() if getattr(self, "telemetry", None) else ({}, {})
+        gpus, gpus_static = now.get("gpus") or [], static.get("gpus") or []
         hw, name = (gpus[0] if gpus else {}), (gpus_static[0].get("name") if gpus_static else None)
-        ram = tel.get("now") or {}
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
@@ -342,7 +349,6 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
@@ -362,5 +368,5 @@ class ServiceStatus:
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),
                         "total_mib": scaled(hw.get("mem_total"), 2 ** 20), "util_pct": hw.get("util"),
                         "temp_c": hw.get("temp"), "power_w": hw.get("power")} if name else None,
-                "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
-                        "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
+                "ram": {"used_gib": scaled(now.get("ram_used"), 2 ** 30, 1),
+                        "total_gib": scaled(now.get("ram_total"), 2 ** 30, 1)} if now.get("ram_total") else None}}

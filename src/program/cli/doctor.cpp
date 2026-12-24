@@ -65,11 +65,6 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
                  (c.name.empty() ? std::string("(unnamed)") : c.name) + " (" +
                  (cc_known ? cc_text(c.cc_major, c.cc_minor) : std::string("compute capability unknown")) + ")";
     }
-    if (build_cc == 89 && !usable) {
-        const std::string reason = cards.empty() ? "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them)"
-                                                 : "no compatible GPU is visible (found " + found + ")";
-        return {true, reason + ": this build needs an Ada Lovelace GPU of compute capability " + need};
-    }
     if (cards.empty())
         return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
                       "capability " + need};
@@ -95,6 +90,16 @@ Finding check_wsl(const std::string& os_name) {
             "WSL2 limits CUDA page-locked host memory far below guest RAM: lower --conversation-cache-mib / "
             "--checkpoint-pool-mib or use --vision cpu if pinned allocations fail",
             true, "wsl"};
+}
+
+Finding check_video(const std::string& version, const std::string& path, const std::string& why) {
+    if (!version.empty())
+        return {false, "video input: " + version + (path.empty() ? "" : " from " + path), false, "video"};
+    const std::string reason = why.empty() ? "FFmpeg's libraries did not load" : why;
+    return {false,
+            "video input is off (" + reason + "): install FFmpeg 6, 7, 8 or 9 to read video "
+            "(docs/platforms.md#ffmpeg-for-video); images and text work without it",
+            true, "video"};
 }
 
 std::string machine_json(const MachineReport& r) {

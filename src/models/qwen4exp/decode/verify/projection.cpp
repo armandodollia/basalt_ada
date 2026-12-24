@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -62,13 +63,7 @@ bool dense_proj_weight(int bit, const WeightRef& w, const void* xq, const float*
 
 // Memory bandwidth of a card from its attributes, bytes per second.
 double card_bandwidth(int dev) {
-    int khz = 0, bits = 0;
-    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dev) != cudaSuccess) {
-        cudaGetLastError();
-        return 0.0;
-    }
-    return 2.0 * khz * 1e3 * bits / 8.0;
+    return basalt::core::device_mem_bytes(dev);
 }
 
 }  // namespace basalt::core::verify_detail

@@ -141,6 +141,13 @@ inline void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng)
     }
     std::uniform_int_distribution<int> ex(2, 5), man(0, 1023);
     for (size_t o = 0; o + bs <= bytes; o += bs) {
+        if (type == 10 || type == 11) {   // Q2_K: {d, dmin} at offset 80; Q3_K: d at offset 108
+            for (int j = 0; j < (type == 10 ? 2 : 1); ++j) {
+                const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
+                std::memcpy(p + o + (type == 10 ? 80 : 108) + 2 * j, &h, 2);
+            }
+            continue;
+        }
         if (type == 14) {   // Q6_K: the fp16 scale ends the block
             const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
             std::memcpy(p + o + 208, &h, 2);

@@ -47,7 +47,7 @@ using Clock = std::chrono::steady_clock;
 namespace cli = basalt::program::cli;
 
 // The name of the engine's expert profile for a model (data/profiles/<key>.prof).
-std::string profile_key(const basalt::core::Json& meta) {
+std::string profile_key(const basalt::core::Json& meta, uint64_t default_interval) {
     using T = basalt::core::Json::Type;
     const basalt::core::Json* kv = meta.get("gguf_kv");
     const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
@@ -71,7 +71,7 @@ std::string profile_key(const basalt::core::Json& meta) {
     if (nn != nullptr && nn->type == T::Int && !nn->neg) {
         const uint64_t nextn = nn->u64();
         const basalt::core::Json* iv = kv->get(prefix + ".full_attention_interval");
-        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
+        uint64_t interval = default_interval;
         if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
         if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
             n_layers -= nextn;
@@ -420,7 +420,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
-    const std::string key = profile_key(model_file.meta());
+    const std::string key = profile_key(model_file.meta(), adapter.default_full_attention_interval());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
@@ -597,6 +597,8 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
         return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
+    } catch (const std::bad_alloc&) {
+        return fatal_start_error("out of memory: the host refused an allocation" + basalt::platform::commit_headroom_note());
     } catch (const std::exception& e) {
         return fatal_start_error(e.what());
     }

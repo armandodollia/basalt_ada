@@ -51,6 +51,22 @@ class GlimmerBlocks(unittest.TestCase):
         order = [head+i for head in (0, 128) for start in (0, 1) for i in range(start, 128, 2)]
         self.assertEqual(self.data(), self.q[order].tobytes())
 
+    def test_gsq_rco_q2_0(self):
+        # GSQ-RCO uses Q2_0 in both ordinary projections and rotary Q rows.
+        w = GGUFWriter()
+        w.add("general.architecture", "muse-glimmer")
+        raw = np.random.default_rng(7).integers(256, size=(256, 4 * 18), dtype=np.uint8)
+        w.add_raw("blk.0.attn_q.weight", [256, 256], "Q2_0", raw)
+        path = self.file.with_name("gsq.gguf")
+        w.write(path)
+        src = mg.Source(path, "muse-glimmer")
+        self.plan.matrix(src, "blk.0.attn_q.weight", 256, 256, rotary=True)
+        self.assertEqual(self.plan.items[-1][1:5], ("Q2_0", 42, [256, 256], raw.nbytes))
+        order = np.arange(256).reshape(2, 64, 2).transpose(0, 2, 1).reshape(-1)
+        self.assertEqual(self.data(), raw[order].tobytes())
+        with self.assertRaises(mg.S.ConvertError):
+            self.plan.matrix(src, "blk.0.attn_q.weight", 256, 256, draft=True)
+
     def test_taps_by_column(self):
         for j in range(5):
             self.plan.matrix(self.src, "fc.weight", 32, 7, draft=True, part=j)
@@ -71,7 +87,7 @@ class GlimmerBlocks(unittest.TestCase):
 
     def test_mixed_text_blocks(self):
         # Unsloth varies the quantizer by matrix. Exercise all the text block sizes in one file.
-        formats = (6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30)
+        formats = (6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 42)
         w = GGUFWriter()
         w.add("general.architecture", "muse-glimmer")
         expected = {}

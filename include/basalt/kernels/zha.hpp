@@ -44,7 +44,7 @@ struct Query {
     const float* q;
     int heads;
     float scale;
-    float* out;   // fp32 prompt or Inkling output
+    float* out;   // fp32 output
     const float *rel = nullptr, *table = nullptr, *sink = nullptr;
     const float* gate = nullptr;
     int64_t ld = 0;

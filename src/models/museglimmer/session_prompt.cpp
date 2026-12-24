@@ -119,8 +119,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     ReturnWorkspace guard{m_.shared_region() ? &m_.encoder() : nullptr};
     std::string err;
-    if (!m_.encoder().encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
     grid = {};
+    if (!m_.encoder().encode(data, bytes, rows, n_rows, grid.w, grid.h, err)) return {model::Status::Error, "museglimmer: " + err};
     return {};
 }
 

@@ -3,12 +3,13 @@
 // token count and the split-K workspace pick (the few-token GEMV, the Tiny / Small / Mid / Big tiles, split K,
 // stream-K), and what the workspace's paths store is what the tiles alone store. Then a Qwen4-35B-A3B read's int8
 // shapes at 16739 tokens and the tile paths around the epilogue's scale copy against a CPU reference of the same
-// arithmetic, FP32 and BF16. A product repeated beside copy traffic on another stream (host-to-device and
-// device-to-device) keeps its quiet bits, at a call length for each tile: a stage refilled before every consumer's
-// shared reads completed shows up only under such timing. --stress N: that repeat count (default 100; 0 only with
-// --bench, which skips the repeat). --bench: after the checks, the prompt read's int8 shapes at 16739 tokens and a K
-// sweep over 12288 rows on the 128 x 256 tiles, per epilogue; a fit of the time a tile against its K stages splits it
-// into a cost a stage and a fixed cost a tile. BASALT_I8_RASTER applies as in the engine.
+// arithmetic, FP32 and BF16. Windows of a plane keep the bits of the whole plane's product. A product repeated
+// beside copy traffic on another stream (host-to-device and device-to-device) keeps its quiet bits, at a call length
+// for each tile: a stage refilled before every consumer's shared reads completed shows up only under such timing.
+// --stress N: that repeat count (default 100; 0 only with --bench, which skips the repeat). --bench: after the
+// checks, the prompt read's int8 shapes at 16739 tokens and a K sweep over 12288 rows on the 128 x 256 tiles, per
+// epilogue; a fit of the time a tile against its K stages splits it into a cost a stage and a fixed cost a tile.
+// BASALT_I8_RASTER applies as in the engine.
 #include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -152,7 +153,7 @@ struct Want {
 // 128, the last token, random ones. Every segment boundary and every row tile is in each row. The route the product
 // took is printed and held to `want`.
 int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t>& rows, int64_t pad, int64_t base,
-               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng) {
+               void* ws, size_t ws_bytes, const Want& want, std::mt19937& rng, int64_t slice = 0) {
     std::vector<int64_t> toks;
     for (const int64_t t : {(int64_t) 0, (int64_t) 1, (int64_t) 31, (int64_t) 32, (int64_t) 127, (int64_t) 128, T / 2, T / 2 + 1})
         if (t < T) toks.push_back(t);
@@ -219,8 +220,22 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
         (void) want_wide;
 #endif
         i8::gemm_segmented(sg.data(), (int) sg.size(), K, act, T, epi, nullptr, ws, ws_bytes);
-        CK(cudaDeviceSynchronize());
         int64_t differ = 0;
+        if (slice > 0) {
+            // Compare every byte to the single product, then check the sliced output against the CPU below.
+            std::vector<uint8_t> full((size_t) T * ld * esz), sliced(full.size());
+            CK(cudaMemcpy(full.data(), out, full.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemset(out, 0xff, full.size()));
+            for (int64_t t = 0; t < T; t += slice) {
+                auto part = sg;
+                for (auto& s : part) s.dst = static_cast<char*>(s.dst) + t * ld * esz;
+                i8::gemm_segmented(part.data(), (int) part.size(), K, static_cast<int8_t*>(act) + t * K,
+                                   std::min(slice, T - t), epi, nullptr, ws, ws_bytes, i8::plane_scales(act, T, K) + t);
+            }
+            CK(cudaMemcpy(sliced.data(), out, sliced.size(), cudaMemcpyDeviceToHost));
+            differ += full != sliced;
+        }
+        CK(cudaDeviceSynchronize());
         std::vector<uint8_t> row((size_t) ld * esz);
         for (size_t ti = 0; ti < toks.size(); ++ti) {
             CK(cudaMemcpy(row.data(), out + toks[ti] * ld * (int64_t) esz, row.size(), cudaMemcpyDeviceToHost));
@@ -273,6 +288,12 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
 int cpu_parity_all() {
     std::mt19937 rng(23);
     int bad = 0;
+    // Full tiles, uneven cuts and a final GEMV, all reading scales from the full plane.
+    bad += cpu_parity("sliced output", 8192, 2048, {2048}, 0, 0, nullptr, 0, {}, rng, 2048);
+    bad += cpu_parity("sliced tail", 6148, 2048, {2048}, 0, 0, nullptr, 0, {}, rng, 1535);
+    // the output projections the TP prompt path slices (GDN ssm_out, QSA attn_output), at the chunk's slice widths
+    bad += cpu_parity("sliced output projection", 8192, 4096, {2048}, 0, 0, nullptr, 0, {}, rng, 2048);
+    bad += cpu_parity("sliced output projection, 6144", 6144, 4096, {2048}, 0, 0, nullptr, 0, {}, rng, 1536);
     for (const Shape& sh : read_shapes()) bad += cpu_parity(sh.name, kT, sh.K, sh.rows, 0, 0, nullptr, 0, {}, rng);
     void* ws = nullptr;
     const size_t ws_bytes = 64ull << 20;
@@ -328,6 +349,73 @@ int cpu_parity_all() {
         bad += cpu_parity(c.name, c.T, c.K, c.rows, c.pad, c.base, c.ws ? ws : nullptr, c.ws ? ws_bytes : 0, c.want, rng);
     CK(cudaFree(ws));
     return bad;
+}
+
+// A token's output bits do not depend on the call's token count or on the token's place in it: windows of one plane, on
+// both sides of the token counts where the tile changes, against the same tokens of the whole plane's product. That
+// product's bits are held to a frozen hash (every kernel's: exact int32 sums, then two FP32 products), and its error to
+// a double-precision reference is reported.
+int window_parity() {
+    std::mt19937 rng(29);
+    constexpr int64_t K = 2048, R = 2048;
+    Pool pool;
+    void* act = pool.get(i8::plane_bytes(kT, K));
+    void* w = pool.get(i8::plane_bytes(R, K));
+    fill_plane(act, kT, K, rng);
+    fill_plane(w, R, K, rng);
+    float* all = static_cast<float*>(pool.get((size_t) (kT * R) * 4));
+    float* part = static_cast<float*>(pool.get((size_t) (kT * R) * 4));
+    char* sub = static_cast<char*>(pool.get(i8::plane_bytes(kT, K)));
+    i8::Segment sg{w, R, all, R};
+    i8::gemm_segmented(&sg, 1, K, act, kT, i8::Epilogue::Store, nullptr);
+    std::vector<float> want((size_t) (kT * R)), got;
+    CK(cudaMemcpy(want.data(), all, want.size() * 4, cudaMemcpyDeviceToHost));
+    sg.dst = part;
+    int bad = 0;
+    uint64_t hash = 14695981039346656037ull;
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(want.data());
+    for (size_t i = 0; i < want.size() * 4; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    constexpr uint64_t kFrozen = 0xceb1029e5646b6c3ull;
+    bad += hash != kFrozen;
+    std::printf("%s   the %lld-token product's hash %016llx\n", hash == kFrozen ? "ok" : "FAIL", (long long) kT,
+                (unsigned long long) hash);
+    std::vector<int8_t> a((size_t) (kT * K)), b((size_t) (R * K));
+    std::vector<float> as((size_t) kT), bs((size_t) R);
+    CK(cudaMemcpy(a.data(), act, a.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), w, b.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(as.data(), i8::plane_scales(act, kT, K), as.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bs.data(), i8::plane_scales(w, R, K), bs.size() * 4, cudaMemcpyDeviceToHost));
+    double max_abs = 0, max_rel = 0;
+    for (int64_t t = 0; t < kT; t += 257)
+        for (int64_t r = 0; r < R; ++r) {
+            int64_t sum = 0;
+            for (int64_t k = 0; k < K; ++k) sum += (int64_t) a[(size_t) (t * K + k)] * b[(size_t) (r * K + k)];
+            const double ref = (double) sum * (double) as[(size_t) t] * (double) bs[(size_t) r];
+            const double err = std::fabs((double) want[(size_t) (t * R + r)] - ref);
+            if (!(err <= max_abs)) max_abs = err;
+            if (ref != 0 && !(err / std::fabs(ref) <= max_rel)) max_rel = err / std::fabs(ref);
+        }
+    const bool close = max_rel <= 0x1p-22;   // two rounded FP32 products
+    bad += !close;
+    std::printf("%s   against double precision, every 257th token: max abs %.3g, max rel %.3g\n", close ? "ok" : "FAIL",
+                max_abs, max_rel);
+    int differ = 0;
+    for (const int64_t n : {1, 64, 65, 1024, 1344, 1345, 2048, 2049, 4096, 9000})
+        for (const int64_t t0 : {(int64_t) 0, (int64_t) 63, (int64_t) 1000, kT - n}) {
+            CK(cudaMemcpy(sub, static_cast<char*>(act) + t0 * K, (size_t) (n * K), cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(i8::plane_scales(sub, n, K), i8::plane_scales(act, kT, K) + t0, (size_t) n * 4,
+                          cudaMemcpyDeviceToDevice));
+            i8::gemm_segmented(&sg, 1, K, sub, n, i8::Epilogue::Store, nullptr);
+            got.assign((size_t) (n * R), 0.0f);
+            CK(cudaMemcpy(got.data(), part, got.size() * 4, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), want.data() + t0 * R, got.size() * 4) == 0) continue;
+            std::printf("FAIL   tokens [%lld, %lld) alone differ from the %lld-token product\n", (long long) t0,
+                        (long long) (t0 + n), (long long) kT);
+            ++differ;
+        }
+    std::printf("%s   windows of 1 to 9000 tokens at 4 places: %s\n", differ ? "FAIL" : "ok",
+                differ ? "differ" : "the whole product's bits");
+    return bad + differ;
 }
 
 int per_cta(const std::vector<int64_t>& rows) {
@@ -502,6 +590,7 @@ int main(int argc, char** argv) {
         CK(cudaFree(w)); CK(cudaFree(w2)); CK(cudaFree(wf)); CK(cudaFree(ws));
     }
     bad += cpu_parity_all();
+    bad += window_parity();
     if (stress == 0) std::printf("skip: the copy-traffic repeat (--stress 0)\n");
     if (stress > 0) {
         cudaStream_t s1 = nullptr, s2 = nullptr;

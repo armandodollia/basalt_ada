@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include <cstdlib>
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
 
@@ -23,18 +24,22 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t l);
+    bool pre(int64_t step);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t l);
+    bool post(int64_t step);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
-    bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
+    bool layer_tail(int64_t step);                    // after the layer's output: the last layer's write, a control vector
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
-    void stamp(int64_t l, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
+    void stamp(int64_t step, int i) const {
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
+    int64_t step_phys(int64_t step) const {
+        const auto& la = kernels::loop_adapter();
+        return la.loaded() ? la.step(step).phys_layer : step;
+    }
 
     Verifier& v_;
     int T;
@@ -53,7 +58,7 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
@@ -79,6 +84,8 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
     int64_t gdn_first = -1;
+    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
+    bool cur_pending = false;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet

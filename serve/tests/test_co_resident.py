@@ -9,7 +9,7 @@ import time
 import unittest
 from unittest import mock
 
-from serve import handler, server
+from serve import handler, server, start_checks
 from serve.config import build_parser
 from serve.frontend import ChatTemplate
 from serve.router import Router
@@ -288,6 +288,7 @@ class SleepOne(CoResident):
 
     def test_a_model_serving_or_waiting_is_refused_and_the_others_are_not(self):
         self.chat("B")
+        self.wait_for_idle()
         self.engines["A"].release.clear()
         replies = {}
         running = self.chat_later("A", replies)
@@ -305,6 +306,7 @@ class SleepOne(CoResident):
         for t in (running, waiting):
             t.join(10)
         self.assertEqual((replies["A"][0], replies["C"][0]), (200, 200))
+        self.wait_for_idle()
         self.assertEqual(self.rows()["C"]["running"], 0)
 
     def test_unknown_unsupported_and_not_loaded(self):
@@ -597,9 +599,8 @@ class StartChecks(unittest.TestCase):
         for argv in (["--max-loaded-models", "0"], ["--max-queue", "-1"], ["--queue-timeout", "-2"],
                      ["--queue-timeout", "nan"]):
             a = build_parser().parse_args(argv)
-            with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()), \
-                    mock.patch("builtins.print"):
-                server.check_router_limits(a)
+            with self.assertRaises(ValueError):
+                start_checks.check_router_limits(a)
 
 
 if __name__ == "__main__":

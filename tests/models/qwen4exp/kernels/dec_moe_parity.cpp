@@ -79,11 +79,13 @@ int main(int argc, char** argv) {
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         fmt[6] = {23, 12}; fmt[7] = {12, 12}; fmt[8] = {14, 12}; fmt[9] = {13, 12}; fmt[10] = {13, 13};
         fmt[11] = {20, 12}; fmt[12] = {20, 13}; fmt[13] = {21, 12}; fmt[14] = {21, 13}; fmt[15] = {22, 12}; fmt[16] = {22, 13};
+        fmt[17] = {18, 23};   // IQ3_XXS gate/up with IQ4_XS down (Bartowski's IQ3_XXS+IQ4_XS packs)
+        fmt[18] = {10, 23}; fmt[19] = {11, 23}; fmt[20] = {12, 23}; fmt[21] = {23, 23}; fmt[22] = {11, 12};   // the GSQ-RCO Q4_K_S mixes
         for (int i = 0; i < (int) fmt.size() && fmt[i].first >= 0; ++i) {
             auto_layers.push_back(i);
             const auto [gt, dt] = fmt[i];
-            // Q4_K and Q5_K down require whole 256-value blocks on every path.
-            if (dt != GGML_TYPE_Q4_K && dt != GGML_TYPE_Q5_K) continue;
+            // Q4_K, Q5_K and IQ4_XS down require whole 256-value blocks on every path.
+            if (dt != GGML_TYPE_Q4_K && dt != GGML_TYPE_Q5_K && dt != GGML_TYPE_IQ4_XS) continue;
             if (K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, true) ||
                 K::dec_moe_formats_ok(gt, dt, 2560, 640, -1, false) ||
                 K::dec_moe_glue_ok(K::native_expert_layout(gt, dt, 2560, 640))) {
@@ -138,7 +140,7 @@ int main(int argc, char** argv) {
         std::printf("layer %d: gate/up type %d, down type %d, %lld wide, %lld-wide experts, %.2f MB per expert, formats %s\n",
                     l, gt, dt, (long long) H, (long long) FF, L.bytes / 1e6,
                     peer_ok ? "covered" : tail_ok ? "covered on CUDA0 (no peer kernel)" : "NOT COVERED");
-        const bool a3b_k_down = a3b_kq && (dt == GGML_TYPE_Q4_K || dt == GGML_TYPE_Q5_K);
+        const bool a3b_k_down = a3b_kq && (dt == GGML_TYPE_Q4_K || dt == GGML_TYPE_Q5_K || dt == GGML_TYPE_IQ4_XS);
         if (!tail_ok || ((!a3b || a3b_k_down) && !peer_ok)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
@@ -207,6 +209,15 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
+            if (nvfp4 && a3b) {
+                // Same experts and destinations, with the small window's gate/up dispatch. Group sizes span 1..8.
+                ck(cudaMemsetAsync(dv[d].out, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                K::native_expert_grouped(L, G.d_ptr, G.d_start, G.d_n, G.d_dst, G.d_tok, 64, 64, dv[d].xq,
+                                         dv[d].scr, dv[d].out, s);
+                ck(cudaStreamSynchronize(s), "paired gate/up");
+                const auto paired = down(dv[d].out, (size_t) K::kDmCap * H);
+                report("gate/up pairs vs wide window", l, ndiff_rows(a, paired, rows), rows.size() * H);
+            }
             {   // groups past the rows a tile holds (the persistent kernel runs them in tiles), up to a group of 64
                 Groups W;
                 const int wsizes[] = {13, 16, 25, 32, 40, 64};

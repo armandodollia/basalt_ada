@@ -60,6 +60,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_conf_) cudaFreeHost(h_conf_);
     if (h_draws_) cudaFreeHost(h_draws_);
+    if (lane1_taps_host_) cudaFreeHost(lane1_taps_host_);
     if (pred_host_) cudaFreeHost(pred_host_);
     if (succ_host_) cudaFreeHost(succ_host_);
     for (Lane& ln : lane_)
@@ -237,48 +238,56 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         return false;
     }
     if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
+    if (lane == 1 && lane_[1].scratch_rows > 0 && n > lane_[1].scratch_rows) {
+        const int step = lane_[1].scratch_rows;
+        for (int off = 0; off < n; off += step) {
+            const int cnt = std::min(step, n - off);
+            if (!commit(1, sess, row0 + off, cnt, pos + off, s, err, taps_override)) return false;
+        }
+        return true;
+    }
     { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     // the staging is a ring: lane 0's stream is synced each round (take), lane 1's commits return once run, and the rows
     // committed between two syncs are far fewer than the ring holds
-    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
-    const int step = std::max(1, ln.work_rows);
-    for (int off = 0; off < n; off += step) {
-        const int chunk = std::min(step, n - off);
-        if (ln.at + chunk > (int64_t) kStages * ln.rows) ln.at = 0;
-        int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
-        ln.at += chunk;
-        for (int t = 0; t < chunk; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + off + t);
-        cudaMemcpyAsync(ln.pos3, hp, (size_t) chunk * 3 * 4, cudaMemcpyHostToDevice, s);
-        std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
-        wg::pack(src_taps + (size_t) (row0 + off) * K, K, K, chunk, ln.act, s);
-        {
-            const Mat* w[1] = {&fc_};
-            const int64_t r[1] = {N};
-            float* y[1] = {ln.ctx};
-            gemm(w, r, y, 1, K, ln.act, chunk, ln.ws, s, kernels::q8mma::Table::Fc);
-        }
-        wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, chunk, ln.act, nullptr, s);
-        kernels::RopeSpec rope;
-        rope.rot = c_.head_dim;
-        rope.theta = c_.theta;
-        const int per = kv_layers(ln, chunk);
-        for (int l0 = 0; l0 < c_.layers; l0 += per) {
-            const int l1 = std::min(c_.layers, l0 + per);
-            kv_project(ln, chunk, l0, l1, s);
-            for (int l = l0; l < l1; ++l) {
-                const Layer& D = L_[(size_t) l];
-                const Ring& rg = rings_[(size_t) sess][(size_t) l];
-                kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * chunk * KV,
-                                         ln.vb + (size_t) (l - l0) * chunk * KV, nullptr, D.k_norm, c_.eps, rope,
-                                         ln.pos3, chunk, 0, c_.n_kv, nullptr, rg.k, rg.v, pos + off, s, c_.head_dim,
-                                         false, cap_);
-            }
-        }
-        pdl.reset();
+    const int srows = ln.scratch_rows > 0 ? ln.scratch_rows : ln.rows;
+    if (ln.at + n > (int64_t) kStages * srows) ln.at = 0;
+    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+    ln.at += n;
+    for (int t = 0; t < n; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = (int32_t) (pos + t);
+    if (const cudaError_t e = cudaMemcpyAsync(ln.pos3, hp, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s); e != cudaSuccess) {
+        err = std::string("dflash2: commit: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
     }
+    std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+    const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
+    wg::pack(src_taps + (size_t) row0 * K, K, K, n, ln.act, s);
+    {
+        const Mat* w[1] = {&fc_};
+        const int64_t r[1] = {N};
+        float* y[1] = {ln.ctx};
+        gemm(w, r, y, 1, K, ln.act, n, ln.ws, s, kernels::q8mma::Table::Fc);
+    }
+    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, n, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.head_dim;
+    rope.theta = c_.theta;
+    const int per = kv_layers(ln, n);
+    for (int l0 = 0; l0 < c_.layers; l0 += per) {
+        const int l1 = std::min(c_.layers, l0 + per);
+        kv_project(ln, n, l0, l1, s);
+        for (int l = l0; l < l1; ++l) {
+            const Layer& D = L_[(size_t) l];
+            const Ring& rg = rings_[(size_t) sess][(size_t) l];
+            kernels::attn_qk_prepare(nullptr, ln.kb + (size_t) (l - l0) * n * KV, ln.vb + (size_t) (l - l0) * n * KV, nullptr,
+                                     D.k_norm, c_.eps, rope, ln.pos3, n, 0, c_.n_kv, nullptr, rg.k, rg.v, pos, s, c_.head_dim,
+                                     false, cap_);
+        }
+    }
+    pdl.reset();
     if (lane == 1 && cudaStreamSynchronize(s) != cudaSuccess) { err = "dflash2: a prompt commit failed"; return false; }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: commit failed on the device"; return false; }
     return true;
@@ -349,7 +358,11 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         err = "dflash2: waiting on lane-0 event failed";
         return false;
     }
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    if (const cudaError_t e = cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s); e != cudaSuccess) {
+        err = std::string("dflash2: commit_window: ") + cudaGetErrorString(e);
+        (void) cudaGetLastError();
+        return false;
+    }
     const kernels::PdlScope pdl(true, true);
     const float* src_taps = taps_override != nullptr ? taps_override : ln.taps;
     wg::pack(src_taps, K, K, T, ln.act, s);

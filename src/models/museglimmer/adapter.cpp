@@ -48,8 +48,15 @@ public:
         f.text_end = "</atem:parameter>";
         f.trigger = "<atem:function_calls>";
         // several calls are messages of one reply: <|eom|>, then the next to the tool (the last ends on <|eot|>)
+        f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        return f;
+    }
+    // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.answer_header = " to=user<|message|>";
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
@@ -63,8 +70,8 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
     // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.kv == "zha") return 0;
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
+        if (o.kv == "zha") return 0;
         return draft_block(o.model, true);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
@@ -105,7 +112,9 @@ private:
         core::ModelFile file;
         std::string err;
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
-        if (automatic && kv && kv->get("museglimmer.native_gguf") && kv->get("museglimmer.native_gguf")->b) return 0;
+        // The compressed packs target small cards. Keep the optional drafter out of the default memory plan.
+        const auto* native = kv ? kv->get("museglimmer.native_gguf") : nullptr;
+        if (automatic && kv && ((native && native->b) || file.meta().get("stq"))) return 0;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
     }

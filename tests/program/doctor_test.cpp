@@ -33,15 +33,6 @@ int main() {
     check(!check_driver(13000, "", 13).problem, "CUDA 13.0 exactly: passes");
 
     const DoctorCard b5090{0, "RTX 5090", 12, 0}, b4090{1, "RTX 4090", 8, 9}, spark{0, "GB10", 12, 1};
-    check(!check_gpus({b4090}, true, 89).problem, "an 8.9 build accepts the RTX 4090");
-    {
-        const Finding absent = check_gpus({}, true, 89);
-        const Finding wrong = check_gpus({b5090}, true, 89);
-        check(absent.problem && has(absent.text, "no GPU is visible") && has(absent.text, "Ada Lovelace"),
-              "an 8.9 build names the GPU it needs when none is visible");
-        check(wrong.problem && has(wrong.text, "compute capability 8.9") && has(wrong.text, "found GPU 0") &&
-                  has(wrong.text, "Ada Lovelace"), "an 8.9 build reports an incompatible card and its requirement");
-    }
     {
         const Finding f = check_gpus({b5090, b4090}, true, 120);
         check(!f.problem && has(f.text, "GPU 0 RTX 5090 (12.0)") && has(f.text, "GPU 1 RTX 4090 (8.9)"),
@@ -73,6 +64,19 @@ int main() {
         check(check_wsl("Linux").text.empty() && check_wsl("Windows").text.empty(), "Linux and Windows: no line");
     }
     {
+        const Finding f = check_video("FFmpeg 8 (libavformat 62.3.100)", "/usr/lib/libavformat.so.62", "");
+        check(!f.problem && !f.warn && f.id == "video" && has(f.text, "FFmpeg 8") &&
+              has(f.text, "from /usr/lib/libavformat.so.62"), "video loaded: passes, names the release and the library");
+        const Finding no_path = check_video("FFmpeg 8 (libavformat 62.3.100)", "", "");
+        check(!no_path.problem && !no_path.warn && !has(no_path.text, " from "), "video loaded without a path: passes");
+        const Finding off = check_video("", "", "no FFmpeg libraries found (tried libavformat.so.62)");
+        check(!off.problem && off.warn && off.id == "video" && has(off.text, "video input is off") &&
+              has(off.text, "libavformat.so.62") && has(off.text, "FFmpeg 6, 7, 8 or 9") &&
+              has(off.text, "docs/platforms.md#ffmpeg-for-video"), "video off: a warning with the reason and the fix");
+        const Finding blank = check_video("", "", "");
+        check(!blank.problem && blank.warn && has(blank.text, "did not load"), "video off with no reason: still a warning");
+    }
+    {
         const Finding f = check_ram(65536, 4096);
         check(!f.problem && f.warn && has(f.text, "64 GiB total") && has(f.text, "4 GiB available"), "low available RAM: a warning");
         check(!check_ram(65536, 40000).warn, "plenty of RAM: no warning");
@@ -102,6 +106,9 @@ int main() {
         none.queried = false;
         const std::string m = machine_json(none);
         check(has(m, "\"driver\":null,\"gpus\":null") && has(m, "\"cublas\":null"), "json: a machine not queried is nulls");
+        MachineReport no_video;
+        no_video.findings = {check_video("", "", "no FFmpeg libraries found")};
+        check(has(machine_json(no_video), "{\"id\":\"video\",\"status\":\"warn\""), "json: video off is a warn check");
     }
     return failures != 0;
 }

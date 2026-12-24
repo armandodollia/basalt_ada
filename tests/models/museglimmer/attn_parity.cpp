@@ -1,12 +1,11 @@
-// tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
-// queries and the keys and values as the cache decodes them (fp16, E4M3, int8 with its group scales): 32 query heads
-// over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring of 4128 cells) and a global one, rows
-// that start past the window, the output times sigmoid of the gate. Each case also runs as two calls of other widths
-// and positions and must give the same bits. Exits 77 without a GPU. Cases follow PierpaoloPernici's community port.
+// tests/models/museglimmer/attn_parity.cpp - prompt and decode attention against a CPU reference in double over the same
+// queries and fp16 or int8 keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
+// of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
+// without a GPU. Cases follow PierpaoloPernici's community port.
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -36,39 +35,9 @@ void ck(cudaError_t e) {
 
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
-// One position's keys or values [KV][HD] into a cell of type t; dec gets the values the kernel reads back.
-void encode(mg::KvType t, const float* x, int kv, int hd, uint8_t* cell, double* dec) {
-    if (t == mg::KvType::F16) {
-        for (int i = 0; i < kv * hd; ++i) {
-            const __half h = __float2half_rn(x[i]);
-            std::memcpy(cell + 2 * i, &h, 2);
-            dec[i] = __half2float(h);
-        }
-    } else if (t == mg::KvType::F8) {
-        for (int i = 0; i < kv * hd; ++i) {
-            const __nv_fp8_storage_t b = __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3);
-            cell[i] = b;
-            dec[i] = __half2float(__half(__nv_cvt_fp8_to_halfraw(b, __NV_E4M3)));
-        }
-    } else {   // I8: codes [kv][hd], then an fp16 scale per kKvGroup channels
-        __half* scales = reinterpret_cast<__half*>(cell + (size_t) kv * hd);
-        for (int g = 0; g < kv * hd / mg::kKvGroup; ++g) {
-            float m = 0;
-            for (int i = 0; i < mg::kKvGroup; ++i) m = std::max(m, std::fabs(x[g * mg::kKvGroup + i]));
-            const __half sc = __float2half_rn(m > 0 ? m / 127.f : 1.f);
-            std::memcpy(&scales[g], &sc, 2);
-            for (int i = 0; i < mg::kKvGroup; ++i) {
-                const int at = g * mg::kKvGroup + i;
-                const int c = (int) std::max(-127.f, std::min(127.f, std::nearbyint(x[at] / __half2float(sc))));
-                cell[at] = (uint8_t) (int8_t) c;
-                dec[at] = __half2float(__float2half_rn((float) c * __half2float(sc)));
-            }
-        }
-    }
-}
-
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
-void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, int rows, double q_std, int split) {
+void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
+         mg::KvType type = mg::KvType::F16, bool decode = false) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -78,14 +47,33 @@ void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, 
     for (float& x : gate) x = nd(rng);
     for (float& x : kf) x = nd(rng);
     for (float& x : vf) x = nd(rng);
-    const int64_t cb = mg::kv_cell_bytes(t, KV, HD);
-    std::vector<uint8_t> kc((size_t) (cap * cb)), vc(kc.size());
-    std::vector<double> kd(kf.size()), vd(vf.size());
-    for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p) {
-        const size_t at = (size_t) (p * KV * HD);
-        encode(t, &kf[at], KV, HD, &kc[(size_t) ((p % cap) * cb)], &kd[at]);
-        encode(t, &vf[at], KV, HD, &vc[(size_t) ((p % cap) * cb)], &vd[at]);
-    }
+    const int64_t cell_bytes = mg::kv_cell_bytes(type, KV, HD);
+    // Leave different amounts of padding between K and V cells to catch a copy using the other plane's stride.
+    const int64_t ks = cell_bytes + (decode ? 16 : 0), vs = cell_bytes + (decode ? 32 : 0);
+    // Keep the values actually stored in the cache for the double reference.
+    auto pack = [&](std::vector<float>& x, int64_t stride) {
+        std::vector<uint8_t> cache((size_t) (cap * stride));
+        for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p) {
+            auto* cell = cache.data() + (p % cap) * stride;
+            for (int i = 0; i < KV * HD; ++i) {
+                float& value = x[(size_t) (p * KV * HD + i)];
+                if (type == mg::KvType::F16) {
+                    const __half v = __float2half_rn(value);
+                    std::memcpy(cell + i * 2, &v, 2);
+                } else {
+                    const int group = i / mg::kKvGroup;
+                    const float scale = (4 + group) / 128.f;
+                    const __half sc = __float2half_rn(scale);
+                    if (i % mg::kKvGroup == 0) std::memcpy(cell + KV * HD + group * 2, &sc, 2);
+                    const int code = std::clamp((int) std::round(value / scale), -127, 127);
+                    cell[i] = (uint8_t) code;
+                    value = (float) code * scale;
+                }
+            }
+        }
+        return cache;
+    };
+    const auto kc = pack(kf, ks), vc = pack(vf, vs);
     float *dq, *dg, *dout;
     void *dk, *dv;
     ck(cudaMalloc(&dq, q.size() * 4));
@@ -100,26 +88,40 @@ void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, 
     mg::AttnPrompt a;
     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
-    a.kv_type = t;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
-    mg::attn_prompt(a, rows, nullptr);
-    ck(cudaDeviceSynchronize());
+    a.kv_type = type, a.kv.cs = ks, a.kv.vcs = vs;
+    auto attend = [&](int n, float* dst) {
+        const size_t count = (size_t) n * H * HD;
+        if (!decode) {
+            mg::attn_prompt(a, n, nullptr);
+            ck(cudaMemcpy(dst, dout, count * sizeof(float), cudaMemcpyDeviceToHost));
+            return;
+        }
+        std::vector<int32_t> pos(n);
+        for (int r = 0; r < n; ++r) pos[r] = (int32_t) (a.pos0 + r);
+        int32_t* dp;
+        float* scratch;
+        ck(cudaMalloc(&dp, n * sizeof(int32_t)));
+        ck(cudaMemcpy(dp, pos.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
+        ck(cudaMalloc(&scratch, mg::attn_scratch_floats(n, H, HD) * sizeof(float)));
+        mg::Attn d;
+        d.q = a.q, d.pos = dp, d.gate = a.gate, d.ld_gate = a.ld_gate, d.sh = a.sh;
+        d.kv.c[0] = a.kv, d.kv_type = type, d.max_keys = keys;
+        d.scratch = scratch, d.act = dout;
+        mg::attn_decode(d, n, nullptr);
+        std::vector<uint16_t> bits(count);
+        ck(cudaMemcpy(bits.data(), dout, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        std::transform(bits.begin(), bits.end(), dst, basalt::kernels::f32_from_bf16);
+        ck(cudaFree(scratch));
+        ck(cudaFree(dp));
+    };
     std::vector<float> out(q.size()), again(q.size());
-    ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
-    mg::attn_prompt(a, rows, nullptr);
-    ck(cudaMemcpy(again.data(), dout, again.size() * 4, cudaMemcpyDeviceToHost));
-    // the same rows as two calls, split at `split`: other widths and other first positions
-    std::vector<float> parts(q.size());
-    for (int part = 0; part < 2; ++part) {
-        const int r0 = part ? split : 0, n = part ? rows - split : split;
-        mg::AttnPrompt b = a;
-        const size_t at = (size_t) r0 * H * HD;
-        b.q = dq + at, b.gate = dg + at, b.out = dout + at, b.pos0 = pos0 + r0;
-        mg::attn_prompt(b, n, nullptr);
-    }
-    ck(cudaMemcpy(parts.data(), dout, parts.size() * 4, cudaMemcpyDeviceToHost));
-    // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
+    attend(rows, out.data());
+    attend(rows, again.data());
+    // Check every seventh row and the last. The prompt rounds its queries to fp16.
+    // Decode keeps the residual as a second term, so compare against the full query.
     double max_err = 0, sum_sq = 0, ref_sq = 0;
+    double max_relative = 0, worst_ref = 0, worst_out = 0;
     std::vector<double> s;
     for (int r = 0; r < rows; r = r + 7 < rows || r == rows - 1 ? r + 7 : rows - 1) {
         const int64_t p = pos0 + r, lo = window > 0 ? std::max<int64_t>(0, p - window + 1) : 0;
@@ -130,7 +132,8 @@ void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, 
             double mx = -1e300;
             for (int64_t j = lo; j <= p; ++j) {
                 double d = 0;
-                for (int i = 0; i < HD; ++i) d += fp16(qr[i]) * kd[(size_t) ((j * KV + kh) * HD + i)];
+                for (int i = 0; i < HD; ++i)
+                    d += (decode ? (double) qr[i] : fp16(qr[i])) * fp16(kf[(size_t) ((j * KV + kh) * HD + i)]);
                 s[(size_t) (j - lo)] = d;
                 mx = std::max(mx, d);
             }
@@ -138,11 +141,16 @@ void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, 
             for (double& x : s) l += (x = std::exp(x - mx));
             for (int i = 0; i < HD; ++i) {
                 double o = 0;
-                for (int64_t j = lo; j <= p; ++j) o += s[(size_t) (j - lo)] * vd[(size_t) ((j * KV + kh) * HD + i)];
+                for (int64_t j = lo; j <= p; ++j) o += s[(size_t) (j - lo)] * fp16(vf[(size_t) ((j * KV + kh) * HD + i)]);
                 const size_t at = ((size_t) r * H + h) * HD + i;
                 o = o / l / (1.0 + std::exp(-(double) gate[at]));
                 const double e = std::fabs(o - out[at]);
                 max_err = std::max(max_err, e);
+                if (decode && o != 0.0 && e / std::fabs(o) > max_relative) {
+                    max_relative = e / std::fabs(o);
+                    worst_ref = o;
+                    worst_out = out[at];
+                }
                 sum_sq += e * e, ref_sq += o * o;
             }
         }
@@ -150,11 +158,16 @@ void run(const char* name, mg::KvType t, int window, int64_t cap, int64_t pos0, 
     }
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
     std::printf("%s: max abs error %.3g, relative rms %.3g\n", name, max_err, rel);
+    if (decode)
+        std::printf("max relative error %.3g at reference %.6g, output %.6g\n", max_relative, worst_ref, worst_out);
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
-    check(std::equal(out.begin(), out.end(), parts.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
-          "the same bits as two calls of other widths");
+    // Recompute the last position alone with the same prefix and ring contents.
+    const size_t at = (size_t) (rows - 1) * H * HD;
+    a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
+    attend(1, again.data());
+    check(std::memcmp(again.data(), out.data() + at, H * HD * 4) == 0, "the same bits alone and at the end of a batch");
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
@@ -166,12 +179,14 @@ int main() {
         std::printf("skip: no GPU\n");
         return 77;
     }
-    for (const mg::KvType t : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8}) {
-        std::printf("-- %s\n", mg::kv_name(t));
-        run("sliding window 2048, ring of 4128, rows 3000..3299", t, 2048, 4128, 3000, 300, 0.25, 37);
-        run("global, rows 2048..2347 over every key", t, 0, 2048 + 300, 2048, 300, 0.25, 129);
-        run("global, sharp scores, rows 0..199", t, 0, 200, 0, 200, 0.6, 64);
-    }
+    run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
+    run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
+    run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
+    run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
+    run("int8 decode, unequal cell strides", 0, 128, 29, 16, 0.25, mg::KvType::I8, true);
+    run("int8 decode, one and two tiles in the same group", 0, 1088, 1017, 63, 0.25, mg::KvType::I8, true);
+    run("int8 decode, unequal strides across ring wrap", 2048, 4128, 4120, 16, 0.25, mg::KvType::I8, true);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

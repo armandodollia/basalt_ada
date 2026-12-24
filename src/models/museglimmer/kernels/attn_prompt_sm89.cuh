@@ -205,7 +205,7 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
     const int64_t scale_at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes (int8, NVFP4)
-    const dim3 grid((unsigned) shape(a, rows, G));
+    const dim3 grid((unsigned) shape(a, rows, G, kConsumers));
     const auto kernel = attn_prompt_kernel_ada<KF, kKeys>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     kernel<<<grid, C::kThreads, C::smem(), st>>>(a, rows, cells, scale_at);

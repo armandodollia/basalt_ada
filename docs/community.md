@@ -1,14 +1,33 @@
 # Community runs
 
-[basaltllm.com/community](https://basaltllm.com/community/) lists benchmark runs submitted by users, all taken with the same preset so the rows compare. Each run is one file, `docs/community/runs/<model>/<id>.json`, and the preset all of them share is `docs/community/preset.json`. When a run lands on `main`, an action copies the files into the table the page reads, so a merged run shows up within minutes.
+[Basalt-Ada's community runs](community/runs/) use the [same preset](community/preset.json).
+Each run is one file under `docs/community/runs/<model>/<id>.json`.
+The [upstream table](https://basaltllm.com/community/) is maintained separately.
 
 ## Add your run
 
-1. Stop any running Basalt server (the GPUs must be free), then run `basalt-bench --community --model PACK` (a Flash-Next, a 27B, a 35B-A3B, Qwen4-35B-A3B, a DeepSeek, a Hy4-flash, an Inkling 2 Mini, an ERNIE-5.5-Flash or a Gemma 4 pack). It starts its own engine (three times, once per measurement), shows the load progress on stderr while each one starts, writes its row to its own file under `docs/community/runs/` and prints it. It uses every visible Blackwell GPU: a second card is the peer, and `CUDA_VISIBLE_DEVICES=0` gives a single-card row. Where the driver enumerates an older card first - a Blackwell card with an `-DPEER_ADA=ON` peer - put the Blackwell card first anyway: `CUDA_VISIBLE_DEVICES=1` for a single-card row, `CUDA_VISIBLE_DEVICES=1,0` with the peer. The first visible card is the main card; the community row records power and sampled clocks for each card the engine identifies, including the peer.
-2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `notes` (up to 200 characters) is optional and added by hand.
-3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file, keeps its `notes` and says so; check the notes still apply. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
+1. Free the GPUs and stop any running Basalt server. Replace `PACK` with the path to your model
+   and `NAME` with your public handle (one word, up to 40 characters). From the repository root, run
+   `basalt-bench --community --model PACK --submitter NAME --community-dir docs/community`.
+   The bench starts its own engine, prints the row and saves it under `docs/community/runs/`.
+   Without `--community-dir`, it looks for the checkout used to build the binary. If that directory
+   is missing, as it often is with a release binary, the bench prints the row without saving it.
+2. Use an `sm_89` main GPU as described in the [requirements](../README.md#requirements).
+   To select a single card, append `--gpu 0` for card 0. For a supported peer setup, list the main
+   card first. For example, append `--gpu 1,0 --gpu-mode peer` for card 1 as the main GPU and
+   card 0 as its peer. Use the device indices visible to CUDA.
+   The optional `-DPEER_AMPERE=ON` build flag enables supported older cards as expert-tier peers only.
+3. Review the generated file. For example, [Mistral 5 Nano runs](community/runs/mistral-5-nano/)
+   use the model name `Mistral-5-Nano`. You may add a `notes` field (up to 200 characters).
+   If you repeat a setup, the bench updates the same file and preserves its notes.
+   To write elsewhere, replace `docs/community` with the directory containing `runs/`.
+4. Run `python3 tools/check_benchmarks.py docs/community` from the repository root.
+   Submit only the generated row in a [community benchmark pull request](../.github/PULL_REQUEST_TEMPLATE.md).
 
-The row records `engine_version` (the Basalt executable version, such as `0.7.0`, alongside the commit hash), `model` (`Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `DeepSeek-V4.1-Flash`, `Hy4-flash`, `Inkling-2-Mini`, `ERNIE-5.5-Flash`, `Gemma-4-26B-A4B`, `Gemma-4-31B` or `Gemma-4-12B`, the name the model's adapter reports for the pack's architecture, not its file name), `quant`, the pack's weight format as the engine reads it - the UD packs, which mix their expert block types, are recorded under the UD tag in their name, e.g. `IQ2_XS` - and `kv`, the KV cache format the run used: the preset passes `--kv int8` to Flash-Next, the 27B, Qwen4-35B-A3B and Inkling 2 Mini and `--kv fp8` to DeepSeek and ERNIE-5.5-Flash, and a model that takes neither runs its own format (Hy4-flash and Gemma 4 run their default, `fp16`). Rows of different models are not comparable.
+The row records the executable version and commit, the model name reported by the engine,
+the weight format (`quant`) and the KV cache format (`kv`). The bench chooses `int8` when the
+model supports it, otherwise the model's community KV format if available, or its default.
+Compare rows for the same model.
 
 You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 
@@ -27,7 +46,7 @@ Optional fields, recorded by `--community` from the same three decode requests (
 - `accept_conv_pct`, `accept_struct_pct`, `accept_prose_pct`: draft tokens the model accepted over draft tokens it offered, in percent, and `draft_len_conv`, `draft_len_struct`, `draft_len_prose`: the mean number of draft tokens offered per decode window. Both are left out for a fixture the model did not draft in.
 - `engine_args`: the arguments the preset passed the engine, without the model path (at most 300 characters).
 
-The bench writes the file in the house format. After a hand edit, run `python3 tools/check_benchmarks.py --fix docs/community`; it rewrites the files in the house format and validates the folder. CI runs the same checker without `--fix` and fails on any other format. A benchmark-only pull request skips the full build.
+After editing the notes, run `python3 tools/check_benchmarks.py --fix docs/community` to format and validate the rows. Check the diff before committing.
 
 One run per setup: the checker refuses two files whose rows have the same submitter (ASCII letters compared without case), model, quant, every GPU (name, VRAM, power limit, in that order), CPU, RAM size and system. A field one of the two rows lacks counts as matching, so rows from before a field existed still match. The KV format is not compared. To change a run, change its file (`--community` overwrites it itself); do not add another.
 

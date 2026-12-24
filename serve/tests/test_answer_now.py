@@ -183,11 +183,18 @@ class AnswerNowServer(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=30) as r:
                     rid = r.headers["X-Request-Id"]
                     self.assertTrue(self.engine.thinking.wait(10))
-                    code, b = self.answer_now({"request_id": rid})
+                    busy, = [s for s in self.request("/slots")[2] if s["is_processing"]]
+                    status = self.request("/status")[2]
+                    frame = self.httpd.router.metrics(self.svc, include_slots=True)
+                    for row in (busy, status, frame["slots"][busy["id"]]):
+                        self.assertEqual((row["request_id"], row["request_state"]), (rid, "thinking"))
+                    code, b = self.answer_now({"request_id": busy["request_id"]})
                     self.assertEqual((code, b["request_id"], b["state"]), (200, rid, "thinking"), b)
                     raw = r.read().decode()
                 self.check_closed(path, True, raw, rid)
                 self.assertTrue(rid.startswith("chatcmpl-" if "chat" in path else "msg_"))
+                self.assertNotIn("request_id", self.request("/status")[2])
+                self.assertFalse(any("request_id" in s for s in self.request("/slots")[2]))
 
     def test_by_the_clients_request_id(self):
         self.engine.thinking.clear()
@@ -274,7 +281,7 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
-        self.engine.info = {"version": "0.4.0"}
+        self.svc.build = {"version": "0.4.0", "commit": "4503d9a78a"}    # the binary's --version, read once at start
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg

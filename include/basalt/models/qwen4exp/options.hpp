@@ -108,6 +108,7 @@ struct Options : CommonOptions {
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
     std::string draft_vocab;      ///< --draft-vocab FILE: the drafters' token list in place of the pack's mtp/draft_vocab
+    std::string tensor_link;   ///< --diag-tensor-link: host or p2p (gpu-mode tensor; empty: p2p when both ways, else host)
     int64_t mtp_window = model::flag_default::mtp_window;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {
@@ -148,8 +149,16 @@ struct Options : CommonOptions {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
+    /// --serve: also checkpoint a long prompt part at multiples of N tokens, its deepest ones (0 = turn boundaries only)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
+    std::string kv_disk;
+    /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
+    std::string loop_path;
+    int64_t loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)
+    float loopcd_omega = 0.0f;             ///< --loopcd-omega F (0.0 = off)
+    std::string loopcd_ref = "first";      ///< --loopcd-ref first|penult
+    float loopcd_outlier_thresh = 8.0f;    ///< --loopcd-outlier-thresh F (0 = off)
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

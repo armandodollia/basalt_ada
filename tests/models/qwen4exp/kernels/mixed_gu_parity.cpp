@@ -153,7 +153,9 @@ void add_err(Err& e, const float* got, const double* ref) {
 // Whether dec_moe (the device-planned tail) is built for this triple (DM_MIX).
 bool dec_moe_expected() {
     return (TG == 22 && TU == 16 && TD == 42) ||
-           ((TG == 13 && TU == 12) || (TG == 12 && TU == 13)) && (TD == 12 || TD == 13);
+           ((TG == 13 && TU == 12) || (TG == 12 && TU == 13)) && (TD == 12 || TD == 13) ||
+           (TG == 18 && TU == 23 && (TD == 18 || TD == 23)) ||
+           (TG == 23 && TU == 12 && TD == 13);
 }
 
 void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
@@ -166,7 +168,8 @@ void gpu_part(const std::vector<Expert>& ex, std::mt19937& rng) {
               k::dec_moe_formats_ok(TG, TD, H, FF, TU) == expect_dm &&
               k::dec_moe_glue_ok(LM) == (TG == 22 && TU == 16) &&
               (TG == 18 || !k::native_expert_supported(TG, TD, H, FF, 18)) &&
-              !k::dec_moe_formats_ok(TG, 20, H, FF, TU),
+              !k::dec_moe_formats_ok(TG, 20, H, FF, TU) &&
+              (H == 2560 || !k::dec_moe_formats_ok(TG, TD, 2560, 640, TU)),
           "mixed gate/up is covered (grouped); dec_moe tail only for its built mixes");
     // the three layouts' blobs, one slot each per expert
     const size_t slot = 3 << 20;

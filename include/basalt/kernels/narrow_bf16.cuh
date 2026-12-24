@@ -130,4 +130,35 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
 #endif
 }
 
+/// a group of 16 E2M1 codes (w.x then w.y, the low nibble first) times its one E4M3 scale byte, as eight bf16x2 (exact).
+/// Where the codes have no conversion instruction: the eight magnitudes times the scale are made once as two tables of
+/// bytes, and byte permutes pick four values at a time.  The bits are e2m1x8_bf16x2_scaled's.
+__device__ __forceinline__ void e2m1x16_bf16x2_scaled(uint2 w, unsigned scale, unsigned (&h)[8]) {
+#if BASALT_CVT_BF16X2_NARROW
+    const unsigned sc = e4m3x2_bf16x2(scale | (scale << 8));
+    e2m1x8_bf16x2_scaled(w.x, sc, *reinterpret_cast<unsigned(*)[4]>(h));
+    e2m1x8_bf16x2_scaled(w.y, sc, *reinterpret_cast<unsigned(*)[4]>(h + 4));
+#else
+    unsigned f;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"((unsigned short) scale));
+    float s;
+    asm("{ .reg .f16 l, u; mov.b32 {l, u}, %1; cvt.f32.f16 %0, l; }" : "=f"(s) : "r"(f));
+    // magnitudes 0, .5 | 1, 1.5 | 2, 3 | 4, 6 as bf16 pairs; a doubling is one exponent step (none of a zero scale)
+    const unsigned one = __float_as_uint(s) >> 16, step = s == 0.0f ? 0u : 0x00800080u;
+    const unsigned t23 = one | (__float_as_uint(s * 1.5f) & 0xffff0000u);
+    const unsigned t01 = (one - (step & 0xffffu)) << 16, t45 = t23 + step, t67 = t45 + step;
+    const unsigned lo0 = __byte_perm(t01, t23, 0x6420), lo1 = __byte_perm(t45, t67, 0x6420);
+    const unsigned hi0 = __byte_perm(t01, t23, 0x7531), hi1 = __byte_perm(t45, t67, 0x7531);
+    const unsigned v[4] = {w.x, w.x >> 16, w.y, w.y >> 16};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {   // four codes: their low bytes, their high bytes with the sign, then interleaved
+        const unsigned m = v[i] & 0x7777u;
+        const unsigned lo = __byte_perm(lo0, lo1, m);
+        const unsigned hi = __byte_perm(hi0, hi1, m) | __byte_perm(0u, 0x80808080u, (v[i] >> 1) & 0x4444u);
+        h[2 * i] = __byte_perm(lo, hi, 0x5140);
+        h[2 * i + 1] = __byte_perm(lo, hi, 0x7362);
+    }
+#endif
+}
+
 }  // namespace basalt::kernels

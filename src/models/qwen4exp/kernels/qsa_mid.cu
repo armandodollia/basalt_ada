@@ -187,10 +187,12 @@ void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, in
 
 }  // namespace
 
-bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
+bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out, int ncols) {
 #if BASALT_CUDA_CC < 90
-    (void) type; (void) w; (void) n_in; (void) n_out;
+    (void) type; (void) w; (void) n_in; (void) n_out; (void) ncols;
     return false;
+#else
+    if (ncols < 1 || ncols > kMaxCols) return false;
 #endif
     if (!(dense_tc_mask() & 8) || !dense_tc_supported(type, n_in, n_out, w) || !dense_tc_type_on(type)) return false;
     const int sb = sb_of(type);
@@ -203,7 +205,7 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,
                     int blocks, void* stream) {
-    if (!qsa_qproj_half_supported(type, w, n_in, n_out) || ncols < 1 || ncols > kMaxCols || (half != 0 && half != 1) ||
+    if (!qsa_qproj_half_supported(type, w, n_in, n_out, ncols) || (half != 0 && half != 1) ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "qsa_qproj_half: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
                            ncols);

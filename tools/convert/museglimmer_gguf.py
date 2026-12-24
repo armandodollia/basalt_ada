@@ -11,7 +11,7 @@ import model_sections as S
 from gguf_reader import GGUFFile
 from model_file import ModelFile, Stream
 
-TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40}
+TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 42}
 DRAFT = {2, 8, 12, 13, 14, 30}
 A = "museglimmer."
 

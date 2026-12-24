@@ -28,23 +28,30 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, uint32_t b
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ uint32_t e2m1_f16_bits(uint32_t q) {
-    const uint32_t s = (q & 8u) << 12;
-    const uint32_t m = q & 7u;
-    const uint32_t mag = (m == 0u) ? 0u : (m == 1u ? 0x3800u : (0x3800u + (m << 9)));
-    return s | mag;
-}
-
-__device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
-    uint32_t d;
-    asm("{ .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cvt.u16.u32 t, r; cvt.rn.f16x2.e4m3x2 %0, t;"
-        " and.b32 %0, %0, 0x7FFF7FFF; mov.b32 z, 0; max.f16x2 %0, %0, z; }" : "=r"(d) : "r"(x));
-    return d;
-}
-
+// Packed half2 multiply.  No FTZ: the operands below can be subnormal.
 __device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
     const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a), *reinterpret_cast<const __half2*>(&b));
     return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// The scale operand of unpack_b0_b1: the UE4M3 value times 128 as two identical FP16 lanes.  The code shifted into a half
+// is value / 256, a normal or a subnormal; 448 * 128 is still a finite half, so the product is exact.
+__device__ __forceinline__ uint32_t ue4m3_x128(uint32_t sb) {
+    uint32_t a = sb & 127u;
+    a = a == 127u ? 0u : a << 7;   // the NaN code as 0
+    return hmul2_u(a | (a << 16), 0x78007800u);   // * 32768
+}
+
+// Four E2M1 nibbles (n0 in bits 0-3 to n3 in bits 12-15) times the sub-block's scale (ue4m3_x128):
+// b0 = half2(n0, n2) * scale, b1 = half2(n1, n3) * scale.  A code's exponent and mantissa at a half's lowest exponent bits
+// are its value / 2^14, zero and the subnormal 0.5 included; * 128 and the scale's own 128 make it whole, and every product
+// is exact.
+__device__ __forceinline__ void unpack_b0_b1(uint16_t raw16, uint32_t scale128, uint32_t& b0, uint32_t& b1) {
+    const uint32_t r = raw16 | ((uint32_t) raw16 << 8);   // n0, n1 in the low half, n2, n3 at the same bits of the high
+    const uint32_t w0 = ((r << 9) & 0x0E000E00u) | ((r << 12) & 0x80008000u);
+    const uint32_t w1 = ((r << 5) & 0x0E000E00u) | ((r << 8) & 0x80008000u);
+    b0 = hmul2_u(hmul2_u(w0, 0x58005800u), scale128);
+    b1 = hmul2_u(hmul2_u(w1, 0x58005800u), scale128);
 }
 
 __device__ __forceinline__ int swa_ada(int rr, int lb) { return rr * kAdaAStride + (lb ^ ((rr & 7) << 4)); }
@@ -319,7 +326,7 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                 bp[r] = blk + 4;
                 const uint32_t sc = *reinterpret_cast<const uint32_t*>(blk);
 #pragma unroll
-                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = ue4m3_f16x2((sc >> (sb * 8)) & 0xFFu);
+                for (int sb = 0; sb < 4; ++sb) s2[r][sb] = ue4m3_x128((sc >> (sb * 8)) & 0xFFu);
             }
 
             auto step = [&](int sb) {
@@ -331,10 +338,8 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const uint16_t raw = *reinterpret_cast<const uint16_t*>(bp[r] + sb * 8 + tig * 2);
-                    const uint32_t w_lo = e2m1_f16_bits(raw & 0xFu) | (e2m1_f16_bits((raw >> 8) & 0xFu) << 16);
-                    const uint32_t w_hi = e2m1_f16_bits((raw >> 4) & 0xFu) | (e2m1_f16_bits((raw >> 12) & 0xFu) << 16);
-                    const uint32_t b0 = hmul2_u(w_lo, s2[r][sb]);
-                    const uint32_t b1 = hmul2_u(w_hi, s2[r][sb]);
+                    uint32_t b0, b1;
+                    unpack_b0_b1(raw, s2[r][sb], b0, b1);
 #pragma unroll
                     for (int mt = 0; mt < 4; ++mt) mma16816(acc[mt][r], af[mt], b0, b1);
                 }
@@ -555,7 +560,8 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     return n;
 }
 void run_experts(const Group& g, int i0, int n, void* stream) {
-    const int64_t kN = g.n_embd > 0 ? g.n_embd : 2560, kFF = g.ff > 0 ? g.ff : 640;
+    const int64_t kN = g.n_embd, kFF = g.ff;
+    if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0];
     int64_t maxr = 0;

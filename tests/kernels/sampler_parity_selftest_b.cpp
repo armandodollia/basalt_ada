@@ -1,8 +1,116 @@
 #include "sampler_parity.hpp"
+#include "basalt/kernels/sampler_compact.hpp"
 
 namespace sampler_parity_test {
 
+// One full verification window with tied scores, varying candidate counts and absolute draw counters.
+static int compact_parity() {
+    using namespace basalt::kernels;
+    constexpr int nv = 262144, rows = 32;
+    constexpr size_t bytes = rows * 3072 * sizeof(float);
+    std::vector<float> logits((size_t) nv * rows, -INFINITY);
+    // The first row has finite mass below the compact prefix. It still counts towards top-p.
+    std::fill_n(logits.begin(), nv, -9.f);
+    for (int t = 0; t < rows; ++t) {
+        const int count = t == 0 ? 1024 : 65 + 3 * t;
+        for (int j = 0; j < count; ++j)
+            logits[(size_t) t * nv + (j * 4099 + t) % nv] = -(j % 8) * 0.125f;
+    }
+    DeviceRows d(logits, rows, {}, 0);
+    void* scratch = nullptr;
+    check(cudaMalloc(&scratch, bytes), "compact scratch");
+    SamplerParams p;
+    p.seed = 654321;
+    p.counter = (1ull << 32) - 3;
+    p.temperature = 0.75f;
+    p.min_keep = 5;
+    auto draw = [&](int n, size_t room) {
+        return try_sample_compact(d.l, n, nv, p, d.o, scratch, room, nullptr);
+    };
+    int bad = 0;
+    auto compare = [&] {
+        const auto want = d.sample(p, nullptr);
+        check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact picks");
+        if (!draw(rows, bytes)) ++bad;
+        std::vector<int> got(rows);
+        check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
+        for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        return got[0];
+    };
+    for (int k : {33, 64, 0}) {
+        p.top_k = k;
+        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
+        p.top_p = k == 0 ? 1.f : 0.8f;
+        compare();
+    }
+    const auto floor = p;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    const auto sel = mirror_sorted(logits.data(), nv, {}, p);
+    for (float min_p : {0.f, .005f, .75f}) {
+        p.min_p = min_p;
+        const int want = mirror_pick_any(sel, nv, p, 0);
+        bad += compare() != want;
+        // The same counter and logits must give the same pick in a solo draw.
+        p.top_k = -1;
+        check(cudaMemset(d.o, 0xfe, sizeof(int)), "clear solo nucleus pick");
+        if (!draw(1, bytes)) ++bad;
+        int solo = -1;
+        check(cudaMemcpy(&solo, d.o, sizeof(solo), cudaMemcpyDeviceToHost), "solo nucleus pick");
+        bad += solo != want;
+        p.top_k = 0;
+    }
+    p = floor;
+    auto expect_retry = [&] {
+        check(cudaMemset(d.o, 0xfe, 2 * sizeof(int)), "clear compact fallback");
+        if (!draw(2, bytes)) ++bad;
+        int got[2];
+        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
+        bad += got[0] != -1 || got[1] != -1;
+    };
+    // Both candidate overflow and an all-masked row must request a retry.
+    std::fill_n(logits.begin(), nv, 0.f);
+    std::fill_n(logits.begin() + nv, nv, -INFINITY);
+    check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "compact fallback rows");
+    for (int k : {0, 64}) {
+        p.top_k = k;
+        expect_retry();
+    }
+    p.top_k = 0;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    p.min_p = 0.f;
+    expect_retry();
+    p = floor;
+    // Exactly on a nucleus boundary, then too much tail mass to certify the prefix.
+    std::fill_n(logits.begin(), nv, -INFINITY);
+    logits[0] = logits[1] = 0.f;
+    std::fill_n(logits.begin() + nv, nv, -9.f);
+    logits[nv] = 0.f;
+    check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "nucleus retry rows");
+    p.top_k = 0;
+    p.top_p = .5f;
+    p.min_p = 0.f;
+    if (draw(2, bytes)) ++bad;  // min_keep > 1
+    p.min_keep = 1;
+    expect_retry();
+    if (draw(rows, 0)) ++bad;
+    uint64_t dummy = 0;
+    p.row_seeds = &dummy;
+    if (draw(rows, bytes)) ++bad;
+    p.row_seeds = nullptr;
+    p.row_counters = &dummy;
+    if (draw(rows, bytes)) ++bad;
+    p.row_counters = nullptr;
+    p.penalty_last_n = 1;
+    if (draw(rows, bytes)) ++bad;
+    check(cudaFree(scratch), "free compact scratch");
+    std::printf("  compact sampler: %d mismatches\n", bad);
+    return bad;
+}
+
 void selftest_b(int& bad) {
+    bad += compact_parity();
     const int NV = 512, NT = 4;
 
     // ---- fixture 13: HISTORY IDS OUTSIDE THE VOCABULARY ARE IGNORED.  The bitmap is sized for n_vocab bits; an id >=
@@ -535,6 +643,77 @@ void selftest_b(int& bad) {
         std::printf("  %-34s %s (%d of %d draws differ)\n", "allow_mask bitmask parity",
                     wrong ? "*** WRONG ***" : "matches", wrong, draws);
         bad += wrong;
+    }
+
+    // ---- the draft pick's two calls where there are no thread-block clusters: each row's softmax probability of its
+    // pick against the host, and the pick through a token map. 300 rows: more than one block of map_ids.
+    {
+        const int V = 1027, R = 300;
+        std::mt19937 rng(14);
+        std::normal_distribution<float> g(0.0f, 3.0f);
+        std::vector<float> l((size_t) V * R), probs((size_t) R);
+        std::vector<int32_t> ids((size_t) R), table((size_t) V), mapped((size_t) R);
+        for (auto& v : l) v = g(rng);
+        for (int i = 0; i < V; ++i) table[(size_t) i] = 5 * i + 3;
+        for (auto& id : ids) id = (int32_t) (rng() % (unsigned) V);
+        float *d_l = nullptr, *d_p = nullptr;
+        int32_t *d_i = nullptr, *d_t = nullptr;
+        check(cudaMalloc(&d_l, l.size() * 4), "malloc logits");
+        check(cudaMalloc(&d_p, probs.size() * 4), "malloc probs");
+        check(cudaMalloc(&d_i, ids.size() * 4), "malloc ids");
+        check(cudaMalloc(&d_t, table.size() * 4), "malloc table");
+        check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_i, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_t, table.data(), table.size() * 4, cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::row_top_prob(d_l, R, V, d_i, d_p, nullptr);
+        basalt::kernels::map_ids(d_i, d_t, R, nullptr);
+        check(cudaMemcpy(probs.data(), d_p, probs.size() * 4, cudaMemcpyDeviceToHost), "back");
+        check(cudaMemcpy(mapped.data(), d_i, mapped.size() * 4, cudaMemcpyDeviceToHost), "back");
+        int wrong = 0;
+        for (int r = 0; r < R; ++r) {
+            const float* row = l.data() + (size_t) r * V;
+            double sum = 0;
+            for (int i = 0; i < V; ++i) sum += std::exp((double) row[i] - (double) row[ids[(size_t) r]]);
+            const double want = 1.0 / sum;
+            if (!(std::fabs(probs[(size_t) r] - want) <= 1e-4 * want) || mapped[(size_t) r] != table[(size_t) ids[(size_t) r]]) ++wrong;
+        }
+        std::printf("  %-34s %s (%d of %d rows differ)\n", "row_top_prob + map_ids",
+                    wrong ? "*** WRONG ***" : "matches", wrong, R);
+        bad += wrong;
+        cudaFree(d_l);
+        cudaFree(d_p);
+        cudaFree(d_i);
+        cudaFree(d_t);
+    }
+
+    // ---- microbench: the probability of 4 picks over a draft vocabulary of 2,048 rows.
+    {
+        const int V = 2048, R = 4, N = 200;
+        std::vector<float> l((size_t) V * R, 0.5f);
+        const std::vector<int32_t> ids((size_t) R, 7);
+        float *d_l = nullptr, *d_p = nullptr;
+        int32_t* d_i = nullptr;
+        cudaEvent_t a, b;
+        check(cudaMalloc(&d_l, l.size() * 4), "malloc logits");
+        check(cudaMalloc(&d_p, (size_t) R * 4), "malloc probs");
+        check(cudaMalloc(&d_i, ids.size() * 4), "malloc ids");
+        check(cudaEventCreate(&a), "event");
+        check(cudaEventCreate(&b), "event");
+        check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "copy");
+        check(cudaMemcpy(d_i, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::row_top_prob(d_l, R, V, d_i, d_p, nullptr);
+        check(cudaEventRecord(a, nullptr), "record");
+        for (int k = 0; k < N; ++k) basalt::kernels::row_top_prob(d_l, R, V, d_i, d_p, nullptr);
+        check(cudaEventRecord(b, nullptr), "record");
+        check(cudaEventSynchronize(b), "sync");
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+        std::printf("  %-34s %.1f us a call (%d x %d)\n", "row_top_prob", ms * 1000.0f / N, R, V);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        cudaFree(d_l);
+        cudaFree(d_p);
+        cudaFree(d_i);
     }
 }
 
