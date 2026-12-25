@@ -17,6 +17,7 @@
 #include <optional>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -36,6 +37,17 @@
 #include "expert_tier_internal.hpp"
 
 namespace basalt::core {
+
+namespace {
+
+/// Whether the tier's reads of `path` go around the OS file cache: FileReads opens it the same way beside the mapping.
+bool reads_bypass_file_cache(const std::string& path) {
+    platform::DirectFile probe;
+    std::string ignored;
+    return probe.open(path, ignored, /*workers=*/1, /*mapped_elsewhere=*/true) && probe.bypasses_cache();
+}
+
+}  // namespace
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
@@ -367,10 +379,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_for(usable, main_homes);
-            const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, plan_extra, true,
-                                      (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
-                hm.available - hm.pinnable);
+            uint64_t cache_keep = core::file_cache_keep(ram_avail, plan_extra, true,
+                                                        (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache);
+            if (s_.prompts_bypass_file_cache && homes_.ram > 0 && reads_bypass_file_cache(s_.path))
+                cache_keep = core::direct_read_keep(cache_keep);
+            const uint64_t keep = core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(main_homes);

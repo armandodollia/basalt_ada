@@ -202,6 +202,13 @@ inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, u
     return keep < short_bytes ? keep : short_bytes;
 }
 
+/// The RAM left beside the reserve when every read of the experts in the file goes around the OS file cache: nothing of
+/// the pack is kept there, so only the rest of the system's files need room.
+inline constexpr uint64_t kDirectReadRamBytes = 1ull << 30;
+
+/// The keep (file_cache_keep) of a tier whose file reads all go around the file cache.
+inline uint64_t direct_read_keep(uint64_t keep) { return keep < kDirectReadRamBytes ? keep : kDirectReadRamBytes; }
+
 /// The part of a file-cache keep (file_cache_keep) a pinned tier leaves free beside it: the page cache can also sit in
 /// the `unpinnable` RAM (available less pinnable, the CMA pageblocks), so only the rest comes out of the pinnable RAM.
 inline uint64_t pinned_cache_keep(uint64_t keep, uint64_t unpinnable) {
