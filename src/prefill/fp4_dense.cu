@@ -19,6 +19,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cublas_v2.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -760,6 +761,7 @@ template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(
 
 #elif BASALT_CUDA_CC >= 89
 #include "fp4_dense_ada.cuh"
+#include "fp4_dense_ada_blas.cuh"
 #endif  // BASALT_CUDA_CC >= 100
 
 }  // namespace
@@ -852,6 +854,7 @@ void product(const void* w, const float* w_scale, int64_t rows, int64_t K, const
     if (add) launch<false, true>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
     else launch<false, false>(p, w, nullptr, rows, K, act, tokens, (cudaStream_t) stream);
 #elif BASALT_CUDA_CC >= 89
+    if (!add && blas_ada(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, (cudaStream_t) stream)) return;
     if (add) launch_ada<false, true>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
     else launch_ada<false, false>(w, nullptr, w_scale, nullptr, rows, K, act, gs, tokens, dst, ld, nullptr, (cudaStream_t) stream);
 #else
@@ -947,6 +950,7 @@ void swiglu_f32(const void* w_gate, const void* w_up, const float* s_gate, const
     p.ld = ld;
     launch<true, false, false, true>(p, w_gate, w_up, rows, K, act, tokens, (cudaStream_t) stream);
 #else
+    if (blas_ada(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, (cudaStream_t) stream)) return;
     launch_ada<true, false, false, true>(w_gate, w_up, s_gate, s_up, rows, K, act, gs, tokens, dst, ld, nullptr,
                                          (cudaStream_t) stream);
 #endif
