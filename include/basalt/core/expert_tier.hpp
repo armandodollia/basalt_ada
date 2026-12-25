@@ -152,6 +152,9 @@ struct ExpertTierSpec {
         std::function<void()> ram_only;                         ///< no expert is left in the file
     } host;
     int ring_pieces = 0;
+    /// The caller's prompts read the experts the file holds around the OS file cache, as the tier's own reads do: the
+    /// tier then leaves that cache kDirectReadRamBytes instead of the floor of a file read through it.
+    bool prompts_bypass_file_cache = false;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
     /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device
@@ -295,6 +298,7 @@ public:
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
+    bool on_file() const { return homes_.file > 0; }   ///< some experts are read from the pack file
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 

@@ -32,6 +32,7 @@ constexpr int kShareRows = 2048;                   // rows a layer of a short re
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+constexpr int kLendTierTokens = 4096;              // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
@@ -209,6 +210,13 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
     if (total_tokens > 0) return std::max(total_tokens, n_tokens);
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
 }
+
+/// The longest prompt that reads in short chunks beside the VRAM tier's copies. With experts in the file each chunk reads most
+/// of them from the disk again, so a prompt past one short chunk takes a larger one instead.
+inline int short_prompt_limit(bool experts_on_file) { return experts_on_file ? kShortChunk : kShortPrompt; }
+
+/// The least prompt that borrows the VRAM tier's memory for a larger chunk.
+inline int lend_tier_from(bool experts_on_file) { return experts_on_file ? kShortChunk + 1 : kLendTierTokens; }
 
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
 struct StqPeerItem {
