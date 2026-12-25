@@ -36,11 +36,20 @@ const Kernel& nvfp4_wide(int nt) {
 // keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
 // Short windows through 8 columns split the line across two 64-row blocks.
 const Kernel& nvfp4_swiglu_wide(int nt) {
+#if BASALT_CUDA_CC < 90
+    // Without tensor copies the up rows cross in shared memory (xchg), and a 128-row pair then needs 104 KiB of the
+    // 99 a block may have: every width runs 64-row blocks.
+    static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1>(),
+                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1>(),
+                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2>(),
+                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2>();
+#else
     constexpr int pair_tiles = 4, pair_stages = 2;
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, kTM>(),
                         k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, kTM>(),
                         k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, kTM>(),
                         k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, kTM>();
+#endif
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 

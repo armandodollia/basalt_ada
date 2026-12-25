@@ -20,6 +20,9 @@ const Kernel& nvfp4_swiglu_wide(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
+    // the stages plus a SwiGLU pair's xchg; past the device's limit the kernel fails at its first call, not here
+    static_assert(TM || C::kSmem + (NM == 2 ? RS * kRows * (int) sizeof(float) : 0) <= 99 * 1024,
+                  "window gemm: a block's shared memory is past the 99 KiB a card before sm_90 allows");
     Kernel k;
     if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
     else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
