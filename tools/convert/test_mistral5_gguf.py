@@ -1,5 +1,7 @@
 """NemoChonk GGUF conventions and mixed gateless expert layout."""
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -10,8 +12,11 @@ import numpy as np
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import mistral5_gguf as G
 import checkpoint_mistral5 as M
+from checkpoint_experts import mxfp4_rows
 from gguf_reader import GGML_TYPES, TensorInfo
 from gguf_writer import GGUFWriter
+from model_file import ModelFile
+import test_checkpoint_mistral5 as T
 
 
 class MistralGGUFTest(unittest.TestCase):
@@ -69,6 +74,107 @@ class MistralGGUFTest(unittest.TestCase):
             self.assertIn(b"1 17 17 94208 37888", plan.layout_text())
             with self.assertRaises(M.S.ConvertError):
                 src.need("blk.0.ffn_up_exps.weight", [2, 256, 512])
+
+    @T.needs_regex
+    def test_converts_a_gguf(self):
+        prm = T.params() | {"hybrid_layer_pattern": "ME*EM-"}   # a GGUF block is a mixer and the MLP after it
+        g = M.Geometry(prm)
+        src = G.Source.__new__(G.Source)
+        src.block, asked = [0, 0, 1, 1, 2, 2], {}
+
+        def need(name, shape):
+            asked[name] = shape
+            return "", 0, TensorInfo(name, list(reversed(shape)), 0, GGML_TYPES[0], 0)
+        src.need = need
+        G.Plan(T.Recorder(prm), g, True, src)
+        rng = np.random.default_rng(3)
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            hf, gguf, out = d / "hf", d / "mini.gguf", d / "mini.basalt"
+            T.make_release(hf, rng, prm)
+            ck = M.Checkpoint(hf)
+            names = {"mtp": [n for n in ck.t if n.startswith("mtp_")], "vision": [n for n in ck.t if not n.startswith(("mtp_", "layers."))]}
+            for part, ns in names.items():
+                T.write_safetensors(hf / f"{part}.safetensors", {
+                    n: (ck.t[n][2], np.frombuffer(ck.raw(n), {"BF16": "<u2", "F32": "<f4", "U8": "u1"}[ck.t[n][2]])
+                        .reshape(ck.t[n][3])) for n in ns})
+            w = GGUFWriter()
+            w.add("general.architecture", "nemochonk")
+            for key, value in {
+                "block_count": 3, "embedding_length": g.n_embd, "expert_count": g.n_expert, "expert_used_count": g.top_k,
+                "moe_latent_size": g.latent, "attention.head_count": g.n_head, "attention.head_count_kv": [0, 1, 0],
+                "expert_feed_forward_length": [g.ff_exp, g.ff_exp, 0], "feed_forward_length": [0, 0, g.ff],
+                "ssm.group_count": g.gdp_heads, "ssm.conv_kernel": g.gdp_conv, "hyper_connection.count": 3,
+                "router_bias_space": "score",
+            }.items():
+                w.add("nemochonk." + key, value, "array:u32" if isinstance(value, list) else "u32" if isinstance(value, int) else None)
+            w.add("tokenizer.ggml.tokens", M.model_kv(ck, g, "mini", True)["tokenizer.ggml.tokens"], "array:string")
+            src_x = {}
+            for name, shape in asked.items():
+                if "_mix" in name:
+                    x = 0.95 * np.eye(3)
+                elif "hc_" in name:
+                    x = np.full(shape, 0.5)
+                else:
+                    x = rng.normal(0, 0.02, size=shape)
+                    x = -np.abs(x) - 1 if "ssm_a.w" in name else x
+                src_x[name] = x.astype("<f4")
+                w.add_raw(name, list(reversed(shape)), "F32", src_x[name].tobytes())
+            experts = {}
+            for b in (0, 1):
+                for role, rows, cols in (("up", g.ff_exp, g.latent), ("down", g.latent, g.ff_exp)):
+                    data = rng.integers(0, 100, g.n_expert * rows * G.R.row_bytes("MXFP4", cols), dtype=np.uint8)
+                    experts[b, role] = data.reshape(g.n_expert, -1)
+                    w.add_raw(f"blk.{b}.ffn_{role}_exps.weight", [cols, rows, g.n_expert], "MXFP4", data.tobytes())
+            w.write(gguf)
+            r = subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--gguf", str(gguf), "--hf-dir",
+                                str(hf), "--out", str(out), "--workers", "2"], capture_output=True, text=True, check=False, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            pack = ModelFile(str(out))
+            want = b"".join(np.concatenate((experts[b, "up"], experts[b, "down"]), axis=1).tobytes() for b in (0, 1))
+            for e in range(g.n_expert):
+                for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                    n = f"mtp_layers.0.experts.{e}.{role}.weight"
+                    want += mxfp4_rows(np.frombuffer(ck.raw(n), np.uint8).reshape(rows, cols // 2),
+                                       np.frombuffer(ck.raw(n + "_scale"), np.uint8).reshape(rows, cols // 32)).tobytes()
+            self.assertEqual(pack.read("experts"), want)
+            blob = len(want) // (3 * g.n_expert)
+            self.assertEqual(pack.read("experts.layout").decode().splitlines()[1:],
+                             [f"{i} 39 39 {i * g.n_expert * blob} {blob}" for i in range(3)])
+            meta = json.loads(pack.read("meta"))
+            data = pack.read("gguf")
+
+            def stored(name):
+                t = meta["tensors"][name]
+                return data[t["offset"]:t["offset"] + t["bytes"]]
+
+            def heads_first(name):   # the GGUF has a head's rows per update, the pack an update's rows per head
+                x = src_x[f"blk.0.{name}.weight"]
+                n = len(x) // (g.gdp_heads * g.gdp_n)
+                return np.concatenate([x[(s * g.gdp_heads + h) * n:][:n] for h in range(g.gdp_heads) for s in range(g.gdp_n)])
+            q, k, v, gate = src_x["blk.0.attn_q.weight"], heads_first("attn_k"), heads_first("attn_v"), src_x["blk.0.attn_gate.weight"]
+            self.assertEqual(stored("blk.0.gdp_in"), M.mxfp8_scaled(np.concatenate((q, k, v, gate)), None))
+            self.assertEqual(stored("blk.0.gdp_a_log"), np.log(-src_x["blk.0.ssm_a.weight"]).astype("<f4").tobytes())
+            mix = [n for n in meta["tensors"] if n.startswith("blk.") and n.endswith("retain")]
+            logits = np.frombuffer(stored(mix[0]), "<f4")
+            np.testing.assert_allclose(logits, 0, atol=1e-5)   # 0.95 kept of at most 0.1 forgotten: the middle
+            reads = [n for n in meta["tensors"] if n.startswith("blk.") and n.endswith("_write")]
+            np.testing.assert_allclose(np.frombuffer(stored(reads[0]), "<f4"), np.log(0.25 / 0.75), rtol=1e-5)
+            self.assertIn("gguf", meta["checkpoint"])
+            self.assertEqual([s["path"] for s in meta["sources"]], ["mtp.safetensors", "vision.safetensors", "mini.gguf"])
+
+    def test_components(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "params.json").write_text("{}")
+            (d / "tekken.json").write_text("{}")
+            parts = [d / "mtp.safetensors", d / "vision.safetensors"]
+            T.write_safetensors(parts[0], {"a": ("U8", np.zeros(4, np.uint8))})
+            with self.assertRaisesRegex(M.S.ConvertError, "missing component"):
+                M.Checkpoint(d, parts)
+            T.write_safetensors(parts[1], {"a": ("U8", np.zeros(4, np.uint8))})
+            with self.assertRaisesRegex(M.S.ConvertError, "duplicate tensor a"):
+                M.Checkpoint(d, parts)
 
     def test_split_source(self):
         g = SimpleNamespace(pattern="ME", n_embd=256, n_expert=2, top_k=1, latent=256, n_head=1,

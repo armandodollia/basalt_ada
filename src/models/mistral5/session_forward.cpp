@@ -9,6 +9,7 @@
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/route_lossy.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -47,20 +48,21 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead, bool decode) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
+    const DropTail filter(drop_tail_, decode && ex->tier()->route_lossy());
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead);
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, drop_tail_);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
@@ -76,8 +78,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true, -1, vhead);
+                    record(gr, stream_, [&] {
+                        embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                        body(w_, rows, head, keys, true, -1, vhead);
+                    });
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }
@@ -304,13 +308,13 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
     moe_finish(w, mw, rows, ring, out);
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool choose) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        if (!choose) prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
         decode_own(w, mw, rows, ids);
@@ -327,6 +331,23 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+}
+
+// --route-tail-skip (lossy) over a decode window's routes, each session's window on its own, as it would be solo: the rule looks at
+// every entry of a window that names an expert. A window of more than kRows rows is filtered kRows rows at a time.
+void Session::drop_tail(int layer, int32_t* ids, float* weights, int rows) {
+    const core::ExpertTier* tier = m_.experts()->tier();
+    const bk::ResidentTabs held = tier->held_tabs(layer);
+    const int k = g_.n_used;
+    const auto drop = [&](int row0, int n) {
+        for (int r = row0; r < row0 + n; r += kRows)
+            bk::route_tail_skip(ids + (size_t) r * k, weights + (size_t) r * k, held, std::min(kRows, row0 + n - r) * k, k,
+                                tier->route_tail_skip(), g_.n_expert, tier->route_counts(), stream_, bk::kRouteTailSkipWide);
+    };
+    if (segs_.empty()) drop(0, rows);
+    else
+        for (const Seg& sg : segs_)
+            if (!sg.prompt) drop(sg.row0, sg.rows);
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -352,6 +373,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, ids, w.rw, stream_);
         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     }
+    if (drop_tail_ && ring) drop_tail(mw.layer, ids, w.rw, rows);
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
     else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
@@ -362,12 +384,11 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 }
 
 void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
-                     const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const int pairs = rows * g.n_used;
-    bk::native_quantize_q8_1(lat, w.exq, g.n_latent, rows, st);
     bk::moe_plan(ids, rows, g.n_used, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
     bk::native_expert_grouped(layer.layout, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g.n_expert),
-                              pairs, w.exq, w.ex_scr, out, st);
+                              pairs, xq_lat, w.ex_scr, out, st);
 }
 
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
@@ -409,7 +430,7 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead, int half) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -463,7 +484,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
-        if (b.moe.layer >= 0) {
+        if (half == 1) {   // the streams stay as they are: the second half reads the mixer's rows from them
+            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {}, 1);
+            moe_start(w, b.moe, w.xr, rows, true, /*choose=*/true);
+            return;
+        }
+        if (half == 2) {
+            moe_finish(w, b.moe, rows, true, w.routed);   // before the mixer, whose scratch can cover the latent's
+            step(attn, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {
                 const bool route_first = !m_.experts()->all_on_card();
@@ -476,14 +505,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
-                std::swap(stream_, side_);
                 {
+                    const StreamSwap side(stream_, side_);
                     const bk::PdlScope pdl(true, true);
                     if (route_first) decode_own(w, b.moe, rows, ids);
                     else moe_start(w, b.moe, w.xr, rows, true);
                     if (overlap) finish();
                 }
-                std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer

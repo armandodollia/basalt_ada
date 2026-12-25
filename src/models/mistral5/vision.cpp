@@ -88,36 +88,48 @@ ImagePlan plan_image(int w, int h, int image_size) {
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar) {
     const int W = p.w(), H = p.h(), sw = src.w, sh = src.h;
     planar.assign((size_t) 3 * W * H, 0.f);
-    std::vector<float> rows((size_t) sh * W * 3);   // the picture resized across, every source row
+    const auto put = [&](int y, int x, int c, float v) {
+        float n = v / 255.f;
+        n -= kMean[c];
+        n /= kStd[c];
+        planar[((size_t) c * H + y) * W + x] = n;
+    };
     if (W == sw && H == sh) {   // cv2 copies a picture already at its size
-        for (size_t i = 0; i < rows.size(); ++i) rows[i] = (float) src.rgb[i];
-    } else {
-        const Taps tx = taps(sw, W);
-        for (int y = 0; y < sh; ++y)
+        for (int y = 0; y < H; ++y)
             for (int x = 0; x < W; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    const size_t b = (size_t) x * 4;
-                    float v = 0.f;
-                    for (int k = 0; k < 4; ++k) v += (float) src.rgb[((size_t) y * sw + tx.at[b + k]) * 3 + c] * tx.w[b + k];
-                    rows[((size_t) y * W + x) * 3 + c] = v;
-                }
+                for (int c = 0; c < 3; ++c) put(y, x, c, (float) src.rgb[((size_t) y * W + x) * 3 + c]);
+        return;
     }
-    const Taps ty = taps(sh, H);
-    for (int y = 0; y < H; ++y)
+    // cv2 resizes both ways once either side changes. Only the source rows an output row reads are resized across: a very
+    // tall picture has millions of others. An output row reads up to four source rows in a run, so four slots hold them.
+    const Taps tx = taps(sw, W), ty = taps(sh, H);
+    const size_t stride = (size_t) W * 3;
+    std::vector<float> slots(4 * stride);
+    int held[4] = {-1, -1, -1, -1};
+    const auto across = [&](int y) {
+        float* row = slots.data() + (size_t) (y % 4) * stride;
+        if (held[y % 4] == y) return (const float*) row;
+        held[y % 4] = y;
+        for (int x = 0; x < W; ++x)
+            for (int c = 0; c < 3; ++c) {
+                const size_t b = (size_t) x * 4;
+                float v = 0.f;
+                for (int k = 0; k < 4; ++k) v += (float) src.rgb[((size_t) y * sw + tx.at[b + k]) * 3 + c] * tx.w[b + k];
+                row[(size_t) x * 3 + c] = v;
+            }
+        return (const float*) row;
+    };
+    for (int y = 0; y < H; ++y) {
+        const size_t b = (size_t) y * 4;
+        const float* rows[4];
+        for (int k = 0; k < 4; ++k) rows[k] = across(ty.at[b + k]);
         for (int x = 0; x < W; ++x)
             for (int c = 0; c < 3; ++c) {
                 float v = 0.f;
-                if (H == sh && W == sw) {
-                    v = rows[((size_t) y * W + x) * 3 + c];
-                } else {   // cv2 resizes both ways once either side changes
-                    const size_t b = (size_t) y * 4;
-                    for (int k = 0; k < 4; ++k) v += rows[((size_t) ty.at[b + k] * W + x) * 3 + c] * ty.w[b + k];
-                }
-                float n = v / 255.f;
-                n -= kMean[c];
-                n /= kStd[c];
-                planar[((size_t) c * H + y) * W + x] = n;
+                for (int k = 0; k < 4; ++k) v += rows[k][(size_t) x * 3 + c] * ty.w[b + k];
+                put(y, x, c, v);
             }
+    }
 }
 
 // ---- the encoder
@@ -165,7 +177,7 @@ struct ImageEncoder::Impl {
         r.h = (uint16_t*) take((uint64_t) n * W * 2);
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
-        r.v = (uint16_t*) take((uint64_t) n * W * 2);
+        r.v = (uint16_t*) take(std::max<uint64_t>((uint64_t) n * W, (uint64_t) (n / 4) * E) * 2);   // and the adapter's rows, E wide
         r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
@@ -361,9 +373,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
+                                        accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                           "an encoder product", err);
+        return ok;
     };
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done

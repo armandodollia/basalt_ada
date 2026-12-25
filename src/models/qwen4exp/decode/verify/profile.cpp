@@ -45,28 +45,32 @@ std::string Verifier::profile_report() {
     out += b;
     ms_launch = 0;
     DecodeGaps& dg = decode_gaps();
-    if (dg.n_v2d > 0 && dg.n_d2v > 0) {
-        std::snprintf(b, sizeof b, " | GPU idle verify->draft %.3f, draft GPU %.3f, idle draft->verify %.3f ms",
-                      dg.v2d / 1e6 / (double) dg.n_v2d, dg.draft_gpu / 1e6 / (double) dg.n_v2d,
-                      dg.d2v / 1e6 / (double) dg.n_d2v);
-        out += b;
-    }
-    if (dg.host_on) {
-        const auto& hn = DecodeHostTiming::names;
-        out += " | host ms/window:";
-        for (int i = 0; i < 31; ++i) {
-            if (!hn[i][0]) continue;
-            std::snprintf(b, sizeof b, " %s %.3f", hn[i], dg.hms[i] / (double) prof_windows_);
+    {
+        std::lock_guard<std::mutex> lk(dg.mu);
+        if (dg.n_v2d > 0 && dg.n_d2v > 0) {
+            std::snprintf(b, sizeof b, " | GPU idle verify->draft %.3f, draft GPU %.3f, idle draft->verify %.3f ms",
+                          dg.v2d / 1e6 / (double) dg.n_v2d, dg.draft_gpu / 1e6 / (double) dg.n_v2d,
+                          dg.d2v / 1e6 / (double) dg.n_d2v);
             out += b;
-            dg.hms[i] = 0;
         }
-        const double gs = prof_graph0_ / 1e6 / (double) prof_windows_;
-        std::snprintf(b, sizeof b, " | graph start->layer0 %.3f ms", gs);
-        out += b;
-        prof_graph0_ = 0;
+        if (dg.host_on) {
+            const auto& hn = DecodeHostTiming::names;
+            out += " | host ms/window:";
+            for (int i = 0; i < 31; ++i) {
+                if (!hn[i][0]) continue;
+                std::snprintf(b, sizeof b, " %s %.3f", hn[i], dg.hms[i] / (double) prof_windows_);
+                out += b;
+                dg.hms[i] = 0;
+            }
+            const double gs = prof_graph0_ / 1e6 / (double) prof_windows_;
+            std::snprintf(b, sizeof b, " | graph start->layer0 %.3f ms", gs);
+            out += b;
+            prof_graph0_ = 0;
+        }
+        dg.v2d = dg.d2v = dg.draft_gpu = 0;
+        dg.n_v2d = dg.n_d2v = 0;
+        dg.hlast = {};
     }
-    dg.v2d = dg.d2v = dg.draft_gpu = 0;
-    dg.n_v2d = dg.n_d2v = 0;
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;
@@ -279,16 +283,23 @@ void Verifier::collect_profile() {
     prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     prof_graph0_ += gap(at(0, 0), at(L, 2));
     DecodeGaps& dg = decode_gaps();
-    if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
-        dg.d2v += (double) (at(0, 0) - dg.draft_end);
-        ++dg.n_d2v;
-        dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;          // the commit's GPU span
-        dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;      // the commit still running after the draft
-        dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+    {
+        std::lock_guard<std::mutex> lk(dg.mu);
+        const bool fresh_commit = dg.verify_prev_end != 0 && at(L, 3) >= dg.verify_prev_end && at(L, 4) >= at(L, 3);
+        if (fresh_commit) {
+            dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;             // the commit's GPU span
+            dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+        }
+        if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
+            dg.d2v += (double) (at(0, 0) - dg.draft_end);
+            ++dg.n_d2v;
+            if (fresh_commit && at(L, 4) > dg.draft_end)
+                dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;     // the commit still running after the draft
+        }
+        dg.verify_prev_end = at(L, 1);
+        dg.draft_end = 0;
+        dg.verify_end = at(L, 1);
     }
-    dg.verify_prev_end = at(L, 1);
-    dg.draft_end = 0;
-    dg.verify_end = at(L, 1);
     ++prof_windows_;
 }
 

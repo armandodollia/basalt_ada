@@ -90,8 +90,8 @@ def bf16(x: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16).astype("<u2")
 
 
-def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
-    prm = params()
+def make_release(root: pathlib.Path, rng: np.random.Generator, prm: dict | None = None) -> None:
+    prm = prm or params()
     g = M.Geometry(prm)
     rec = Recorder(prm)
     M.Plan(rec, g, True)
@@ -126,6 +126,31 @@ def convert(root: pathlib.Path, out: pathlib.Path, *extra: str):
 def verify(pack: pathlib.Path, root: pathlib.Path):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--verify", str(pack), "--checkpoint", str(root), "--workers", "2"],
                           capture_output=True, text=True, check=False, timeout=60)
+
+
+class TestCheckpointChecks(unittest.TestCase):
+    def test_a_record_shorter_than_its_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            (root / "params.json").write_text(json.dumps(params()))
+            (root / "tekken.json").write_text("{}")
+            file = root / "consolidated-00001-of-00001.safetensors"
+            write_safetensors(file, {"a": ("BF16", np.zeros((2, 4), "<u2")), "b": ("BF16", np.zeros((2, 4), "<u2"))})
+            M.Checkpoint(root)
+            raw = file.read_bytes()
+            n = struct.unpack("<Q", raw[:8])[0]
+            head = json.loads(raw[8:8 + n])
+            head["a"]["shape"] = [2, 5]   # its last value would come from b
+            hb = json.dumps(head).encode()
+            file.write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
+            with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
+                M.Checkpoint(root)
+
+    def test_at_most_one_mtp_layer_is_converted(self):
+        with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
+            M.Geometry(params() | {"mtp": {"n_layers": 2, "depth": 3}})
+        for mtp in (None, {"n_layers": 0, "depth": 3}):
+            self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
 
 
 @needs_regex

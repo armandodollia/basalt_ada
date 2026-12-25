@@ -133,6 +133,7 @@ void test_idx_scores_parity(cudaStream_t st) {
     const auto h_qf = host(d_qf, (size_t) kH * kIdxDim);
     const auto h_qw = host(d_qw, (size_t) kH);
     double max_abs = 0.0, max_rel = 0.0;
+    bool finite = true;
     for (int64_t k = 0; k <= qpos[0]; ++k) {
         const uint8_t* row = h_idx.data() + (size_t) k * kIdxRowBytes;
         float ks = 0.f;
@@ -147,9 +148,10 @@ void test_idx_scores_parity(cudaStream_t st) {
         const double err = std::fabs((double) h_wide[(size_t) k] - ref);
         max_abs = std::max(max_abs, err);
         max_rel = std::max(max_rel, err / (std::fabs(ref) + 1e-3));
+        finite &= std::isfinite(err);   // std::max drops a NaN
     }
     std::printf("idx_scores fp64 parity: max_abs=%.3e max_rel=%.3e\n", max_abs, max_rel);
-    expect(max_rel < 1e-4, "idx_scores vs fp64 reference");
+    expect(finite && max_rel < 1e-4, "idx_scores vs fp64 reference");
 
     for (void* p : {(void*) cache.idx, (void*) strided.idx, (void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_kpos,
                     (void*) d_q, (void*) d_qf, (void*) d_qw, (void*) d_qpos, (void*) d_sc_wide, (void*) d_sc_dec})

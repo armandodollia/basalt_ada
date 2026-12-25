@@ -40,6 +40,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
+        w.d.prompt_rows = true;
         w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
@@ -559,6 +560,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    if (!batch_on()) {
+        if (const std::string pr = slot_session(b).take_profile_report(); !pr.empty())
+            basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+    }
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;
     if (!sl.cached) drop_slot(b);

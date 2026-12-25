@@ -441,6 +441,11 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// One expert's format: a layer whose experts have types of their own has one per expert.
+    const kernels::cpu::NativeFmt& fmt(int layer, int e) const {
+        return fmt_at_.empty() || !has_per_expert(layer) ? fmt_[(size_t) layer]
+                                                         : fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }

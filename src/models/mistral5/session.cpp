@@ -15,6 +15,7 @@
 #include "models/mistral5/prompt_iq.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -88,7 +89,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
     w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
-    const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
+    const int64_t wide = g.widest_product();
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
@@ -479,8 +480,17 @@ int64_t Session::keys_of(int64_t last) const {
 
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
+// Once the state moves on the session is stale until all of it has: settling the same rows again would apply them twice.
 bool Session::settle(int64_t pos, std::string& err) {
-    if (m_.tp2()) return settle_tp2(pos, err);
+    try {
+        return m_.tp2() ? settle_tp2(pos, err) : settle_one(pos, err);
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+bool Session::settle_one(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
@@ -502,6 +512,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
+    const bool was_stale = std::exchange(stale_, true);
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
@@ -540,6 +551,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     win_pos_ = pos;
     win_rows_ = 0;
     win_inplace_ = false;
+    stale_ = was_stale;
     return true;
 }
 

@@ -391,7 +391,11 @@ private:
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;
-    void report_request(const DoneCounts& dc) override { report_expert_counts(dc); }
+    void report_request(const DoneCounts& dc) override {
+        report_expert_counts(dc);
+        if (const std::string pr = rt_.session().take_profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+    }
     void progress_line(const char* tag, int64_t at_pos);
 
     basalt::core::DecodeHostTiming host_timing_{};

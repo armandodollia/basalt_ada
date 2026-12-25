@@ -51,6 +51,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+  With `--route-tail-skip` this does not hold: what a decode window drops depends on all its rows, drafted ones included
+  ([below](#route-tail-skip)).
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
@@ -83,6 +85,62 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+## Tight staging
+
+With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
+in chunks where a smaller staging fits (and the pack has MXFP4 experts or there is a second card); the default reads it in
+16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
+says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
+suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop:
+
+| | default | `--prompt-tight-staging` |
+|---|---:|---:|
+| Mean KLD | 0.00483 ± 0.00040 | 0.00612 ± 0.00062 |
+| Top-1 agreement | 97.84 ± 0.15 % | 97.55 ± 0.19 % |
+| PPL ratio | 1.0044 ± 0.0006 | 1.0062 ± 0.0007 |
+
+Paired, with the flag against without: mean KLD +0.00129 ± 0.00027, top-1 −0.29 ± 0.08 points.
+
+## Route tail skip
+
+`--route-tail-skip [R]` (**changes output**, off by default, one card) drops an expert no GPU holds when no row of a decode
+window ranks it among its top R ([what it does](quality.md#lossy-routing-flags)). On the same reference, assistant rows, the two
+change columns paired with the flag off on the same rows (the off row is this comparison's own run):
+
+| R | KLD mean | Top-1 | PPL ratio | KLD increase | Top-1 change, points | Entries dropped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| off | 0.00605 ± 0.00016 | 97.32% | 1.0053 | | | 0 |
+| 9 | 0.00658 ± 0.00017 | 97.19% | 1.0058 | +0.00055 ± 0.00004 | -0.13 ± 0.02 | 1.2% |
+| 8 | 0.00748 ± 0.00019 | 97.04% | 1.0069 | +0.00142 ± 0.00005 | -0.28 ± 0.02 | 2.6% |
+| 6 | 0.01071 ± 0.00028 | 96.49% | 1.0105 | +0.00465 ± 0.00016 | -0.83 ± 0.03 | 5.6% |
+| 4 | 0.01793 ± 0.00051 | 95.57% | 1.0196 | +0.01187 ± 0.00042 | -1.75 ± 0.05 | 9.1% |
+| 2 | 0.03959 ± 0.00124 | 93.67% | 1.0431 | +0.03354 ± 0.00121 | -3.65 ± 0.09 | 13.8% |
+
+What is dropped depends on which experts the card holds and on how wide the windows are, so on the drafter and the context
+length, not only on R. The suite scores without a drafter; serving runs with one, at R = 4, dropped 13.4% to 14.1% of all
+entries against 9.1% here, so the cost there can be higher than this table's. The R = 9 row, the flag alone, is a later run
+against its own flag-off arm (mean KLD 0.00603).
+
+A card that holds fewer experts drops far more at the same R, and loses far more for it. On an 8 GB card, which holds 18 of
+512 experts a layer (the table's card held 189), a slice of 21 conversations (26,133 rows) scored mean KLD 0.0054 with the
+flag off, 0.0103 at R = 8, 0.024 at R = 6 and 0.057 at R = 4, dropping 8%, 18% and 30% of all entries, for a decode gain of
+1.06x, 1.17x and 1.24x. That build also had a change to prompt reads that is not in this version; reads are never filtered.
+The table's card held to 173 a layer (`--expert-cache 5017`) loses a little more at each R: against 0.0060 off, mean KLD 0.0077,
+0.0112 and 0.0194 at R = 8, 6 and 4, top-1 -0.32, -0.90 and -1.91 points, dropping 2.9%, 6.3% and 10.0%.
+
+Decode against the flag off (`basalt-bench -t conv,struct,prose -r 2 --seed 1`, which drafts; 191 of 512 experts a layer on the
+card; each setting run twice in mirrored order):
+
+| R | conv | struct | prose | Entries dropped |
+| --- | ---: | ---: | ---: | ---: |
+| 9 | 1.04x | 0.99x | 1.01x | 1.1% |
+| 8 | 1.08x | 1.01x | 1.03x | 2.6% |
+| 6 | 1.16x | 1.02x | 1.09x | 6.0% |
+| 4 | 1.27x | 1.05x | 1.14x | 11.0% |
+| 2 | 1.30x | 1.11x | 1.17x | 18.5% |
+
+R = 9, the flag alone, gains nothing to speak of. Prompt reads are unchanged (timed at R = 4).
 
 ## Tensor mode
 

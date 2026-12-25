@@ -61,6 +61,7 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// `y` may be null to skip writing FP32 outputs when only `yq` is consumed.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
+/// An entry of weight 0 (dropped by basalt::kernels::route_tail_skip) adds nothing, whatever its row holds.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
 /// Masked weighted latent sum: out[r] = sum_{j: ids_peer[r * k + j] >= 0} w[r][j] * e[r * k + j].
@@ -433,7 +434,7 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
                             const basalt::kernels::TpSync& sync, void* stream);
 
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
-/// sharded head counts).
+/// sharded head counts). Before sm_90 it is `gdp_scan_prompt`.
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, void* stream);
 
@@ -464,8 +465,8 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 
 /// Chunk-16 BF16 tensor-core WY DeltaProduct prompt scan: chunked WY reformulation of the N-step Householder
 /// recurrence (~3e-3 relative state error vs FP64) using caller-owned device scratch (`scratch`, `scratch_bytes`) in
-/// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, or `scratch`
-/// is null / too small.
+/// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, `scratch` is
+/// null / too small, or the build is for a card before sm_90.
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);

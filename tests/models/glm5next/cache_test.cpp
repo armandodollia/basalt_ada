@@ -46,7 +46,7 @@ int main() {
     const std::string path = fixture();
     if (path.empty()) {
         std::printf("SKIP: no tiny pack\n");
-        return 0;
+        return 77;
     }
     Pack p;
     std::string err;

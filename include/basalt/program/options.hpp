@@ -58,6 +58,7 @@ struct CommonOptions {
         return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;

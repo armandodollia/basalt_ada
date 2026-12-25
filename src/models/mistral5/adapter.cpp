@@ -1,9 +1,11 @@
 // Mistral 5 adapter: registers the architecture, validates and describes the file from its `mistral5.*` metadata, and
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
 #include "basalt/program/options.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
@@ -14,6 +16,15 @@
 
 namespace basalt::models::mistral5 {
 namespace {
+// The pack's routed experts per token (0 when its header cannot be read).
+int routed_per_token(const std::string& path) {
+    core::ModelFile file;
+    std::string err;
+    if (path.empty() || !file.open(path, err, true) || !file.load_meta(err)) return 0;
+    const core::Json* kv = file.meta().get("gguf_kv");
+    const core::Json* used = kv ? kv->get(std::string(kArch) + ".expert_used_count") : nullptr;
+    return used && used->is_number() ? (int) used->num() : 0;
+}
 
 // The release's Tekken expression: the cased letter runs without contractions, the digits in groups of three from the
 // run's end (program/tokenizer/pretok_cased.hpp).
@@ -35,6 +46,7 @@ public:
         if (key != "mistral5-72x512") return {};
         return {key + ".prof"};
     }
+    bool block_count_has_nextn() const override { return false; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
@@ -73,9 +85,12 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // multi-card implementation and testing is left for future work
+    bool route_tail_skip_multi_card() const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
+    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --prompt-tight-staging: see
+    // PromptPath::begin
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
@@ -85,12 +100,21 @@ public:
             tensor_link_mode() = value.text;
             return true;
         }
+        if (row.id == model::Flag::prompt_tight_staging) {
+            prompt_tight_staging() = true;
+            return true;
+        }
         return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
+        if (prompt_tight_staging())
+            o.lossy.push_back({"--prompt-tight-staging", "--prompt-tight-staging reads long prompts in chunks where the default uses decode windows"});
+        // --route-tail-skip R: 1 to k-1 of the k experts a token routes to; the model checks R against the pack's k
+        if (const auto code = model::finish_route_flags(o, o.route.tail_skip != 0 ? routed_per_token(o.model) : 0, 0.0f, "basalt mistral5"))
+            return code;
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

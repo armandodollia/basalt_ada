@@ -192,7 +192,8 @@ int main(int argc, char** argv) {
                     const int64_t row = (n * 67 + ti * 23) % N;
                     double sum = 0;
                     for (int64_t k = 0; k < K; ++k) sum += f32(xh[(size_t) t * K + k]) * f32(wh[(size_t) row * K + k]);
-                    ea = std::max(ea, std::fabs(f32(y[(size_t) t * N + row]) - sum));
+                    const double e = std::fabs(f32(y[(size_t) t * N + row]) - sum);
+                    ea = std::max(ea, std::isfinite(e) ? e : HUGE_VAL);   // a NaN must not pass
                     ref = std::max(ref, std::fabs(sum));
                 }
             }

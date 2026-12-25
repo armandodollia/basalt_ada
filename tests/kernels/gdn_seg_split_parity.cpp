@@ -2,6 +2,8 @@
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
 // norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
+// Below sm_90 there are no clusters: the reference is then each segment alone through dec_gdn_rec_split and the norm
+// (the two share the gate and norm code, which this does not check there).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
@@ -62,6 +64,26 @@ bool same(const char* what, const void* a, const void* b, size_t bytes) {
 struct Geo {
     int n_embd, h_k, h_v;
 };
+
+// the segments one after another as lone windows, each on its own rows of `b`'s buffers (or at its SegDst)
+[[maybe_unused]] void run_alone(const DecRecArgs& b, const std::vector<int>& seg, const std::vector<float*>& states,
+                                const std::vector<int32_t*>& parents, const std::vector<SegDst>& dst) {
+    const int VD = b.h_v * 128;
+    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
+        DecRecArgs c = b;
+        c.state = states[k];
+        c.tree_parent = parents.empty() ? nullptr : parents[k];
+        c.qkv = b.qkv + r0 * b.C; c.x = b.x + r0 * b.n_embd; c.z = b.z + r0 * VD;
+        c.h = dst.empty() ? b.h + r0 * b.C : dst[k].h;
+        c.gate = dst.empty() ? b.gate + r0 * b.h_v : dst[k].gate;
+        c.beta = dst.empty() ? b.beta + r0 * b.h_v : dst[k].beta;
+        c.qkv_out = dst.empty() ? nullptr : dst[k].qkv;
+        c.y = b.y + r0 * VD; c.o = b.o + r0 * VD; c.y16 = b.y16 + r0 * VD;
+        c.yq = (char*) b.yq + r0 * (VD / 32) * 36;
+        dec_gdn_rec_split(c, seg[k], S0);
+        dec_gdn_rec_norm(c, seg[k], S0);
+    }
+}
 
 void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
@@ -126,8 +148,14 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
-        else {
+        if (p == 0) {
+#if BASALT_CUDA_CC >= 90
+            dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+#else
+            b.o = o[p].o;
+            run_alone(b, seg, states, parents, dh[0]);
+#endif
+        } else {
             b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
@@ -165,10 +193,6 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
-#if BASALT_CUDA_CC < 90
-    std::printf("SKIP: gdn_seg_split_parity requires sm_90+ thread-block clusters\n");
-    return 77;
-#endif
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};

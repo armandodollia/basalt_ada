@@ -308,6 +308,8 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --prompt-tight-staging: the prompt path may read with less expert staging than two whole layers.
+bool& prompt_tight_staging();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
 /// A session over `model`; null with `err` set.

@@ -119,7 +119,7 @@ bool PrefillFfnImpl::init(std::string& err) {
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < (all_stq_ ? prefillp::kStqStages : 2); ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
         ok = ok && dev(b.blobs, slot_ * stage_cap) && dev(b.tok, R * 4) &&

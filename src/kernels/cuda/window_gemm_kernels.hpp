@@ -14,20 +14,21 @@ const Kernel& q8(int nt);
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();
-/// NVFP4 windows at every width: more rows a warp, the slices planned with nvfp4 / nvfp4_swiglu.
+/// NVFP4 windows at every width: their own block shapes, the slices planned with nvfp4 / nvfp4_swiglu.
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt);
 
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
     using C = Cfg<F, RS, NM, CH, ST>;
-    // the stages plus a SwiGLU pair's xchg; past the device's limit the kernel fails at its first call, not here
-    static_assert(TM || C::kSmem + (NM == 2 ? RS * kRows * (int) sizeof(float) : 0) <= 99 * 1024,
-                  "window gemm: a block's shared memory is past the 99 KiB a card before sm_90 allows");
+    constexpr int smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
+    // beside the stages: the SwiGLU hand-off rows (xchg) of unpaired warps, and the flags
+    constexpr int fixed = (NM == 2 && !(TM && RS == 128) ? RS * kRows * 4 : 0) + 48;
+    static_assert(smem + fixed <= 99 * 1024, "window gemm: more shared memory than a block can have");
     Kernel k;
     if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;
     else k.fn = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS>;
     k.threads = C::kThreads * CS / MW;
-    k.smem = TM ? ST * NM * (RS * C::CB + (CH / 64) * 512) + 1024 : C::kSmem;
+    k.smem = smem;
     k.rs = RS;
     k.ch = CH;
     k.nm = NM;

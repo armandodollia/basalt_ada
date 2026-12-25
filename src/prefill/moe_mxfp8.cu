@@ -239,7 +239,7 @@ struct GemmArgs {
     size_t stride, w_off;
     const uint8_t* a_codes;
     const uint8_t* a_scales;
-    const int32_t *bounds, *blk_off, *ids, *dst_ids, *dst_tok;
+    const int32_t *bounds, *blk_off, *ids, *dst_ids, *dst_tok, *act_base, *relu2_base;
     const float* dst_weights;
     float* dst;
     uint16_t* dst_f16;
@@ -426,6 +426,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     const size_t row_bytes = (size_t) nkt * (W4 ? kB4Row : kBlockBytes);
     const uint8_t* w_src = (a.blobs ? (const uint8_t*) a.blobs[j] : a.base + (size_t) j * a.stride) + a.w_off;
     const int brow0 = a.bounds[j] + first;
+    const int arow0 = brow0 - (!GATHER && a.act_base ? *a.act_base : 0);   // its first row in the activations
 
     if constexpr (GATHER) {
         if ((int) threadIdx.x < ntiles * Tile)
@@ -463,7 +464,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, arow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
         cp_commit();
     }
@@ -481,7 +482,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         cp_wait<0>();
         __syncthreads();
         if (kt + 1 < nkt) {
-            load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
+            load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, arow0, cnt, first,
                                                         a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
             cp_commit();
             if constexpr (CM) cm_load(cm, w_src, w_rows_all, kt + 1, rb);
@@ -761,7 +762,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 if (!row_live) continue;
                 float inv;
                 const uint8_t sb = block_scale(amax, inv);
-                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr]
+                                                  : (int64_t) (brow0 + lr) - (a.relu2_base ? *a.relu2_base : 0);
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
@@ -987,6 +989,8 @@ void run(const Product& p, void* stream) {
     a.blk_off = p.blk_off;
     a.ids = p.ids;
     a.dst_ids = p.dst_ids;
+    a.act_base = p.act_base;
+    a.relu2_base = p.relu2_base;
     a.dst_tok = p.dst_tok;
     a.dst_weights = p.dst_weights;
     a.dst = p.dst;

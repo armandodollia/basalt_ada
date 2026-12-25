@@ -352,6 +352,8 @@ int decode(Context& context) {
         if (!ver.wait_commit(err)) {
             return fatal_start_error(err);
         }
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
         cli::print_speculation({
             .o = o, .g = g, .drive = drive,
             .pool = pool, .src = src, .srcp = srcp,

@@ -183,7 +183,7 @@ void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host,
             row = (int32_t) act_tokens.size();
             act_tokens.push_back(token);
         }
-        j.nact[j.nt] = host.act + (size_t) row * kernels::cpu::kNativeActBytes;
+        j.nact[j.nt] = host.act + (size_t) row * host.act_stride;
         j.out[j.nt] = host.hrows + pair.size() * (size_t) g.n_embd;
         ++j.nt;
         pair.push_back(p);
@@ -194,7 +194,7 @@ void prefill_ffn_detail::CpuRows::run(const PromptHost& host, const kernels::cpu
                                      kernels::cpu::ExpertPool& pool) {
     // Quantize all inputs before the first job overwrites hrows with its outputs.
     for (size_t i = 0; i < act_tokens.size(); ++i)
-        kernels::cpu::native_quant_act(fmt, host.hrows + i * fmt.n_embd, host.act + i * kernels::cpu::kNativeActBytes);
+        kernels::cpu::native_quant_act(fmt, host.hrows + i * fmt.n_embd, host.act + i * host.act_stride);
     pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
 }
 
@@ -281,6 +281,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
 // The rows of the CPU and the second card join the others'.
 bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
     s.join();
+    if (!s.cpu_ok) {
+        err = "deepseek41: reading a short read's activations failed";
+        return false;
+    }
     if (s.peer) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;

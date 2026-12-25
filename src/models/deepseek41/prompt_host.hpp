@@ -1,8 +1,10 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
 
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdint>
 #include <string>
@@ -30,8 +32,8 @@ public:
     bool open(const DsModel& m, int ring_pieces, int slots, bool vision, std::string& err);
     /// The ring at `pieces` experts (its contents are not kept).
     bool set_ring(int pieces, std::string& err);
-    /// Copy the distinct input rows from the device into hrows in CPU job order, ready to quantize on return.
-    bool read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const;
+    /// Copy the distinct input rows from the device into `to` (hrows by default) in CPU job order, whole on return.
+    bool read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream, float* to = nullptr) const;
     /// Page-locked bytes, which the driver keeps tracking memory for.
     uint64_t pinned_bytes() const { return pinned_; }
     uint64_t bytes() const { return bytes_; }
@@ -39,10 +41,12 @@ public:
     size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
-    uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
+    uint8_t* stage[prefillp::kStqStages] = {};   ///< pinned launches of a short read: 2 of [kStageExperts][slot], an all-STQ pack kStqStages of [slot]
     int share_rows = 0;                 ///< capacity of the CPU expert buffers
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
-    uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs
+    uint8_t* act = nullptr;             ///< [share_rows][act_stride] the CPU's quantized inputs; an STQ pack's are the FP32 rows
+    size_t act_stride = kernels::cpu::kNativeActBytes;   ///< bytes of one row of act
+    bool act_pinned = false;            ///< an STQ pack: act is page-locked and read_cpu_inputs fills it directly
     std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]

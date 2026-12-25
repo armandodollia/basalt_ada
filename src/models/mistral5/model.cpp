@@ -165,6 +165,10 @@ bool Mistral5Model::experts_off() const {
     return tp2_ ? (tp_experts_ && tp_experts_->off_card()) : (experts_ && experts_->off_card());
 }
 
+bool& prompt_tight_staging() {
+    static bool on = false;
+    return on;
+}
 std::string& draft_vocab_file() {
     static std::string path;
     return path;
@@ -373,6 +377,10 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    if (sf > g.widest_product()) {
+        err = b + "shexp_up is wider than the products' scratch";
+        return false;
+    }
     return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
@@ -399,6 +407,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
+    if (req.route.tail_skip > 0 && req.gpus.cards.size() > 1)   // multi-card implementation and testing is left for future work
+        return fail("--route-tail-skip runs on one card");
+    if (req.route.tail_skip >= g.n_used)
+        return fail("--route-tail-skip: R must be 1.." + std::to_string(g.n_used - 1) + " (the pack routes " + std::to_string(g.n_used) +
+                    " experts per token)");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -610,6 +623,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.pool_affinity = req.pool_affinity;
     s.pool_affinity_given = req.pool_affinity_given;
     s.expert_profile = req.expert_profile;
+    s.route_tail_skip = req.route.tail_skip;   // the tier holds the table of what the cards hold, and the counters
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;

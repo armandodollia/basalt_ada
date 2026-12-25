@@ -216,7 +216,7 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
         // the fused up + squared ReLU + q8_1 kernel against the gate/up kernel then the squared ReLU: the same bits at every entry
         // count (one entry, two and more each have their own sums), and each entry the CPU tier's row to rounding
         {
-            bool eq = true;
+            bool eq = true, finite = true;
             double worst = 0, worst_abs = 0;
             std::vector<float> on((size_t) 16 * GH), off((size_t) 16 * GH);
             for (int n = 1; n <= 13; ++n) {
@@ -236,12 +236,14 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
                 eq = eq && std::memcmp(on.data(), off.data(), (size_t) n * GH * 4) == 0;
                 std::vector<float> got(on.begin(), on.begin() + (size_t) n * GH), want((size_t) n * GH);
                 for (int k = 0; k < n; ++k) std::copy_n(got_c.begin() + (size_t) ent[k] * GH, GH, want.begin() + (size_t) k * GH);
-                worst = std::max(worst, rel(got, want));
+                const double r = rel(got, want);
+                finite &= std::isfinite(r);   // std::max drops a NaN
+                worst = std::max(worst, r);
                 for (size_t i = 0; i < got.size(); ++i) worst_abs = std::max(worst_abs, (double) std::fabs(got[i] - want[i]));
             }
             std::printf("gateless mxfp4 gpu: the fused up + squared ReLU kernel vs the two kernels at 1..13 entries: %s; worst vs the CPU: %.2e relative, %.2e absolute\n",
                         eq ? "bitwise equal" : "MISMATCH", worst, worst_abs);
-            if (!eq || worst > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
+            if (!eq || !finite || worst > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
             const int32_t w1[2] = {0, 1};   // back to one token, as the microbench below expects
             cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);
             cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);

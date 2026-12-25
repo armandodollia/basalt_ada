@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -170,9 +171,10 @@ void Session::draft_chain(int n, int64_t keys) {
         const bool ring = j == 0 && m_.experts()->draft_ram_step0();
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
-        std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
-        std::swap(stream_, side_);
+        {
+            const StreamSwap side(stream_, side_);
+            moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
+        }
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
@@ -201,8 +203,10 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
     }
     std::string err;
     if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
-    if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
-    return {};                                                        // the row before the anchor
+    if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window refuses; no state for the row before
+                                                                      // the anchor
+    if (stale_ && !err.empty()) basalt::log::warn("basalt mistral5", "the conversation must start over: %s", err.c_str());
+    return {};
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
@@ -231,7 +235,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
             if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n, keys);
+            record(gr, stream_, [&] { draft_chain(n, keys); });
             if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             ds_.graphs.emplace(key, std::move(gr));
         }

@@ -516,6 +516,12 @@ void release_free_heap() {
 #endif
 }
 
+void trim_working_set() {
+#if defined(_WIN32)
+    (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
+#endif
+}
+
 namespace {
 std::atomic<bool> g_guard_on{false};
 std::atomic<RamLevel> g_guard_level{RamLevel::Ok};

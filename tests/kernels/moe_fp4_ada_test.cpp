@@ -111,7 +111,10 @@ int random_product(bool bench) {
             w.set_sub(r, sub, (int) (rng() % 64), c);
         }
     std::vector<uint16_t> a((size_t) (T * w.cols));   // halves of either sign in [2^-7, 2)
-    for (auto& v : a) v = (uint16_t) ((rng() & 0x8000u) | (0x2000u + rng() % 0x2000u));
+    for (auto& v : a) {   // one draw per statement: kFrozen depends on their order
+        const uint32_t sign = (uint32_t) (rng() & 0x8000u);
+        v = (uint16_t) (sign | (0x2000u + rng() % 0x2000u));
+    }
     const auto half = [](uint16_t h) {
         const double v = std::ldexp(1024 + (h & 1023), ((h >> 10) & 31) - 25);
         return h & 0x8000 ? -v : v;

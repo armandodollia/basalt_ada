@@ -673,7 +673,8 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                          ((reinterpret_cast<uintptr_t>(state_out) & 15) == 0) &&
                          (!out || (reinterpret_cast<uintptr_t>(out) & 7) == 0);
     const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
-    if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned || scratch == nullptr ||
+    // stage B's bulk copies and mbarriers need sm_90
+    if (BASALT_CUDA_CC < 90 || rows < 64 || s.n != kTcN || !state || !state_out || !aligned || scratch == nullptr ||
         (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
         gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
         return;

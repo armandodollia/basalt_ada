@@ -690,6 +690,15 @@ void Session::kv_room_take() { e_.room_take(); }
 
 int64_t Session::kv_ceiling() { return e_.kv_ceiling(); }
 std::string Session::take_vram_line() { return std::exchange(e_.vram_line_, std::string()); }
+std::string Session::take_profile_report() {
+    if (e_.ver.profile_windows() == 0) return {};
+    std::string err;
+    if (!e_.ver.wait_commit(err)) {
+        basalt::log::error("basalt serve", "profile report wait_commit: %s", err.c_str());
+        return {};
+    }
+    return e_.ver.profile_report();
+}
 
 void Session::vram_commit_sweep() { e_.vram_commit_sweep(); }
 

@@ -466,6 +466,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
+const core::ExpertTier* TierExperts::tier() const { return impl_->tier; }
 bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
 bool TierExperts::draft_ram_step0() const {
     const Impl& p = *impl_;
@@ -497,7 +498,9 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
             return true;
     }
-    return p.ready(stream, err, true);
+    if (!p.ready(stream, err, true)) return false;   // the last window's copies have landed
+    if (!draft && p.tier->route_lossy()) p.tier->publish_held(stream);   // what the cards hold now, ahead of the window's first router
+    return true;
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {

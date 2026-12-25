@@ -92,6 +92,7 @@ public:
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     std::string take_vram_line() override;
+    std::string take_profile_report() override;
 
     void vram_commit_sweep() override;
     size_t running_bytes() const override;

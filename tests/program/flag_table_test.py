@@ -58,6 +58,9 @@ CASES = [
     ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
+    ("deepseek41", [], None, "prompt_replay=false"),
+    ("deepseek41", ["--prompt-replay"], None, "prompt_replay=true"),
+    ("mistral5", ["--prompt-replay"], 2, "unknown argument: --prompt-replay"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone

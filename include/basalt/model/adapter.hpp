@@ -111,6 +111,7 @@ struct LoadRequest {
     bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
+    bool prompt_replay = false;       ///< a read's layers past that one run its last window of rows only (changes output)
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
@@ -142,6 +143,7 @@ struct DecodeRequest {
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
     int history_len = 0;
+    bool prompt_rows = false;         ///< the rows are a prompt's, read as a window: a lossy routing flag may leave them exact
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
@@ -558,6 +560,8 @@ public:
     /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
     /// lent and could lend); empty: the shared server writes its short line.  Taken once.
     virtual std::string take_vram_line() { return {}; }
+    /// --profile: per-window GPU stage breakdown accumulated since the last call (empty when off or none).  Taken once.
+    virtual std::string take_profile_report() { return {}; }
 
     /// Windows: between requests, give back the commit WDDM charged for the GPU allocations made since the last sweep.
     virtual void vram_commit_sweep() {}
@@ -669,6 +673,8 @@ public:
     /// Every how many layers one has full attention, when the file does not say (`full_attention_interval`); 0 for a model
     /// without such a pattern. It tells the next-token layers from the model's own in the pack key.
     virtual uint64_t default_full_attention_interval() const { return 0; }
+    /// Whether the file's block count holds the next-token layers; false for a model that counts them apart.
+    virtual bool block_count_has_nextn() const { return true; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
     /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.
@@ -681,6 +687,8 @@ public:
     virtual KvFormats kv_formats() const { return {}; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
+    /// False when --route-tail-skip cannot run on more than one card.
+    virtual bool route_tail_skip_multi_card() const { return true; }
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
@@ -744,6 +752,14 @@ public:
     }
     /// After the last flag: what the model's flags imply; an exit code when they conflict.
     virtual std::optional<int> finish_flags(program::CommonOptions& o) const { (void) o; return std::nullopt; }
+    /// The contribution this model's weights make to the disk conversation identity: words appended to the store text
+    /// when the start depends on files beyond the base model - a merged LoRA adapter, say. False + err when such a file
+    /// exists but cannot be hashed in full; the caller then keeps the conversation cache's disk tier off rather than
+    /// restore state another set of weights steered. The default contributes nothing and always succeeds.
+    virtual bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const {
+        (void) o; (void) words; (void) err;
+        return true;
+    }
     /// The dry run of the start `ask` describes (memory_plan.hpp): every byte it would place on each card and in host RAM,
     /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
     /// `out.reason` (the default).

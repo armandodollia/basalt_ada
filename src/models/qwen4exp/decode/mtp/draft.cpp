@@ -196,6 +196,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         unsigned long long st[2] = {0, 0};
         basalt::core::device_copy(st, gstamp_, 16, cudaMemcpyDeviceToHost);
         DecodeGaps& dg = decode_gaps();
+        std::lock_guard<std::mutex> lk(dg.mu);
         if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
             dg.v2d += (double) (st[0] - dg.verify_end);
             dg.draft_gpu += (double) (st[1] - st[0]);

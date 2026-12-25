@@ -254,6 +254,7 @@ int resident(const Kernel& k) {
             per_sm = it->second;
         } else {
             cudaFuncSetAttribute(k.entry(), cudaFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            check("window gemm: shared memory allowance");
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.entry(), k.threads, k.smem);
             check("window gemm: occupancy");
             per_sm = known[{dev, k.entry()}] = std::max(1, per_sm);

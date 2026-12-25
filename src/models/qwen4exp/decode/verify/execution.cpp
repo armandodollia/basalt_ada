@@ -296,7 +296,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (!dm_begin(err, &gm)) return false;
     }
     ms_host += ms_since(t0);
-    if (prof_on_) decode_gaps().verify_end = 0;   // set again only by a collected window
+    if (prof_on_) {
+        DecodeGaps& dg = decode_gaps();
+        std::lock_guard<std::mutex> lk(dg.mu);
+        dg.verify_end = 0;   // set again only by a collected window
+    }
     const Clock::time_point tl = Clock::now();
     DecodeEvents& dev = decode_events();
     dev.stamp(5);

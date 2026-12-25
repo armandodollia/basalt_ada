@@ -845,6 +845,13 @@ int main(int argc, char** argv) {
     }
 #if BASALT_CUDA_CC < 100
     std::printf("moe_mxfp8 outputs hash: %016llx\n", (unsigned long long) g_hash);
+#if BASALT_CUDA_CC == 89 && CUDART_VERSION == 13040   // another architecture or compiler may round differently
+    constexpr uint64_t kFrozen = 0xd700eae7fc1597bfull;   // v0.11.0-ada.1
+    if (g_hash != kFrozen) {
+        std::printf("FAIL outputs moved from the frozen bits %016llx\n", (unsigned long long) kFrozen);
+        return 1;
+    }
+#endif
 #endif
     mxfp4_bench();
     colmajor_bench();

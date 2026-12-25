@@ -1,10 +1,12 @@
 // tests/models/qwen4exp/serve/image_refusal_test.cpp - an image the cache cannot lend for is named by what it needs: a slot
 // count when the live slots could hold it, its bytes when they cannot (cache_slots_for's one-past-the-live-count answer,
 // which read as "needs 446 slots and 445 can be lent", #2886).  Host only.
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "models/qwen4exp/serve/image_refusal.hpp"
 
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace {
 int failures = 0;
@@ -39,5 +41,12 @@ int main() {
     room(arena(8189), 8192, "last token on a buffer boundary");
     room(arena(16384), 16384, "the largest image fits exactly");
     room(8 * gib, 16384, "spare room does not raise the processor limit");
+    // each shape's picture limit: its own processor's, or the shared default
+    using namespace basalt::models::qwen4exp;
+    for (const auto& [shape, tokens] : {std::pair{kFlashShape, 16384}, {kMoeShape, 4096}, {kA3bShape, 16384}}) {
+        active_shape_index_ref() = shape;
+        const int got = vision_geometry().max_tokens;
+        check(got == tokens, "the merged tokens of one image", std::to_string(got));
+    }
     return failures == 0 ? 0 : 1;
 }

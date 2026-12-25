@@ -24,6 +24,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
     whole_from_ = 0;
+    set_replay_floor(0);   // the restored rows are whole
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
     feat_n_ = 0;
     staged_ = false;
@@ -145,6 +146,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
     }
     kv_valid_ = positions;
+    set_replay_floor(0);
     feat_n_ = 0;
     staged_ = false;
     last_drawn_.drawn = false;
@@ -167,8 +169,9 @@ void Session::kv_trim(int64_t positions) {
     }
     kv_valid_ = std::min(kv_valid_, keep);
     if ((int64_t) hist_.size() > keep) {
+        ring_top_ = std::max(ring_top_, (int64_t) hist_.size());
         hist_.resize((size_t) keep);
-        if (keep < whole_from_) whole_from_ = 0;
+        if (keep < whole_from_ && !replay_floor_) whole_from_ = 0;   // a floor's rows stay unwritten past a trim
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;

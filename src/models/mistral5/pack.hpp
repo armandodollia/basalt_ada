@@ -6,6 +6,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -48,6 +49,10 @@ struct Geometry {
     float v_theta = 10000.f;
     int img_token = 10, img_break = 12, img_end = 13;
 
+    /// The widest product a decode window's scratch holds (session.cpp, ffh and xq).
+    int64_t widest_product() const {
+        return std::max<int64_t>({n_ff, n_ff_exp, (int64_t) n_head * head_dim, 2 * (int64_t) n_embd});
+    }
     int sdsa_layers() const {
         int n = 0;
         for (const Block& b : blocks) n += b.kind == Kind::Sdsa;

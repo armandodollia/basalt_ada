@@ -1000,23 +1000,32 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
     if (with_norm) dec_gdn_rec_norm(a, n_tok, stream);
 }
 
+template<int NJ>
+static void launch_tree32_split(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
+    constexpr size_t smem = sizeof(RecSmem<NJ, 32, true>);
+    static thread_local int previous = -1;   // the opt-in is per device and kernel
+    int dev;
+    check_gdn(cudaGetDevice(&dev), "dec_gdn_rec_split");
+    if (dev != previous) {
+        check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                  "dec_gdn_rec_split");
+        previous = dev;
+    }
+    launch_pdl(rec_tree32_split_kernel<NJ>, grid, block, smem, s, a, n_tok);
+}
+
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
-    if (n_tok < 1 || (n_tok > kSegMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
+    if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok > 16 && a.n_embd == 5120) {
-        constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
-        static bool attr_set = false;
-        if (!attr_set) {
-            cudaFuncSetAttribute(rec_tree32_split_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-            attr_set = true;
-        }
-        launch_pdl(rec_tree32_split_kernel<20>, grid, block, smem, s, a, n_tok);
+    if (n_tok > kSegMaxT) {
+        if (a.n_embd == 2048) launch_tree32_split<8>(a, n_tok, grid, block, s);
+        else if (a.n_embd == 2560) launch_tree32_split<10>(a, n_tok, grid, block, s);
+        else launch_tree32_split<20>(a, n_tok, grid, block, s);
     } else {
         by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }

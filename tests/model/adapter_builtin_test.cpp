@@ -1,5 +1,5 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
-// load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
+// load error and shipped profiles, the pack keys that name them, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -140,6 +140,30 @@ int main(int argc, char** argv) {
                   "deepseek41: the drafter's ranking reads at its 3 stages x 128 experts");
         }
     }
+    // the pack key names the model's own layers, whichever way its file counts the next-token ones
+    const auto pack_key = [](const char* arch, int blocks, int nextn, int experts) {
+        const model::ModelAdapter* a = model::find_adapter(arch);
+        const std::string n = arch;
+        const std::string text = "{\"gguf_kv\":{\"general.architecture\":\"" + n + "\",\"" + n + ".block_count\":" + std::to_string(blocks) +
+                                 ",\"" + n + ".nextn_predict_layers\":" + std::to_string(nextn) + ",\"" + n + ".expert_count\":" +
+                                 std::to_string(experts) + "}}";
+        core::Json meta;
+        std::string err;
+        if (!core::parse_json(text.data(), text.size(), meta, err)) return err;
+        return core::pack_profile_key(meta, a->default_full_attention_interval(), a->block_count_has_nextn());
+    };
+    if (const model::ModelAdapter* m5 = model::find_adapter("mistral5")) {
+        const std::string key = pack_key("mistral5", 72, 1, 512);
+        check(key == "mistral5-72x512", "mistral5 counts its next-token layer apart from its 72 blocks");
+        check(m5->shipped_profiles(key) == std::vector<std::string>{key + ".prof"}, "mistral5 72 x 512 ships its routing order");
+        check(argc > 1 && core::missing_shipped_profile(argv[1], m5->shipped_profiles(key)).empty(), "mistral5: its profile is in data/profiles");
+    }
+    if (model::find_adapter("qwen4exp")) {
+        check(pack_key("qwen4exp", 49, 1, 512) == "qwen4exp-48x512", "qwen4exp: 49 blocks hold one next-token layer");
+        check(pack_key("qwen4exp", 48, 1, 512) == "qwen4exp-48x512", "qwen4exp: 48 blocks are the model's own");
+    }
+    if (model::find_adapter("glm5next")) check(pack_key("glm5next", 47, 1, 160) == "glm5next-46x160", "glm5next: 47 blocks hold one next-token layer");
+    if (model::find_adapter("hy4flash")) check(pack_key("hy4flash", 43, 1, 512) == "hy4flash-42x512", "hy4flash: 43 blocks hold one next-token layer");
     // one flag as the command line gives it: the flag table reads it, then the routing reader or the model's own store takes it
     const auto take_flag = [](const model::ModelAdapter& a, std::vector<char*>& argv, int& i, program::CommonOptions& o) {
         int code = 0;
@@ -203,6 +227,11 @@ int main(int argc, char** argv) {
         check(take_flag(*m, argv, i, *o) && o->route.tail_skip == 3, "--route-tail-skip 3 is taken");
         check(m->finish_flags(*o).value_or(0) == 2, "--route-tail-skip without the pack's experts per token is refused");
     }
+    if (const model::ModelAdapter* m = model::find_adapter("mistral5")) {   // the flag stays on once taken: no flag first
+        check(lossy_of(*m, {}).empty(), "mistral5 with no flag is not lossy");
+        const auto p = lossy_of(*m, {"--prompt-tight-staging"});
+        check(p.size() == 1 && p[0].flag == "--prompt-tight-staging", "mistral5 --prompt-tight-staging is lossy");
+    }
     check(model::find_flag("--route-prior", "qwen35") == nullptr && model::find_flag("--route-prior", "hy4flash") != nullptr,
           "a dense model does not take the routing flags");
     if (const model::ModelAdapter* e = model::find_adapter("ernie55")) {
@@ -225,6 +254,15 @@ int main(int argc, char** argv) {
         const program::GpuModes gm = mt->gpu_modes();
         check(gm.peer == 6 && gm.split == 0 && gm.tensor == 2,
               "mistral5 peer takes the main card and five peers, tensor takes two cards, no split");
+        // its only routing flag: refused without a pack's experts per token, and marked as for one card
+        const auto o = mt->make_options();
+        std::vector<std::string> words = {"basalt", "--route-tail-skip", "3"};
+        std::vector<char*> args;
+        for (auto& w : words) args.push_back(w.data());
+        int i = 1;
+        check(take_flag(*mt, args, i, *o) && o->route.tail_skip == 3, "mistral5: --route-tail-skip 3 is taken");
+        check(mt->finish_flags(*o).value_or(0) == 2, "mistral5: --route-tail-skip without the pack's experts per token is refused");
+        check(!mt->route_tail_skip_multi_card(), "mistral5: --route-tail-skip is for one card");
     }
     if (const model::ModelAdapter* k = model::find_adapter("inkling2")) {
         namespace gr = program::grammar;

@@ -64,6 +64,8 @@ struct Options : CommonOptions {
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
     std::string expert_profile_save;
     double expert_profile_save_min = model::flag_default::expert_profile_save_every;
+    /// --lora: a PEFT-style LoRA safetensors file merged into the pack's int8-row dense projections at start (empty = off).
+    std::string lora_path;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;

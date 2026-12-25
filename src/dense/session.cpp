@@ -21,7 +21,8 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t blockbytes = block ? (size_t) block_session_bytes(g, m.w.dflash) : 0;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
-    const bool alt = !pooled || m.sessions_made++ == 0;
+    const bool first = m.sessions_made++ == 0;
+    const bool alt = kOneRowAlt && (!pooled || first);
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
@@ -143,7 +144,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
         st.dq_p = st.arena.take<float>((size_t) kWindow * kDraftQ);
         st.dtree = st.arena.take<kernels::DraftTree>(1);
-        st.dtree_out = st.arena.take<kernels::TreeVerifyOut>(1);
         st.win_tok = st.arena.take<int32_t>(kWindow);
         if (!st.win_tok) {
             err = m.o.arch + ": the block drafter's buffers do not fit the session's arena";

@@ -96,7 +96,9 @@ several slots draft only where the rounds measured more tokens a second that way
 ## Images and video
 
 `--vision dynamic`, a GPU number or `cpu` ([vision](../running.md#vision---vision)). Video works with images on and FFmpeg on the
-machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
+machine; frames decode on the GPU with NVDEC ([video](../running.md#video)). With `--vision dynamic` an
+image takes up to 16,384 merged tokens (the processor's `longest_edge` is 16,777,216 pixels). While an image is read, the
+encoder needs 1.55 GiB at 4,096 tokens and 3.57 GiB at 16,384. An image that finds no room is refused, not scaled down.
 
 ## Chat, thinking and tools
 

@@ -112,7 +112,7 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
-    float* zero_ = nullptr;                                     // the products' beta
+    float* zero_ = nullptr;                                     // the products' beta (0), then a native matrix's alpha (1)
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]

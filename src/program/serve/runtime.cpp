@@ -1,12 +1,3 @@
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
 // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
 #include "state.hpp"
 #include "prompt_parts.hpp"
@@ -762,9 +753,7 @@ long long Runtime::trim_ram() {
     if (const size_t pooled = basalt::core::CheckpointBytes::allocator_type::release_pooled(); pooled > 0)
         basalt::log::info("basalt serve", "trim: freed %zu MiB of checkpoint blocks kept for reuse", pooled >> 20);
     basalt::platform::release_free_heap();
-#if defined(_WIN32)
-    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
-#endif
+    basalt::platform::trim_working_set();
     const uint64_t after = basalt::platform::available_memory();
     return ((long long) after - (long long) before) / (1ll << 20);
 }

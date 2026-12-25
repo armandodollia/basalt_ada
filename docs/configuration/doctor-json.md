@@ -41,7 +41,7 @@ exists. With a model file in the settings, its own folder is the one reported; `
 | id | What it looks at | `warn` |
 | --- | --- | --- |
 | `driver` | the NVIDIA driver is present and of a CUDA 13 release | never |
-| `gpu` | a Blackwell card of this build's compute capability is visible | never |
+| `gpu` | a card of this build's compute capability is visible | never |
 | `cublas` | the cuBLAS library loads | never |
 | `video` | FFmpeg 6, 7, 8 or 9 loads for video input | when FFmpeg is not found or fails to load |
 | `ram` | the RAM the process can get | less than 8 GiB available |

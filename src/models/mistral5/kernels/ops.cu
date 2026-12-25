@@ -8,6 +8,7 @@
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
+#include "basalt/kernels/route_lossy.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -133,7 +134,7 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
         float v = 0.f;
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k) v += wj[j] * ev[j];
+            if (j < k && wj[j] != 0.f) v += wj[j] * ev[j];   // an entry of weight 0 is skipped: one --route-tail-skip dropped wrote no row
         if constexpr (Full) saved[c] = v;
         else o[i] = v;
         ss += v * v;

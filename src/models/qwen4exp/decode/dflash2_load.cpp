@@ -620,6 +620,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         ln.ws.tickets_n = need_t;
         if (ok) cudaMemset(ln.ws.tickets, 0, need_t * 4);
     }
+    if (diagnostics().profile) {
+        gstamp_ = (unsigned long long*) dev(16, ok);
+        if (ok && gstamp_ != nullptr) cudaMemset(gstamp_, 0, 16);
+    }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     for (int k = 0; k < 2; ++k) {
         const bool mapped = k == 1 && lane1_taps_host_ != nullptr;

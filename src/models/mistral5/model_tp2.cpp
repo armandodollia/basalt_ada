@@ -398,6 +398,10 @@ bool Mistral5Model::moe_tp2(const std::string& b, int layer, core::LoadPlan& rea
     w0.layer = w1.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
+    if (sf > g.widest_product()) {
+        err = b + "shexp_up is wider than the products' scratch";
+        return false;
+    }
     if (sf <= 0 || (sf % 256) != 0) {
         err = b + "shexp_up width is not divisible by 256 for gpu-mode tensor";
         return false;

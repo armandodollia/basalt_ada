@@ -310,7 +310,9 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         return false;
     }
     impl_->size.store((uint64_t) sz.QuadPart, std::memory_order_release);
-    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 1);
+    // 0 lets Windows allow as many runnable associated threads as logical CPUs, so an earlier
+    // wait() caller that later spins in user mode cannot starve a dedicated I/O worker thread.
+    impl_->port = CreateIoCompletionPort(impl_->file, nullptr, 0, 0);
     if (impl_->port == nullptr) {
         err = "DirectFile: CreateIoCompletionPort failed (error " + std::to_string(GetLastError()) + ")";
         close();

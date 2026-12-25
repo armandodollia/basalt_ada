@@ -53,6 +53,7 @@ using prefillp::kStageExperts;
 constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
+constexpr int kStqCpuRows = 24;     // ... of a trellis-coded pack, in jobs of up to MAXT rows
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
 constexpr int kStqFusedRows = 24;   // experts with <= this many rows run fused exl3_expert_grouped (avoids 70 MiB FP16 materialization)
@@ -136,6 +137,7 @@ private:
         prefill::PeerShare* peer_share = nullptr;
         void* peer_stream = nullptr;
         std::thread cpu_thread;
+        bool cpu_ok = true;                      // the thread's copy of the inputs, valid once joined
         void join() {
             if (cpu_thread.joinable()) cpu_thread.join();
         }
@@ -229,7 +231,7 @@ private:
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
     };
-    Stage stage_[2];
+    Stage stage_[prefillp::kStqStages];
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
@@ -284,13 +286,15 @@ private:
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
     // Only the STQ path uses these banks. A bank is writable after the last H2D
-    // from it, independently of the two device stages consumed by the kernels.
+    // from it, independently of the device stages consumed by the kernels.
     core::FileReads stq_reads_;
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;
     bool acquire_bank(size_t bank, std::string& err);
     const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
+    /// A short read's CPU share: takes experts with few rows off the bus (prefillp::stq_cpu_take) and starts the CPU on them.
+    void plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<uint8_t>& taken, Share& s);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 

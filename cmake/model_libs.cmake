@@ -24,6 +24,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp
   src/models/qwen4exp/load/dense_i8.cpp
+  src/models/qwen4exp/load/lora.cpp
   src/models/qwen4exp/load/helpers.cpp
   src/models/qwen4exp/load/model.cpp
   src/models/qwen4exp/load/layer_plan.cpp
@@ -133,7 +134,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME qwen4exp_reading_claims_test COMMAND qwen4exp_reading_claims_test)
   # an image the expert cache cannot lend for is named by what it needs (#2886; host only)
   add_executable(qwen4exp_image_refusal_test tests/models/qwen4exp/serve/image_refusal_test.cpp)
-  target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_image_refusal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_image_refusal_test COMMAND qwen4exp_image_refusal_test)
   # two-rank TP=2 prompt cancellation barrier and abort/drain handling (#2765; host only)
@@ -182,6 +183,20 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dense_i8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dense_i8_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dense_i8_test COMMAND qwen4exp_dense_i8_test)
+  # --lora's three logic tests (host only): a real PEFT-shaped file merges through every stored order; every refusal
+  # names its cause and the metadata outlives its parser; the merge equals an independent reference bit for bit.
+  add_executable(qwen4exp_lora_positive_test tests/models/qwen4exp/lora_positive_test.cpp)
+  target_include_directories(qwen4exp_lora_positive_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_positive_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_positive_test COMMAND qwen4exp_lora_positive_test)
+  add_executable(qwen4exp_lora_negative_test tests/models/qwen4exp/lora_negative_test.cpp)
+  target_include_directories(qwen4exp_lora_negative_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_negative_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_negative_test COMMAND qwen4exp_lora_negative_test)
+  add_executable(qwen4exp_lora_differential_test tests/models/qwen4exp/lora_differential_test.cpp)
+  target_include_directories(qwen4exp_lora_differential_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_differential_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_differential_test COMMAND qwen4exp_lora_differential_test)
   # what the DFlash 2 loader accepts from a pack: tensor spans and the shapes it rounds (host only)
   add_executable(qwen4exp_dflash2_checks_test tests/models/qwen4exp/dflash2_checks_test.cpp)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -487,6 +502,11 @@ if(BUILD_TESTING)
   target_link_libraries(qwen35_checkpoint_round_trip PRIVATE model_qwen35 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
   set_tests_properties(qwen35_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # a run of one-row windows keeps the GDN state: its greedy tokens are one window's picks (a 27B pack; skipped without)
+  add_executable(qwen35_one_row_state_test tests/models/qwen35/one_row_state_test.cpp)
+  target_link_libraries(qwen35_one_row_state_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen35_one_row_state_test COMMAND qwen35_one_row_state_test)
+  set_tests_properties(qwen35_one_row_state_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # a second card's prompt split leaves the session as a read on one card does (27B pack and two GPUs; skipped without)
   add_executable(qwen35_prompt_split_test tests/models/qwen35/prompt_split_test.cpp)
   target_link_libraries(qwen35_prompt_split_test PRIVATE model_qwen35 ${_gpu_runtime_target})

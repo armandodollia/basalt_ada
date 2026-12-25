@@ -789,6 +789,7 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
 
     platform::ReadRequest reqs[kMaxReadInFlight];
     platform::Completion comps[128];
+    const auto batch_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
 
     while (completed_runs < n_runs) {
         if (read_ok && next_run < n_runs && (next_run - completed_runs) < kMaxReadInFlight) {
@@ -829,7 +830,7 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
 
         if (completed_runs == next_run && !read_ok) break;
 
-        const int n = file_.wait(comps, 128, 5000);
+        const int n = file_.wait(comps, 128, 1000);
         if (n < 0) {
             read_ok = false;
             if (first_err.empty()) first_err = "kv_disk: DirectFile::wait failed";
@@ -839,6 +840,14 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
             if (stop_requested_.load(std::memory_order_acquire)) {
                 read_ok = false;
                 if (first_err.empty()) first_err = "kv_disk: worker stopped during pending read";
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= batch_deadline) {
+                read_ok = false;
+                if (first_err.empty()) {
+                    first_err = "kv_disk: timed out waiting for disk read completions (completed " +
+                                std::to_string(completed_runs) + " of " + std::to_string(n_runs) + " runs)";
+                }
                 break;
             }
             continue;
@@ -858,6 +867,14 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
                 }
             }
             ++completed_runs;
+        }
+        if (read_ok && completed_runs < n_runs && std::chrono::steady_clock::now() >= batch_deadline) {
+            read_ok = false;
+            if (first_err.empty()) {
+                first_err = "kv_disk: timed out waiting for disk read completions (completed " +
+                            std::to_string(completed_runs) + " of " + std::to_string(n_runs) + " runs)";
+            }
+            break;
         }
     }
 

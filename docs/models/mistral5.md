@@ -68,7 +68,17 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  again at that width. When two layers' staging does not fit at the minimum chunk width either, the read runs as decode
+  windows. With `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)), such a read stays in
+  chunks where a smaller staging fits (not for a pack without MXFP4 experts on one card): with more than 64 of a layer's
+  experts off one card, all MXFP4, each layer's experts are staged in slices, and
+  a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is copied once and multiplied
+  for all the chunks' rows in one product (its weights are read once), then every chunk merges its own. The plan is the one
+  with the fewest passes over the read, then the widest slice (64, 32 or 16 experts), then the widest chunk (steps of 512
+  rows, up to the widest that fits beside the widest slices). Otherwise (64 or fewer, a second card, or experts that are
+  not MXFP4) it stages one layer at a time, and keeps to that where it fits even if making room for it takes a layer past
+  64. Where slices apply (the first case) only they are tried: a read whose slices do not fit runs as windows. The flag has
+  no effect with `--gpu-mode tensor`.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
@@ -92,7 +102,7 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
+  ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
@@ -207,6 +217,12 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--route-tail-skip [R]`: **changes output**, off by default, named in one start warning. In a decode window an expert that is not on
+  the card is neither copied nor computed when no row of the window ranks it among its top R by router weight (R is 1 to 9 of
+  the 10 routed experts; the flag alone is 9). A dropped entry gets weight 0 and the others keep the router's weights. Every decode window is filtered, whether or not it returns logits; a prompt's rows never are, also when a short prompt is read in windows beside other requests. The rule looks at
+  the whole window (16 rows at a time), drafted rows included, so with the flag an accepted token can depend on what was drafted. In a batch each session's window is filtered on its own. The MTP block's
+  own routing is not filtered. The expert tier's final `TIER` line counts what was
+  dropped, as on the other models. One card only: a second card is refused (multi-card implementation and testing is left for future work). What the flag does on the MoE models that take it: [quality](../precision/quality.md#lossy-routing-flags).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

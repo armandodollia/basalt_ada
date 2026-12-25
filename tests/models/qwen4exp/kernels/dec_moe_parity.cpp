@@ -63,7 +63,12 @@ int main(int argc, char** argv) {
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
-    ck(cudaGetDeviceCount(&ndev), "device count");
+    const cudaError_t found = cudaGetDeviceCount(&ndev);
+    if (found == cudaErrorNoDevice || found == cudaErrorInsufficientDriver || (found == cudaSuccess && ndev == 0)) {
+        std::printf("dec_moe_parity: no CUDA device, skipped\n");
+        return 77;
+    }
+    ck(found, "device count");
     const bool two = ndev >= 2;
     std::printf("dec_moe_parity: %d device(s)%s\n", ndev, two ? " (window test on device 1)" : "");
     // the layers' formats; by default the first layer of each pair

@@ -228,6 +228,7 @@ private:
     void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
     void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
     void run_part(int k, cudaStream_t s);
+    void collect_gstamp() const;
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -327,6 +328,7 @@ private:
     std::vector<BatchGraph> batch_graphs_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;
+    unsigned long long* gstamp_ = nullptr;   // --profile: start/end globaltimer stamps of a draft
 };
 
 }  // namespace basalt::core

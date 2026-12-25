@@ -3,6 +3,7 @@
 // pictures: one upscaled to its cells, one within the limit, one shrunk to 1,540 pixels.
 #include "models/mistral5/vision.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -56,6 +57,23 @@ int main() {
                         std::fabs(s0 - t.s0) < 2e-3 && std::fabs(s1 - t.s1) < 2e-3 && std::fabs(s2 - t.s2) < 2e-3;
         std::printf("%s %dx%d: %dx%d, %d rows, sum %.4f (want %.4f), abs %.4f (want %.4f), samples %.5f %.5f %.5f\n",
                     ok ? "ok" : "FAIL", t.w, t.h, W, H, p.block_rows(), sum, t.sum, abs, t.abs, s0, s1, s2);
+        fail += !ok;
+    }
+    {   // a one-pixel-wide picture, darker to brighter down its rows: an output row has the shade of its place
+        basalt::vision::Image im;
+        im.w = 1;
+        im.h = 4'000'000;
+        im.rgb.resize((size_t) im.h * 3);
+        for (size_t i = 0; i < im.rgb.size(); ++i) im.rgb[i] = (uint8_t) (i / 3 / 20000);
+        const ImagePlan p = plan_image(im.w, im.h, 1540);
+        std::vector<float> img;
+        preprocess(im, p, img);
+        double worst = 0;   // in steps of the red channel's 256
+        for (int y = 0; y < p.h(); ++y)
+            worst = std::max(worst, std::fabs((img[(size_t) y * p.w()] * 0.26862954 + 0.48145466) * 255 - (y + 0.5) * 200 / p.h()));
+        const bool finite = std::all_of(img.begin(), img.end(), [](float v) { return std::isfinite(v); });
+        const bool ok = p.cols == 1 && p.rows == 55 && finite && worst < 1.5;
+        std::printf("%s 1x4000000: %d x %d cells, red within %.2f of its place's\n", ok ? "ok" : "FAIL", p.cols, p.rows, worst);
         fail += !ok;
     }
     return fail ? 1 : 0;

@@ -61,6 +61,16 @@ bool write_q4_gguf(const std::string& path, int hd, uint32_t rows, uint32_t type
 }  // namespace
 
 int main(int argc, char** argv) {
+    int ndev = 0;
+    const cudaError_t found = cudaGetDeviceCount(&ndev);
+    if (found == cudaErrorNoDevice || found == cudaErrorInsufficientDriver || (found == cudaSuccess && ndev == 0)) {
+        std::printf("SKIP: no CUDA device\n");
+        return 77;
+    }
+    if (found != cudaSuccess) {
+        std::printf("FAIL: %s\n", cudaGetErrorString(found));
+        return 1;
+    }
     const std::string mode = argc > 1 ? argv[1] : "q4_1";
     const bool q4_1 = mode != "q4_0";
     const uint32_t type_id = q4_1 ? 3u : 2u;
