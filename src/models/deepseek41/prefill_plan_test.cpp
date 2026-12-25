@@ -381,6 +381,10 @@ int main() {
         CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
+    // experts in the file: a prompt past one short chunk reads in a larger one, without a gap between the two limits
+    CHECK(short_prompt_limit(false) == kShortPrompt && lend_tier_from(false) == kLendTierTokens);
+    CHECK(short_prompt_limit(true) == kShortChunk && lend_tier_from(true) == kShortChunk + 1);
+
     if (g_fail) return 1;
     std::printf("prefill_plan_test: ok\n");
     return 0;

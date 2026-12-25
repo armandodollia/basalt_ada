@@ -358,6 +358,10 @@ void test_file_cache_keep() {
     // short by more than the floor: the whole floor, as before
     require(file_cache_keep(30 * kGiB, tight_reserve, true, tight_want, flash) >= kMinFileCacheBytes,
             "a tier far short keeps the whole floor");
+    // reads around the file cache: the small keep for the rest of the system, and never more than the shortfall
+    using basalt::core::direct_read_keep;
+    require(direct_read_keep(keep) == basalt::core::kDirectReadRamBytes, "direct reads leave the file cache no pack floor");
+    require(direct_read_keep(short_bytes) == short_bytes, "a sliver short still keeps only the shortfall");
 }
 
 void test_plan_reserve() {
