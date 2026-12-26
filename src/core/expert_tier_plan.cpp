@@ -721,9 +721,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();
         if (!ok || !all)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
-                              ok ? "" : ": ", e.c_str());
+            (ok ? basalt::log::info : basalt::log::warn)(
+                s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
+                (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
+                ok ? "" : ": ", e.c_str());
         if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }

@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
+#include "read_ahead.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -86,51 +87,23 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
     };
-    // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
-    // projection weights into L2 while this layer's combine waits
-    auto fork_lazy = [&](int lz_blocks) {
+    // the next GDN layer's commit (and later ones while this layer waits for the CPU), or, as a launch of its own beside
+    // this layer's combine, the next layer's weights into L2 while the combine waits: a launch before the experts would
+    // hold their SMs until then
+    auto fork_lazy = [&](int lz_blocks, bool read_ahead) {
         const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
         if (!lz_next) return;
         GdnLazyPf pf;
-        {
-            const LayerView nv(wt, l + 1);
-            const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
-            const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
-                                       "indexer.k_proj.weight", "attn_output.weight"};
-            const bool qsa = is_qsa_layer(g, l + 1);
-            const int nr = qsa ? 6 : 3;
-            int r = 0;
-            auto add = [&](const void* p, uint64_t b) {
-                if (p == nullptr || (b & ~15ull) == 0) return;
-                if (r == kLazyPfRanges) { note_fallback("lazy L2 prefetch list full: a range is left out", kLazyPfRanges, qsa ? 1 : 0); return; }
-                pf.p[r] = p; pf.n[r++] = b & ~15ull;
-            };
-            for (int i = 0; i < nr; ++i) {
-                const WeightRef* w = nv.get(qsa ? names_qsa[i] : names_gdn[i]);
-                if (w == nullptr) continue;
-                if (w->native_data != nullptr)
-                    add(w->native_data, (uint64_t) iq_row_bytes(w->native_type, w->ne0) * (uint64_t) w->ne1);
-                else
-                    add(w->data, w->bytes);
-            }
-            // then the FFN read's matrices: its 8-bit copies (codes and scales are one range), the router and
-            // the shared expert's gate row
-            for (const char* nm : {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
-                const WeightRef* w = nv.get(nm);
-                basalt::kernels::Hc8View hv;
-                if (w != nullptr && basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
-            }
-            for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"}) {
-                const WeightRef* w = nv.get(nm);
-                if (w != nullptr) add(w->data, w->bytes);
-            }
+        if (read_ahead) {
+            pf = read_ahead_list(wt, l + 1, is_qsa_layer(g, l + 1), v_.read_ahead_bytes_);
             pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
         }
         cudaEventRecord(v_.lz_fork_, cs);
         cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
         gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                         lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                        v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf);
+                        v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, read_ahead ? &pf : nullptr,
+                        std::max(v_.solo_max_t(), T));
         cudaEventRecord(v_.lz_join_, v_.lz_s_);
         lz_open = true;
     };
@@ -143,7 +116,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
 #if BASALT_CUDA_CC < 90
-        fork_lazy(v_.fin_blocks_);
+        fork_lazy(v_.fin_blocks_, false);
 #endif
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
@@ -287,6 +260,8 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
+#else
+        fork_lazy(v_.fin_blocks_, true);
 #endif
         // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);
         // one peer's done word also ends the poll, but with further peers only a release does (word 60).  Without

@@ -4,25 +4,23 @@
 
 Newer upstream packs (`jesdga95/basalt`) store the hyper-connection down/up matrices only as E4M3FN rows in
 `hc_fp8`, the native projections only as per-row int8 in `dense_i8`/`head_i8`, and the DFlash2 drafter as
-HF-named tensors in a `dflash2` section. This fork's engine reads none of those: it needs an `hc8` section, the
-projections as GGUF tensors in `meta.tensors`, and `dflash2/data` with fork tensor names. This module backfills
-all three from the pack's own bytes (no source checkpoint needed):
+HF-named tensors in a `dflash2` section. The engine reads these forms too; this module adds the older ones, an
+`hc8` section, the projections as GGUF tensors in `meta.tensors`, and `dflash2/data` with fork tensor names, all
+three from the pack's own bytes (no source checkpoint needed):
 
   * `hc8`      - down/up dequantized from `hc_fp8` (E4M3FN x bf16 row scale) and requantized with the engine's
                  own quantizer (`hc8.quantize`); inject/block_inject taken from the bf16 dense pools the same way.
   * `gguf_extra` - `dense_i8` + `head_i8` transposed to GGUF Q8_0 blocks, registered in `meta.tensors` with a
-                 `section` pointer; the engine's native-dense loader then skips the dense.index rows and reads
-                 them as ordinary Q8_0 tensors.
+                 `section` pointer; the engine reads them as ordinary Q8_0 tensors where a pack has no `dense_i8`.
   * `dflash2/data` - the `dflash2` tensors renamed/split/widened by the same rules as `dflash2_qwen4.py`, with
                  fork-schema meta, so `--drafter dflash2` binds.
 
-The dense.index / mtp/dense.index rows for the matrices that live only in the new sections are added as
-shape-carrying bf16 rows (kind 4) whose bytes are never read (the tensors are skipped at load and served from
-hc8 / the GGUF view). An index is rewritten in place only into its own section plus the 2 MiB alignment gap
-before the next section; when it does not fit the adaptation refuses rather than moving other sections.
+The indexes stay as they are: the engine reads the hyper-connection matrices from `hc_fp8` or `hc8`, and a
+dense.index row for them would have to name bytes that `dense` does not hold.
 
-Every added section goes through `append_section` (atomic, undoable with --roll-back); the index rewrites are
-the only in-place edits, and each is preceded by saving the original index bytes into the undo directory.
+Every added section goes through `append_section` with its own folder under the undo directory; `--roll-back`
+with that directory undoes them all (`undo_legacy_pack`). It also takes back the index rows that earlier versions
+of this module wrote, which made the engine refuse the pack.
 """
 from __future__ import annotations
 
@@ -41,7 +39,8 @@ import hc8 as H
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from model_file import ENTRY, HEADER, TENSOR_ALIGN, ModelFile, append_section  # noqa: E402
+from model_file import (  # noqa: E402
+    ENTRY, HEADER, HEADER_BYTES, TENSOR_ALIGN, ModelFile, append_section, undo_append, undo_state)
 
 TYPE_F32, TYPE_Q8_0, TYPE_BF16 = 0, 8, 30
 
@@ -89,29 +88,146 @@ def _index_rows(text: str) -> dict[str, list[str]]:
     return rows
 
 
-def _rewrite_section_index(pack: pathlib.Path, section: str, new_text: bytes, undo_dir: pathlib.Path, die) -> None:
-    """Replace a section's bytes in place, growing it into the alignment gap before the next section.
+# The sections in the order they are added, each with its folder under the undo directory.
+STEPS = (("hc8", "hc8"), ("gguf_extra", "gguf_extra"), ("dflash2/data", "dflash2"))
+INDEXES = ("dense.index", "mtp/dense.index")
 
-    The section entry's size and sha256 in the 64 KiB header table are updated with one struct write.
-    Refuses (die) when the new bytes would run into the next section. The original bytes are kept in the
-    undo directory so the rewrite can be undone by hand.
-    """
-    m = ModelFile(str(pack), one_file=True)
+
+def _saved_index(undo_dir: pathlib.Path, section: str) -> pathlib.Path:
+    return undo_dir / (section.replace("/", "_") + ".orig")
+
+
+def _restore_index(pack: str, section: str, old: bytes) -> None:
+    """Puts back an index that an earlier version rewrote in place, with its entry in the header table."""
+    m = ModelFile(pack, one_file=True)
     off, size = m.section(section)
-    nxt = min((o for o, _, _ in m.sections.values() if o > off), default=None)
-    if nxt is not None and off + len(new_text) > nxt:
-        die(f"{section}: adapted index ({len(new_text)} bytes) does not fit before the next section at {nxt}")
-    entry_at = HEADER.size + m.names().index(section) * ENTRY.size
-    entry = ENTRY.pack(section.encode(), off, len(new_text), hashlib.sha256(new_text).digest(), 0, b"\0" * 15)
-    undo_dir.mkdir(parents=True, exist_ok=True)
-    (undo_dir / (section.replace("/", "_") + ".orig")).write_bytes(m.read(section))
+    end = min((o for o, _, _ in m.sections.values() if o > off), default=off + len(old))   # up to there a gap
+    entry = ENTRY.pack(section.encode(), off, len(old), hashlib.sha256(old).digest(), 0, b"\0" * 15)
     with open(pack, "r+b") as f:
         f.seek(off)
-        f.write(new_text)
-        if len(new_text) < size:  # zero the tail past the new end (the section shrank)
-            f.write(b"\0" * (size - len(new_text)))
-        f.seek(entry_at)
+        f.write(old + b"\0" * (end - off - len(old)))
+        f.flush()
+        os.fsync(f.fileno())
+        f.seek(HEADER.size + m.names().index(section) * ENTRY.size)
         f.write(entry)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def is_undo_dir(undo_dir: str) -> bool:
+    """Whether --legacy-pack made this undo directory."""
+    d = pathlib.Path(undo_dir)
+    return not (d / "header.bin").exists() and (
+        any((d / sub).exists() or _digest_file(d, sub).exists() for _, sub in STEPS)
+        or any(_saved_index(d, s).exists() for s in INDEXES))
+
+
+def _digest_file(undo_dir: pathlib.Path, sub: str) -> pathlib.Path:
+    return undo_dir / (sub + ".sha256")
+
+
+def _append(pack: pathlib.Path, name: str, blob: bytes, meta: bytes, undo_dir: pathlib.Path) -> None:
+    """One step. The hashes of its section, the new meta and the header it replaces are kept first, so the undo knows the
+    section from a later one of that name and its own state from a damaged one."""
+    sub = dict(STEPS)[name]
+    undo_dir.mkdir(parents=True, exist_ok=True)
+    with open(pack, "rb") as f:
+        head = f.read(HEADER_BYTES)
+    with open(_digest_file(undo_dir, sub), "wb") as f:
+        for part in (blob, meta, head):
+            f.write(hashlib.sha256(part).digest())
+        f.flush()
+        os.fsync(f.fileno())
+    with _tempfile() as tmp:
+        tmp.write_bytes(blob)
+        append_section(str(pack), name, str(tmp), meta, str(undo_dir / sub))
+
+
+def undo_legacy_pack(pack: str, undo_dir: str) -> None:
+    """Restores the pack --legacy-pack changed, bit for bit: the indexes first, then the sections, last one first.
+    Everything is compared before the first write, so another pack, one with a section added since, or a damaged undo
+    directory leaves it as it is. (Earlier versions kept no hashes. With their directories, or with every hash file gone,
+    a later section or meta in the place of the last step's is taken for it, and a missing first step or a small damage
+    to a saved header is not noticed.)"""
+    d = pathlib.Path(undo_dir)
+    m = ModelFile(pack, one_file=True)
+    cur = m.sections
+    if "meta" not in cur:
+        raise ValueError(f"{pack}: has no meta section")
+    digest = {}   # section: the hashes of it, of the meta written with it and of the header before it
+    for name, sub in STEPS:
+        f = _digest_file(d, sub)
+        if f.exists():
+            got = f.read_bytes()
+            digest[name] = got[:32], got[32:64], got[64:]
+            if name in cur and not (d / sub).exists():
+                raise ValueError(f"{undo_dir}: the state of the step {sub} is missing, or another run added {name} since; "
+                                 "undo that one first")
+    kept = [(name, d / sub) for name, sub in STEPS if (d / sub).exists()]
+    for name, sub in kept:
+        if digest and name not in digest:   # earlier versions kept a hash for no step
+            raise ValueError(f"{sub}.sha256 is missing")
+    steps = []   # (section, its undo directory, the file's bytes and sections before it)
+    for i, (name, sub) in enumerate(kept):
+        try:
+            head, _, *state = undo_state(str(sub))
+            if name in digest and hashlib.sha256(head).digest() != digest[name][2]:
+                raise ValueError(f"{sub}: header.bin or its hash is damaged")
+            steps.append((name, sub, *state))
+        except (ValueError, OSError):
+            # append_section keeps its state before it touches the pack: only the last step can have stopped there
+            if i + 1 < len(kept) or name in cur:
+                raise
+    if not steps:
+        if any(_saved_index(d, s).exists() for s in INDEXES):
+            raise ValueError(f"{undo_dir}: holds only the indexes of a run that added no section; copy its .orig files into "
+                             "the undo directory of the run before it, and use that one")
+        raise ValueError(f"{undo_dir}: holds no finished step of --legacy-pack, which changed nothing")
+    first = steps[0][3]
+
+    def rest(table, *but):
+        return {k: v for k, v in table.items() if k != "meta" and k not in but}
+
+    def follows(after, step, *but):   # whether `after` is the table that adding step's section left
+        name, _, size, table = step
+        return (name in after and name not in table and after["meta"][0] >= size
+                and rest(after, *but) == {**rest(table, *but), name: after[name]})
+
+    for step, (_, sub, _, after) in zip(steps, steps[1:]):
+        if not follows(after, step):
+            raise ValueError(f"{undo_dir}: the state of a step before {sub.name} is missing")
+        if step[0] in digest and digest[step[0]][:2] != (after[step[0]][2], after["meta"][2]):
+            raise ValueError(f"{step[1]}.sha256 is damaged")
+    # the last step the pack still holds; none after an undo that was cut short at its end: the first is repeated
+    held = [i for i, step in enumerate(steps) if follows(cur, step, *INDEXES)
+            and (i + 1 == len(steps) or all(cur[k] == steps[i + 1][3][k] for k in (step[0], "meta")))
+            and (step[0] not in digest or digest[step[0]][:2] == (cur[step[0]][2], cur["meta"][2]))]
+    if not held and (rest(cur, *INDEXES) != rest(first, *INDEXES) or cur["meta"] != first["meta"]):
+        raise ValueError(f"{pack}: does not match {undo_dir}, or a section was added since; undo that one first")
+    todo = steps[:max(held, default=0) + 1]
+    if os.path.getsize(pack) < todo[-1][2]:
+        raise ValueError(f"{pack}: shorter than {undo_dir} says")
+    indexes = []
+    for section in INDEXES:
+        now, was, saved = cur.get(section), first.get(section), _saved_index(d, section)
+        old = saved.read_bytes() if saved.exists() else None
+        if (old is not None and now is not None and was is not None and now[0] == was[0]
+                and was[1:] == (len(old), hashlib.sha256(old).digest())):
+            indexes.append((section, old))
+        elif now != was or (now is not None and not m.verify(section)):   # else never rewritten: a .orig cut short comes before
+            raise ValueError(f"{pack}: does not match {undo_dir} ({section}); if --legacy-pack ran again with another "
+                             f"directory, copy its {saved.name} here")
+    for section, old in indexes:
+        _restore_index(pack, section, old)
+    for _, sub, *_ in reversed(todo):
+        undo_append(pack, str(sub))
+
+
+def _rows_past_dense(m: ModelFile) -> bool:
+    """Whether an earlier version added its index rows: hyper-connection matrices past the end of `dense`."""
+    rows = _index_rows(m.read("dense.index").decode())
+    return any(".hc_" in n or n.startswith("output_hc_") for n, f in rows.items()
+               if int(f[3]) + int(f[4]) > m.section("dense")[1])
 
 
 def _hc8_section(m: ModelFile, meta: dict, die) -> bytes:
@@ -338,68 +454,6 @@ def _dflash2_section(m: ModelFile, meta: dict, hidden: int, die):
     return bytes(blob), new_meta
 
 
-def _extend_dense_index(m: ModelFile, meta: dict, die) -> bytes:
-    """dense.index text plus bf16 shape rows for the hc down/up matrices (served from hc8, never read)."""
-    kv = meta.get("gguf_kv") or {}
-    layers = int(kv["qwen4exp.block_count"])
-    lr = int(kv["qwen4exp.hyper_connection.low_rank"])
-    dim = int(kv["qwen4exp.hyper_connection.count"]) * int(kv["qwen4exp.embedding_length"])
-    text = m.read("dense.index").decode()
-    mm = re.search(r"# align (\d+) pool (\d+) tensors (\d+)", text)
-    if not mm:
-        die("legacy-pack: dense.index has no align/pool header")
-    align, pool = int(mm.group(1)), int(mm.group(2))
-    body = [l for l in text.splitlines() if l and not l.startswith("#")]
-    have = {l.split()[0] for l in body}
-    rows = []
-    src = pool
-    for l in range(layers):
-        for p in ("attn", "ffn"):
-            for w, (r, c) in (("down", (lr, dim)), ("up", (dim, lr))):
-                nm = f"blk.{l}.hc_{p}_{w}.weight"
-                if nm in have:
-                    continue
-                nb = r * c * 2
-                rows.append(f"{nm} 0 4 {src} {nb} {src} {nb} {c} {r} 0 0 1 0 0 0 0 0 0 0")
-                src += nb
-    for nm, (r, c) in (("output_hc_down.weight", (lr, dim)), ("output_hc_up.weight", (dim, lr))):
-        if nm in have:
-            continue
-        nb = r * c * 2
-        rows.append(f"{nm} 0 4 {src} {nb} {src} {nb} {c} {r} 0 0 1 0 0 0 0 0 0 0")
-        src += nb
-    if not rows:
-        return text.encode()
-    return (f"# dense index v3\n# align {align} pool {src} tensors {len(body) + len(rows)}\n"
-            + "\n".join(body + rows) + "\n").encode()
-
-
-def _extend_mtp_index(m: ModelFile, meta: dict, die) -> bytes | None:
-    """mtp/dense.index text plus bf16 rows for the drafter's input_mix matrices (served from hc8)."""
-    if "mtp/dense.index" not in m.names():
-        return None
-    kv = meta.get("gguf_kv") or {}
-    lr = int(kv["qwen4exp.hyper_connection.low_rank"])
-    dim = int(kv["qwen4exp.hyper_connection.count"]) * int(kv["qwen4exp.embedding_length"])
-    text = m.read("mtp/dense.index").decode()
-    body = [l for l in text.splitlines() if l]
-    have = {l.split()[0] for l in body if l.split()}
-    dense_size = len(m.read("mtp/dense"))
-    rows = []
-    for pre in ("attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."):
-        for w, (r, c) in (("input_mix_weight_down", (lr, dim)), ("input_mix_weight_up", (dim, lr))):
-            nm = pre + w + ".weight"
-            if nm in have:
-                continue
-            # offset 0 with the full bf16 size: inside the section for the loader's bounds check, never read
-            rows.append(f"{nm} bf16 {r} {c} 0 {r * c * 2}")
-    if not rows:
-        return text.encode()
-    if max(r * c * 2 for r, c in [(lr, dim), (dim, lr)]) > dense_size and dense_size:
-        die("legacy-pack: a placeholder MTP row would run past mtp/dense")
-    return ("\n".join(body + rows) + "\n").encode()
-
-
 def add_legacy_pack(a, die) -> None:
     """--legacy-pack with --into: backfill hc8, gguf_extra and dflash2/data into an existing newer pack."""
     pack = pathlib.Path(a.into)
@@ -411,6 +465,11 @@ def add_legacy_pack(a, die) -> None:
     kv = meta.get("gguf_kv") or {}
     if kv.get("general.architecture") != "qwen4exp":
         die(f"{pack}: --legacy-pack supports qwen4exp packs (got {kv.get('general.architecture')!r})")
+    if _rows_past_dense(m):
+        die(f"{pack}: an earlier --legacy-pack left it unreadable for the engine; restore it with --roll-back and the "
+            "undo directory of that run")
+    if undo_dir.exists() and (not undo_dir.is_dir() or any(undo_dir.iterdir())):
+        die(f"{undo_dir} holds the undo state of another change; name a new directory")
     hidden = int(kv.get("qwen4exp.embedding_length") or 0)
     if not hidden:
         die(f"{pack}: gguf_kv lacks qwen4exp.embedding_length")
@@ -418,13 +477,10 @@ def add_legacy_pack(a, die) -> None:
     def dump_meta() -> bytes:
         return json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    # 1. hc8 from hc_fp8 + the bf16 inject pools (appended before the index rows exist: order is irrelevant,
-    #    the engine reads the table by name)
+    # 1. hc8 from hc_fp8 + the bf16 inject pools (the engine reads the table by name)
     if "hc8" not in m.names():
         blob = _hc8_section(m, meta, die)
-        with _tempfile() as tmp:
-            tmp.write_bytes(blob)
-            append_section(str(pack), "hc8", str(tmp), dump_meta(), str(undo_dir / "hc8"))
+        _append(pack, "hc8", blob, dump_meta(), undo_dir)
         m = ModelFile(str(pack))
         if not m.verify("hc8"):
             die(f"{pack}: hc8 verification failed; --roll-back puts the file back")
@@ -435,9 +491,7 @@ def add_legacy_pack(a, die) -> None:
         blob, additions = _gguf_extra_section(m, meta, die)
         if blob is not None:
             meta.setdefault("tensors", {}).update(additions)
-            with _tempfile() as tmp:
-                tmp.write_bytes(blob)
-                append_section(str(pack), "gguf_extra", str(tmp), dump_meta(), str(undo_dir / "gguf_extra"))
+            _append(pack, "gguf_extra", blob, dump_meta(), undo_dir)
             m = ModelFile(str(pack))
             meta = json.loads(m.read("meta"))
             if not m.verify("gguf_extra"):
@@ -448,30 +502,12 @@ def add_legacy_pack(a, die) -> None:
     blob, df_meta = _dflash2_section(m, meta, hidden, die)
     if blob is not None:
         meta["dflash2"] = df_meta
-        with _tempfile() as tmp:
-            tmp.write_bytes(blob)
-            append_section(str(pack), "dflash2/data", str(tmp), dump_meta(), str(undo_dir / "dflash2"))
+        _append(pack, "dflash2/data", blob, dump_meta(), undo_dir)
         m = ModelFile(str(pack))
         meta = json.loads(m.read("meta"))
         if not m.verify("dflash2/data"):
             die(f"{pack}: dflash2/data verification failed; --roll-back puts the file back")
         print(f"legacy-pack: dflash2/data ({len(blob)} bytes)")
-
-    # 4. the index rows the loader looks up (skipped rows: metadata only, bytes never read)
-    new_dense = _extend_dense_index(m, meta, die)
-    if new_dense != m.read("dense.index"):
-        _rewrite_section_index(pack, "dense.index", new_dense, undo_dir, die)
-        m = ModelFile(str(pack))
-        if not m.verify("dense.index"):
-            die(f"{pack}: dense.index verification failed")
-        print("legacy-pack: dense.index rows added")
-    new_mtp = _extend_mtp_index(m, meta, die)
-    if new_mtp is not None and new_mtp != m.read("mtp/dense.index"):
-        _rewrite_section_index(pack, "mtp/dense.index", new_mtp, undo_dir, die)
-        m = ModelFile(str(pack))
-        if not m.verify("mtp/dense.index"):
-            die(f"{pack}: mtp/dense.index verification failed")
-        print("legacy-pack: mtp/dense.index rows added")
 
     ok = all(m.verify(n) for n in m.names())
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections, "

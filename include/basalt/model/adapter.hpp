@@ -668,8 +668,11 @@ public:
     /// then the load bar ends.
     Result start(const LoadRequest& req, Started& out) const;
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
-    /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
+    /// start refuses when one it reads is missing. Empty for a pack the engine ships no profile for.
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
+    /// Whether a start without --expert-profile takes the shipped one; false where that placement measured further from the
+    /// reference, so the flag asks for it.
+    virtual bool shipped_profile_by_default() const { return true; }
     /// Every how many layers one has full attention, when the file does not say (`full_attention_interval`); 0 for a model
     /// without such a pattern. It tells the next-token layers from the model's own in the pack key.
     virtual uint64_t default_full_attention_interval() const { return 0; }

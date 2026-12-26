@@ -76,7 +76,7 @@ struct CommonOptions {
     int diag_rows = model::flag_default::diag_rows;
     /// --diag-gpu-cut N: diagnostic, a two-card split's second card from layer N on, whatever the shares give (0: off)
     int diag_gpu_cut = model::flag_default::diag_gpu_cut;
-    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
+    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof where the adapter takes it by default),
     /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
     /// frequency instead of by first use.
     std::string expert_profile;

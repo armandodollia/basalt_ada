@@ -228,20 +228,28 @@ void decode(int rows, int window, int pos0) {
         cudaFree(t);
 }
 
-// ---- the prompt attention over an NVFP4 global cache against a double reference over the decoded values
-void prompt(int64_t pos0, int rows) {
-    const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(mg::KvType::N4, KV, HD);
+// ---- the prompt attention over an NVFP4 or FP8 global cache against a double reference over the decoded values
+void prompt(mg::KvType kt, int64_t pos0, int rows) {
+    const int64_t keys = pos0 + rows, cb = mg::kv_cell_bytes(kt, KV, HD);
+    const auto quantize = [&](const float* x, uint8_t* cell) {
+        if (kt == mg::KvType::N4) return quantize_cell(x, cell);
+        for (int i = 0; i < KV * HD; ++i) cell[i] = __nv_cvt_float_to_fp8(x[i], __NV_SATFINITE, __NV_E4M3);
+    };
+    const auto dequantize = [&](const uint8_t* cell, float* x) {
+        if (kt == mg::KvType::N4) return dequantize_cell(cell, x);
+        for (int i = 0; i < KV * HD; ++i) x[i] = (float) e4m3(cell[i]);
+    };
     std::mt19937 g(77 + (unsigned) pos0);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint8_t> k4((size_t) keys * cb), v4(k4.size());
     std::vector<float> kd((size_t) keys * KV * HD), vd(kd.size()), x((size_t) KV * HD);
     for (int64_t c = 0; c < keys; ++c) {
         for (float& t : x) t = nd(g);
-        quantize_cell(x.data(), &k4[(size_t) c * cb]);
-        dequantize_cell(&k4[(size_t) c * cb], &kd[(size_t) c * KV * HD]);
+        quantize(x.data(), &k4[(size_t) c * cb]);
+        dequantize(&k4[(size_t) c * cb], &kd[(size_t) c * KV * HD]);
         for (float& t : x) t = nd(g);
-        quantize_cell(x.data(), &v4[(size_t) c * cb]);
-        dequantize_cell(&v4[(size_t) c * cb], &vd[(size_t) c * KV * HD]);
+        quantize(x.data(), &v4[(size_t) c * cb]);
+        dequantize(&v4[(size_t) c * cb], &vd[(size_t) c * KV * HD]);
     }
     std::vector<float> q((size_t) rows * H * HD), gate(q.size());
     for (float& t : q) t = nd(g) * 0.25f;
@@ -252,7 +260,7 @@ void prompt(int64_t pos0, int rows) {
     mg::AttnPrompt a;
     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = H * HD, a.out = dout;
     a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
-    a.kv_type = mg::KvType::N4;
+    a.kv_type = kt;
     a.kv.k = d4k, a.kv.v = d4v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = cb;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
@@ -288,7 +296,8 @@ void prompt(int64_t pos0, int rows) {
     }
     const double rel = std::sqrt(sum_sq / std::max(ref_sq, 1e-300));
     std::printf("  prompt pos0 %lld rows %d: max abs error %.3g, relative rms %.3g\n", (long long) pos0, rows, max_err, rel);
-    check(rel < 2e-3 && max_err < 2e-2, "prompt NVFP4 against the double reference");
+    check(rel < 2e-3 && max_err < 2e-2, kt == mg::KvType::N4 ? "prompt NVFP4 against the double reference"
+                                                               : "prompt FP8 against the double reference");
     for (void* t : {(void*) dq, (void*) dg, (void*) dout, (void*) d4k, (void*) d4v}) cudaFree(t);
 }
 
@@ -352,7 +361,9 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     const std::vector<float> os = down(dout_s, q.size()), oi = down(dout_i, q.size());
     const bool eq = std::memcmp(os.data(), oi.data(), q.size() * sizeof(float)) == 0;
     const bool fallback_ok = (k_short == 0x7f7f7f7fu) && (v_short == 0x7f7f7f7fu);
-    const bool written_ok = (k_used != 0x7f7f7f7fu) && (v_used != 0x7f7f7f7fu);
+    // the whole-block fallback loads the cells itself and never stages
+    const bool k_staged = k_used != 0x7f7f7f7fu, v_staged = v_used != 0x7f7f7f7fu;
+    const bool written_ok = BASALT_CUDA_CC >= 90 ? k_staged && v_staged : !k_staged && !v_staged;
     char what[128];
     std::snprintf(what, sizeof what, "prompt staged == inline bitwise + fallback (%s, %s)", label, kind);
     check(eq && fallback_ok && written_ok, what);
@@ -417,9 +428,11 @@ int main(int argc, char** argv) {
     for (int rows : {1, 3, 4, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
-    prompt(0, 200);
-    prompt(2048, 300);
-    prompt(3000, 777);
+    for (const mg::KvType kt : {mg::KvType::N4, mg::KvType::F8}) {
+        prompt(kt, 0, 200);
+        prompt(kt, 2048, 300);
+        prompt(kt, 3000, 777);
+    }
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided");

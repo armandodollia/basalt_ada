@@ -301,6 +301,7 @@ bool PromptPath::open_pass(int n) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err) {
+    if (aged_ && !end(st, err)) return false;   // the open tables may point at slots that hold other experts by now
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) {   // a fresh read tries the widest buffers and two staging rings again
         fit_ = cap_;
@@ -708,7 +709,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     cudaStreamSynchronize(st);
     free_all();
     if (used_) {

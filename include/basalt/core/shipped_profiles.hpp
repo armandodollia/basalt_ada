@@ -28,6 +28,12 @@ inline std::string missing_shipped_profile(const std::string& profile_dir, const
     return {};
 }
 
+/// The shipped files a start reads: all of `names`, the pack's main one ("<key>.prof") only when `own` says it is taken.
+inline std::vector<std::string> profiles_read(std::vector<std::string> names, const std::string& key, bool own) {
+    if (!own) std::erase(names, key + ".prof");
+    return names;
+}
+
 /// The name of the engine's expert profile for a pack (data/profiles/<key>.prof): "<arch>-<layers>x<experts>", the layers
 /// without the next-token ones. `nextn_counted`: the model's block count holds its next-token layers. They are taken off
 /// when what is left is whole periods of the full-attention interval (the file's, else `default_interval`; 0: always).

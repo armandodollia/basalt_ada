@@ -61,7 +61,7 @@ namespace basalt::models::deepseek41 {
 namespace session_detail {
 
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
-constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
+constexpr int kStqStepTailTokens = 128; // the same for STQ/EXL3 packs; DsModel::cpu_share() lowers it for a short prompt
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 

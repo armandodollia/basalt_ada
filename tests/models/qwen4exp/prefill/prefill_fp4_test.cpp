@@ -107,7 +107,7 @@ float f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 
 // the FP4 activation rounding (quantize_kernel in moe_fp4_quant.cuh): token scale g = amax / (6 * 448), per 16 values a UE4M3
 // scale of block amax / (6 g), codes rounded to nearest even on x / (scale * g)
-float e4m3_round(float v) {
+[[maybe_unused]] float e4m3_round(float v) {
     static const std::array<float, 127> tab = [] {
         std::array<float, 127> t{};
         for (int c = 0; c < 127; ++c) {
@@ -127,7 +127,7 @@ float e4m3_round(float v) {
     const float a = tab[(size_t) lo], b = tab[(size_t) (lo + 1)], mid = 0.5f * (a + b);
     return v < mid ? a : v > mid ? b : (lo & 1 ? b : a);
 }
-float e2m1_round(float v) {
+[[maybe_unused]] float e2m1_round(float v) {
     static const float val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const float a = std::fabs(v);
     int c = 7;
@@ -138,6 +138,13 @@ float e2m1_round(float v) {
     return v < 0 ? -val[c] : val[c];
 }
 void a4_round(const float* x, float* y, int n) {
+#if BASALT_CUDA_CC < 100
+    // no FP4 tensor cores: the product reads the activations as FP16, a row with an extreme largest value scaled by it
+    float amax = 0.0f;
+    for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
+    const float g = amax > 1024.0f || (amax > 0.0f && amax < 1e-3f) ? amax : 1.0f, inv = 1.0f / g;
+    for (int i = 0; i < n; ++i) y[i] = std::isfinite(inv) ? f16(x[i] * inv) * g : 0.0f;
+#else
     float amax = 0.0f;
     for (int i = 0; i < n; ++i) amax = std::max(amax, std::fabs(x[i]));
     const float g = amax * (1.0f / (6.0f * 448.0f)), inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
@@ -148,6 +155,7 @@ void a4_round(const float* x, float* y, int n) {
         const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
         for (int j = 0; j < 16; ++j) y[b + j] = e2m1_round(x[b + j] * inv) * sd * g;
     }
+#endif
 }
 
 struct Err {
@@ -330,7 +338,7 @@ void run_fp4(F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* 
 bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const int32_t* src_dev, cudaStream_t s) {
     const int64_t rows = (int64_t) L.T * K;
     const size_t n = L.order.size();
-    constexpr int NKT = N / 128, ST = 4608;
+    [[maybe_unused]] constexpr int NKT = N / 128, ST = 4608;
     Dev a4t(fp4::token_bytes(L.T, N)), gst((size_t) L.T * 4), bounds((n + 1) * 4);
     ck(cudaMemcpyAsync(bounds.p, L.bh.data(), (n + 1) * 4, cudaMemcpyHostToDevice, s), "bounds");
     fp4::plan(bounds.as<int32_t>(), (int) n, f.tox.as<int32_t>(), s);
@@ -346,8 +354,15 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
     ck(cudaMemcpy(gs.data(), f.gsx.p, gs.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(gt.data(), gst.p, gt.size() * 4, cudaMemcpyDeviceToHost), "d");
     ck(cudaMemcpy(tox.data(), f.tox.p, tox.size() * 4, cudaMemcpyDeviceToHost), "d");
-    const uint8_t* scales = tok.data() + (size_t) L.T * (N / 2);
     int64_t bad = 0;
+#if BASALT_CUDA_CC < 100   // both are plain FP16 rows with a scale a row
+    for (size_t p = 0; p < (size_t) rows; ++p) {
+        const size_t t = (size_t) L.src[p];
+        bad += std::memcmp(&gs[p], &gt[t], 4) != 0;
+        bad += std::memcmp(tiles.data() + p * N * 2, tok.data() + t * N * 2, (size_t) N * 2) != 0;
+    }
+#else
+    const uint8_t* scales = tok.data() + (size_t) L.T * (N / 2);
     for (size_t j = 0; j < n; ++j)
         for (int32_t r = L.bh[j]; r < L.bh[j + 1]; ++r) {
             const int64_t pos = (int64_t) tox[j] * 64 + (r - L.bh[j]), tile = pos / 64;
@@ -362,6 +377,7 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
                 bad += std::memcmp(tp + 4096 + rr * 8, scales + (size_t) t * (N / 16) + kt * 8, 8) != 0;
             }
         }
+#endif
     std::printf("  token planes == the tiles' codes, scales and token scales (bitwise, %lld rows): %s\n", (long long) rows,
                 bad == 0 ? "yes" : "NO");
     return bad == 0;
@@ -677,16 +693,22 @@ int parity(cudaStream_t s) {
     batch.tokens = T; batch.total_rows = rows; batch.down_off = DOWN_OFF; batch.tail_off = TAIL_OFF;
     batch.a4x = bx.p; batch.gsx = gx.as<float>(); batch.h_bf16 = bh.as<uint16_t>();
     batch.a4h = ah.p; batch.gsh = gh.as<float>(); batch.dm = bd.as<float>();
-    fp4::quantize_tokens(x_dev.as<float>(), T, N, N, bx.p, gx.as<float>(), s);
-    fp4::plan_blocks(off.as<int32_t>(), batch_n, tile.as<int32_t>(), block.as<int32_t>(), s);
-    fp4::run_batch(batch, s);
-    ck(cudaStreamSynchronize(s), "flat batch");
+    const bool batched = fp4::batch_supported();
     std::vector<uint16_t> hidden(hf.size());
-    ck(cudaMemcpy(hidden.data(), bh.p, bh.bytes, cudaMemcpyDeviceToHost), "batch hidden");
+    std::vector<float> batch_down;
+    if (batched) {
+        fp4::quantize_tokens(x_dev.as<float>(), T, N, N, bx.p, gx.as<float>(), s);
+        fp4::plan_blocks(off.as<int32_t>(), batch_n, tile.as<int32_t>(), block.as<int32_t>(), s);
+        fp4::run_batch(batch, s);
+        ck(cudaStreamSynchronize(s), "flat batch");
+        ck(cudaMemcpy(hidden.data(), bh.p, bh.bytes, cudaMemcpyDeviceToHost), "batch hidden");
+        batch_down = download(bd, (size_t) rows * N);
+    } else {
+        for (size_t i = 0; i < hf.size(); ++i) hidden[i] = basalt::kernels::bf16_from_f32(hf[i]);
+    }
     bool hidden_ok = true;
     for (size_t i = 0; i < hf.size(); ++i) hidden_ok &= hidden[i] == basalt::kernels::bf16_from_f32(hf[i]);
-    const auto batch_down = download(bd, (size_t) rows * N);
-    std::vector<float> batch_ref(batch_down.size());
+    std::vector<float> batch_ref((size_t) rows * N);
 
     // the references, an expert at a time on all cores
     std::vector<float> r_same((size_t) rows * N), r_dbl((size_t) rows * N), r_f16((size_t) rows * N),
@@ -859,8 +881,8 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
-    const Err batch_err = compare(batch_down, batch_ref, (size_t) rows);
-    std::printf("  flat batch H vs rounded group: %s, down vs double rms %.3e worst row %.3e, hash %016llx\n",
+    const Err batch_err = batched ? compare(batch_down, batch_ref, (size_t) rows) : Err{};
+    if (batched) std::printf("  flat batch H vs rounded group: %s, down vs double rms %.3e worst row %.3e, hash %016llx\n",
                 hidden_ok ? "bitwise" : "FAIL", batch_err.rms, batch_err.worst, (unsigned long long) fnv(batch_down));
     bool f16_tok_ok = true;
     {

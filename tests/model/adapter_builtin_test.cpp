@@ -157,6 +157,8 @@ int main(int argc, char** argv) {
         check(key == "mistral5-72x512", "mistral5 counts its next-token layer apart from its 72 blocks");
         check(m5->shipped_profiles(key) == std::vector<std::string>{key + ".prof"}, "mistral5 72 x 512 ships its routing order");
         check(argc > 1 && core::missing_shipped_profile(argv[1], m5->shipped_profiles(key)).empty(), "mistral5: its profile is in data/profiles");
+        check(!m5->shipped_profile_by_default(), "mistral5: its profile is opt-in");
+        check(core::profiles_read(m5->shipped_profiles(key), key, false).empty(), "mistral5: a start without the flag needs no profile");
     }
     if (model::find_adapter("qwen4exp")) {
         check(pack_key("qwen4exp", 49, 1, 512) == "qwen4exp-48x512", "qwen4exp: 49 blocks hold one next-token layer");

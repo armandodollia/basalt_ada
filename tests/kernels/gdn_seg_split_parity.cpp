@@ -195,7 +195,9 @@ int main() {
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};
-    const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
+    // {16,16},{9,9},{10,10}: multi-segment mixes whose TOTAL rows exceed kSegMaxT;
+    // the existing mixes topped out at 16 total rows, so this shape was untested.
+    const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}, {16, 16}, {9, 9}, {10, 10}};
     for (const Geo& g : {big, small})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);

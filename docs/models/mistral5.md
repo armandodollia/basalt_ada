@@ -30,8 +30,9 @@ python3 tools/convert/convert.py \
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
-- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding and
-  the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
+- Routers, latent projections, decay and beta projections, the indexer's keys and head weights, the token embedding,
+  the vision tower's patch embedding: BF16 as stored. Vision tower matrices (layers, merger, adapter): Q8_0 (int8 codes,
+  an fp16 scale per 32 values), one rounding from BF16. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
 ## Architecture
@@ -158,8 +159,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
 
 ## Vision
 
-`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights (3.1 GiB) staged in
-page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert copies while it is encoded and gives them back
+`--vision dynamic` is the one image mode: the encoder runs in the engine, on the main card, with its weights staged in
+page-locked RAM, 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B (3.112 GiB) for a pack made before the
+matrices were quantized; a picture borrows up to 0.88 GiB of the card from the expert copies while it is encoded and gives
+them back
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
@@ -167,8 +170,11 @@ pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two
 turns later; decode speed after the pictures is within a few percent of what it was before them. `tools/mistral5_vision_gate.py`
-runs them against a server; the encoder's rows against a float32 reference of the tower
-([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`.
+runs them against a server; the encoder's rows against one common float32 reference of the tower
+([precision](../precision/mistral5.md#where-each-stage-rounds)) with `tools/mistral5_vision_parity.py`: over three pictures the
+BF16 pack's cosine averages 0.9961 to 0.9986 (relative L2 error 0.036 to 0.109) and the Q8_0 pack's 0.9960 to 0.9972
+(0.068 to 0.086), and the two packs' own rows differ by 0.081 to 0.116 relative L2. No image KLD is quoted: the quality
+suite is text-only and refuses an image.
 
 ## Long prompts
 
@@ -191,7 +197,7 @@ peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
 MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
 draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
-the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
+the other (the hot ones when `--expert-profile` ranks them, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
 computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
 reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
 no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).

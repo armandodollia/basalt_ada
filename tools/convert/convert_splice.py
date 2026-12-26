@@ -618,7 +618,8 @@ def add_dspark(a) -> None:
         die(f"missing input: {pack}")
     if a.roll_back:
         try:
-            undo_append(str(pack), a.undo_dir)
+            from legacy_pack import is_undo_dir, undo_legacy_pack
+            (undo_legacy_pack if is_undo_dir(a.undo_dir) else undo_append)(str(pack), a.undo_dir)
         except (ValueError, OSError) as e:
             die(str(e))
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")

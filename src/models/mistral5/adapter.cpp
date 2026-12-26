@@ -47,6 +47,8 @@ public:
         return {key + ".prof"};
     }
     bool block_count_has_nextn() const override { return false; }
+    // it costs a little quality (docs/precision/mistral5.md, Expert profile)
+    bool shipped_profile_by_default() const override { return false; }
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;

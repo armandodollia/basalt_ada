@@ -11,8 +11,10 @@ an MTP block and a Pixtral vision tower) straight from Mistral's consolidated re
                           from BF16
                         - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
+                        - vision tower matrices (layers, merger, adapters): Q8_0 (type 8), blocks of 32 with an fp16
+                          scale, one rounding from BF16; the loader still reads the older packs' BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
-                          vision tower: BF16 as stored
+                          the patch embedding: BF16 as stored
                         - norms, convolutions, decays, residual logits, router biases: F32
   tokenizer/*, meta   from params.json and tekken.json (tiktoken ranks as byte-level BPE merges)
 
@@ -47,7 +49,7 @@ from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 ARCH = "mistral5"
 MXFP4, MXFP8 = 39, 46
 ITEM_BYTES = {"BF16": 2, "F32": 4, "U8": 1}
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -198,8 +200,11 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, vision_type: str = "Q8_0"):
+        if vision_type not in ("Q8_0", "BF16"):
+            raise S.ConvertError(f"vision matrices: {vision_type!r}, expected Q8_0 or BF16")
         self.ck, self.g = ck, g
+        self.vision_type = vision_type
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
@@ -288,6 +293,17 @@ class Plan:
         self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
                  "mxfp8_own" if own else "mxfp8_release")
 
+    def q8_0_cat(self, name, srcs, rows, cols):
+        """Q8_0 (ggml blocks of 32: an fp16 scale then 32 int8 codes, 34 bytes) from BF16 rows, one rounding."""
+        if cols % 32:
+            raise S.ConvertError(f"{name}: {cols} columns, Q8_0 needs a multiple of 32")
+        for s, r in zip(srcs, rows):
+            self.ck.need(s, "BF16", [r, cols])
+
+        def fn():
+            return b"".join(S.q8_0(self.ck.values(s)) for s in srcs)
+        self.add(name, "Q8_0", [sum(rows), cols], fn, "q8_0")
+
     def sdsa(self, b, p, H, q_rows, g):
         a = p + "attention."
         self.mx(b + "attn_qkv", [a + "wq.weight", a + "wk.weight", a + "wv.weight"],
@@ -321,26 +337,28 @@ class Plan:
         ps = int(ve["patch_size"])
         self.bf16("v.patch_embd", "vision_encoder.patch_conv.weight", [W, 3, ps, ps])
         self.f32("v.ln_pre", "vision_encoder.ln_pre.weight", [W])
+        # a pack made before the tower was quantized holds its matrices BF16; --verify follows the pack's type
+        mat = self.q8_0_cat if self.vision_type == "Q8_0" else self.bf16_cat
         for l in range(int(ve["num_hidden_layers"])):
             p, b = f"vision_encoder.transformer.layers.{l}.", f"v.blk.{l}."
             self.f32(b + "attn_norm", p + "attention_norm.weight", [W])
             self.f32(b + "ffn_norm", p + "ffn_norm.weight", [W])
-            self.bf16_cat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
-                                           p + "attention.wv.weight"], [W, W, W], W)
-            self.bf16(b + "attn_out", p + "attention.wo.weight", [W, W])
-            self.bf16_cat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
-            self.bf16(b + "ffn_down", p + "feed_forward.w2.weight", [W, F])
+            mat(b + "attn_qkv", [p + "attention.wq.weight", p + "attention.wk.weight",
+                                 p + "attention.wv.weight"], [W, W, W], W)
+            mat(b + "attn_out", [p + "attention.wo.weight"], [W], W)
+            mat(b + "ffn_gate_up", [p + "feed_forward.w1.weight", p + "feed_forward.w3.weight"], [F, F], W)
+            mat(b + "ffn_down", [p + "feed_forward.w2.weight"], [W], F)
         m = int(ve["spatial_merge_size"])
         self.f32("v.pre_proj_norm", "pre_mm_projector_norm.weight", [W])
-        self.bf16("v.merger", "patch_merger.merging_layer.weight", [W, W * m * m])
-        self.bf16("v.adapter_in", "vision_language_adapter.w_in.weight", [self.g.n_embd, W])
-        self.bf16("v.adapter_out", "vision_language_adapter.w_out.weight", [self.g.n_embd, self.g.n_embd])
+        mat("v.merger", ["patch_merger.merging_layer.weight"], [W], W * m * m)
+        mat("v.adapter_in", ["vision_language_adapter.w_in.weight"], [self.g.n_embd], W)
+        mat("v.adapter_out", ["vision_language_adapter.w_out.weight"], [self.g.n_embd], self.g.n_embd)
 
     # ---- bytes
     @staticmethod
     def type_bytes(type_name, shape):
         n = int(np.prod(shape))
-        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
+        return {"F32": 4 * n, "Q8_0": n // 32 * 34, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
     def mx_jobs(self, spec):
         _, srcs, rows, cols, own = spec

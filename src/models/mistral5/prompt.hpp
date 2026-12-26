@@ -80,7 +80,7 @@ public:
 
     /// Before a pass of up to `rows` rows of a read with `left` rows to go (these included): the tier lends the room, the
     /// buffers (for up to kMaxChunk rows a chunk) and the staging open and the experts' tables are written. Nothing when
-    /// already begun with buffers that wide, or, in slices, with a plan made for at least `left` rows.
+    /// already begun with buffers that wide, or, in slices, with a plan made for at least `left` rows, and no windows ran since.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(cudaStream_t st, int rows, int left, bool& windows, std::string& err);
     /// The rows a chunk of the open buffers takes.
@@ -116,6 +116,8 @@ public:
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    /// Decode windows ran while the path was open: they can move the tier's copies the open tables point at, so begin() opens anew.
+    void windows_ran() { aged_ = began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
@@ -170,6 +172,7 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
+    bool aged_ = false;                 // windows_ran()
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     int cap_ = kMaxChunk;               // the widest a fresh read tries: less after a sliced chunk's buffers did not allocate

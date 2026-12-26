@@ -36,8 +36,9 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
-/// --vision: the encoder's BF16 weights staged in page-locked RAM once; an encode streams them through the card a layer at
-/// a time and takes its work buffers for the picture, then gives them back.
+/// --vision: the encoder's weights (Q8_0 matrices, or BF16 in a pack made before they were quantized) staged in
+/// page-locked RAM once; an encode streams them through the card a layer at a time, decoding a layer's matrices to BF16 in
+/// its staging buffer, and takes its work buffers for the picture, then gives them back.
 class ImageEncoder {
 public:
     ImageEncoder();

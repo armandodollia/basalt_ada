@@ -57,7 +57,7 @@ themselves have the same bits solo and batched ([greedy identity](quality.md#gre
 
 | Path | Format | Rounding |
 |---|---|---|
-| Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
+| FP16 products: dense projections, experts on the FP16 path, the native PLE keys | fp16 weights and activations, cuBLAS, fp32 accumulate; in a build below sm_90 those of 512 outputs or more sum 64 columns at a time in fp16 and the partial sums in fp32 (a sum that leaves fp16's range is made again in fp32) | fp16 activations; fp16 partial sums: about 5e-4 of a row's rms, under a third of the rounding of a bf16 row |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
 | Routed experts, fused int8 (native packs, chunks of 2,048 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 gate/up (uniform, plus IQ2_S+IQ2_XXS on v1), Q2_0, IQ4_NL or Q8_0 down (plus Q4_K down where 256 divides expert width) | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |

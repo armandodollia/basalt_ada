@@ -389,18 +389,17 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.expert_profile = o.expert_profile;
     const std::string key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
                                                           adapter.block_count_has_nextn());
-    {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
-        std::vector<std::string> need;
-        for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
-        }
-        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
+    const bool own_profile = o.expert_profile.empty() && adapter.shipped_profile_by_default();
+    {   // what the engine ships for this pack must be there, the main one only where the start reads it
+        const std::string miss = basalt::core::missing_shipped_profile(
+            basalt::platform::install_root() + "/data/profiles",
+            basalt::core::profiles_read(adapter.shipped_profiles(key), key, own_profile));
         if (!miss.empty()) {
             err = miss;
             return false;
         }
     }
-    if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
+    if (own_profile) {   // the engine's own for this model, when it ships one
         const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
         uint64_t bytes = 0;
         if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;

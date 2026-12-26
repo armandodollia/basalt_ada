@@ -13,7 +13,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16 |
 | DeltaProduct projections, output head | MXFP8 with the smallest power-of-two scale per 32 values that brings the largest magnitude within 448, rounded once from BF16 |
 | Routers, latent projections, decay and beta projections, the indexer's keys and head weights, token embedding | BF16 as stored |
-| Vision tower, merger, adapter | BF16 as stored |
+| Vision tower matrices (layers, merger, adapter) | Q8_0 (int8 codes, an fp16 scale per 32 values), one rounding from BF16; the patch embedding stays BF16 |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
 | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
@@ -53,10 +53,20 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
   With `--route-tail-skip` this does not hold: what a decode window drops depends on all its rows, drafted ones included
   ([below](#route-tail-skip)).
-- **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
-  same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
-  the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
-  Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
+- **Vision:** the encoder's matrices are Q8_0 in the pack and decoded to BF16 when a layer is staged on the card; the
+  activations are BF16 with FP32 accumulation, so the products read BF16 values of the Q8_0 weights. The encoder's
+  page-locked host copy (`host_bytes` in `vision.cpp`) is 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B
+  (3.112 GiB) for a pack made before the matrices were quantized, which still loads (its matrices are BF16 as stored). The
+  device region a picture borrows rises from 0.853 GiB (BF16) to 0.878 GiB (Q8_0): the staging is still BF16 and the
+  packed bytes are decoded through one raw buffer. Against one common float32 reference of the tower (the BF16 pack's
+  weights), over three pictures: the BF16 pack's rows' cosine averages 0.9961 to 0.9986 and its relative L2 error is 0.036
+  to 0.109; the Q8_0 pack's averages 0.9960 to 0.9972 and 0.068 to 0.086. The two packs' own rows differ by 0.081 to
+  0.116 relative L2 and mean cosine 0.994 to 0.997. `tools/mistral5_vision_parity.py` scores a pack against `--ref-pack`'s
+  weights and compares two runs' rows with `--pair`, so both packs are held against the same reference. Single rows of
+  small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision). The quality
+  suite scores text only and refuses a request with an image, so no KLD, top-1 or PPL number is quoted for the image
+  path; the end-to-end check is the picture gate (`tools/mistral5_vision_gate.py`), which asks the same pictures of both
+  packs and saves both answers for `--compare`.
 
 ## Quality against the reference
 
@@ -85,6 +95,22 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+## Expert profile
+
+`--expert-profile data/profiles/mistral5-72x512.prof` (**changes output**, off by default) starts with the experts on the card
+that 28 held-out prompts used most, instead of the file's own order. The weights are the same, but the card and the CPU round an
+expert's products differently, so another placement gives other output. The whole suite on an 8 GB RTX 4070 laptop, paired with
+two runs without the profile:
+
+| | with the profile | without | without, second run |
+|---|---:|---:|---:|
+| Mean KLD | 0.005907 ± 0.000158 | 0.005868 ± 0.000156 | 0.005860 ± 0.000155 |
+| KLD increase with it, paired | | +0.000039 ± 0.000018 | +0.000047 ± 0.000017 |
+| Top-1 agreement | 97.316 ± 0.062 % | 97.328 ± 0.060 % | 97.325 ± 0.061 % |
+| PPL ratio | 1.005204 ± 0.000201 | 1.005204 ± 0.000193 | 1.005164 ± 0.000188 |
+
+The two runs without it differ by 0.000008 ± 0.000019.
 
 ## Tight staging
 
