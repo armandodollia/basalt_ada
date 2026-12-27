@@ -59,6 +59,7 @@ struct CommonOptions {
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
+    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
     std::string ablate_file;
@@ -143,7 +144,8 @@ struct CommonOptions {
     int mtp_max_t = model::flag_default::mtp_max_t;
     /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
     /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
-    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    /// fixed costs, and a drafter that moves its experts keeps a fixed set, so greedy requests replayed one at a time repeat
+    /// their text and expert placement.  For benchmarks.
     bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
@@ -180,6 +182,13 @@ struct CommonOptions {
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host
     /// RAM); the KV cache itself is positional and stays where it is.
     int prompt_cache = model::flag_default::prompt_cache;
+    // Keep only exact prefill snapshots when the decoder changes recurrent state.
+    bool prefill_only_cache = false;
+    // LPTune: the learned recurrent-state edit, one per continuing response. Opt-in; off by default.
+    bool lptune = false;
+    std::string lptune_file;
+    float lptune_strength = 1.0f;
+    bool lptune_strength_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;

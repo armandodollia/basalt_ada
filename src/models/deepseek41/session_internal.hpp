@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -133,6 +134,12 @@ public:
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
+    /// --short-text-guard: a text's first token runs alone and a window ends where the text stops being short, so rows route
+    /// alike at any width.
+    int window_limit(int64_t pos) const override {
+        if (!m_.tiers().short_text_guard || pos >= kShortText) return 0;
+        return pos == 0 ? 1 : (int) (kShortText - pos);
+    }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -300,23 +307,33 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+        if (!exec && graph_pause_ > 0) {
+            --graph_pause_;
+            return body();
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
             const bool ok = body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            if (!ok || ce != cudaSuccess) {
-                if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+            // no node priorities: with them, identical runs gave different logits on Ada (upstream #4044)
+            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
+            if (g) cudaGraphDestroy(g);
+            if (!ok) return false;
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause_ = kGraphPause;
+                basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
+                return body();
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
-            cudaGraphDestroy(g);
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph capture: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
@@ -387,6 +404,12 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
+    std::vector<float*> head_bias_;
+    int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
+    int64_t read_end_ = 0;       // the length of the prompt being read, its last token (the first window's) included
+    int64_t window_end_ = 0;     // the same while its rows run as windows, else 0
+    bool set_head_bias(bool guarded);
     core::ExpertTier* lossy_ = nullptr;   ///< in a decode window with --route-tail-skip / --route-prior on: the tier
     static constexpr int kHistoryCap = 4096;
     struct DrawnPack {

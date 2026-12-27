@@ -2,6 +2,7 @@
 // blocks' launches and the draw.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -145,6 +146,12 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
 }
 
+// A copy of the state at the mark: the read fails when it cannot be made, so no checkpoint is handed over without it.
+void Session::keep_marked(float* to, const float* from, size_t bytes) {
+    if (const cudaError_t e = cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToDevice, stream_); e != cudaSuccess)
+        throw std::runtime_error("cannot keep the state at the checkpoint: " + core::cuda_error_text(e));
+}
+
 // The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
 // rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
 // segment's rows on its session's state and records.
@@ -181,9 +188,22 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
+        const int cut = mark_.rows;
+        if (cut > 0) {   // the history at the mark, from the inputs before they are prepared in place
+            const size_t hist = (size_t) (s.conv - 1) * cc;
+            float* kept = rec_in_ + (size_t) b.state * hist;
+            keep_marked(kept, cst, hist * 4);
+            gdp_conv_commit(w.proj, P, 0, kept, 1, cut, s, stream_);
+        }
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-        gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        if (cut > 0) {
+            gdp_scan_prompt(w.proj, P, ab, lab, st, st, cut, s, w.go, stream_);
+            keep_marked(gs_win_ + (size_t) b.state * sf, st, sf * 4);
+        }
+        if (cut < rows)
+            gdp_scan_prompt(w.proj + (size_t) cut * P, P, ab + (size_t) cut * lab, lab, st, st, rows - cut, s,
+                            w.go + (size_t) cut * s.out_cols(), stream_);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
@@ -312,7 +332,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, the experts on the card, staged or the CPU's
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         if (!choose) prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -324,6 +344,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 // `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the CPU's rows of a routed-only chunk
     if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
@@ -401,7 +422,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
         bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     }
     bk::NativeExpertLayout L = m_.pack().experts[(size_t) mw.layer].layout;
-    L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    L.colmajor_down = m_.tier() && m_.tier()->fmt(mw.layer).sparse_down;
     L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,

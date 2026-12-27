@@ -60,6 +60,8 @@ constexpr int kMaxSecondCards = 4;
 /// The drafter's weights ride with the card that runs it (context_policy.hpp's choose_drafter_card): its scratch takes
 /// this much beside them whatever the session count.
 constexpr uint64_t kDrafterScratch = 1ull << 30;
+/// A graph that found no device memory runs its kernels one by one, for so many launches before the card is asked again.
+constexpr int kGraphPause = 4096;
 /// The device bytes `name` takes as it loads (the tensor loop's own roundings: the BF16 routers widen to F32).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t);
 /// The device bytes the drafter's weights take on its card (its scratch is kDrafterScratch beside them): the dspark
@@ -210,6 +212,9 @@ public:
     int tier_layers(int card = 0) const { return tier_n_[(size_t) card]; }
     /// The prompt path's and the images' host buffers, allocated before the RAM tier is sized.
     PromptHost& prompt_host() const { return prompt_host_; }
+    /// Layer il's router bias with the first token's experts barred (first_token_experts.hpp), on the layer's card, which is
+    /// current: made at the first call, so not before the weights are loaded. The layer's own where the table names none.
+    const float* guarded_bias(int il);
     /// The image encoders' cuBLAS handle, opened by the expert tier at load when images are on.
     VisionBlas& vision_blas() const { return vision_blas_; }
 
@@ -244,6 +249,7 @@ private:
     std::array<int, 2> tier_n_ {0, 0};        ///< the MoE layers each card's tier holds
     model::LoadRequest tiers_;
     mutable PromptHost prompt_host_;   // before the tier: the tier goes first
+    std::vector<float*> guarded_bias_;   // [layer] guarded_bias's, null where not made (two cards' stages own disjoint layers)
     mutable uint32_t split_ram_only_mask_ = 0;   // bits of cards whose tiers reported 0 file-backed experts
     mutable std::array<SharedTier, 2> shared_tier_;
     mutable std::array<std::shared_ptr<void>, 2> decode_iws_;

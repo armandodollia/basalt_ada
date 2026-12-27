@@ -133,6 +133,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 }  // namespace basalt::kernels
 
 #include "qsa_prompt_union_tile.cuh"
+#include "qsa_prompt_union_ada.cuh"
 #include "qsa_prompt_union_split_d.cuh"
 #include "qsa_prompt_union_nvfp4.cuh"
 
@@ -149,7 +150,7 @@ bool split_d_ready() {
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
+                                 (int) sizeof(SplitSmem<Q8>) + kSmemShift) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -157,6 +158,17 @@ bool split_d_ready() {
     }
     return true;
 }
+// The walk's kernel and shared memory: kIntegerQk builds sum an int8 pool's QK as integers.
+#if BASALT_CUDA_CC < 90
+constexpr bool kIntegerQk = true;
+#else
+constexpr bool kIntegerQk = false;
+#endif
+template <bool Q8, bool GATE, bool BF> constexpr auto union_attn() {
+    if constexpr (Q8 && kIntegerQk) return union_attn_i8_kernel<GATE, BF>;
+    else return union_attn_kernel<Q8, GATE, BF>;
+}
+template <bool Q8> constexpr int kUnionSmem = Q8 && kIntegerQk ? (int) sizeof(UnionI8Smem) : (int) sizeof(UnionSmem<Q8>) + kSmemShift;
 template <bool Q8, bool GATE, bool BF>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
@@ -164,8 +176,8 @@ bool union_attn_ready() {
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
+        if (cudaFuncSetAttribute(union_attn<Q8, GATE, BF>(), cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 kUnionSmem<Q8>) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -181,7 +193,7 @@ bool split_d_nvfp4_ready() {
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(split_d_nvfp4_kernel<GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(SplitNv4Smem)) != cudaSuccess) {
+                                 (int) sizeof(SplitNv4Smem) + kSmemShift) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -195,7 +207,7 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!split_d_ready<Q8, GATE, BF>()) return false;
-    const int bytes = (int) sizeof(SplitSmem<Q8>);
+    const int bytes = (int) sizeof(SplitSmem<Q8>) + kSmemShift;
     // One KV head's pages stay resident across neighboring query CTAs (z is the head).  Launched as a programmatic
     // dependent of the union walk just before it: the two share no bytes (split-D reads the tiles the union kernel
     // wrote before the walk began, and writes only the rows of the tiles the walk skips), so it needs no grid
@@ -229,8 +241,8 @@ template <bool Q8, bool GATE, bool BF>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
-    const int bytes = (int) sizeof(UnionSmem<Q8>);
-    union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    auto* kernel = union_attn<Q8, GATE, BF>();
+    kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, kUnionSmem<Q8>, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
@@ -240,7 +252,7 @@ bool launch_split_d_nvfp4(const void* q, const QsaAttnPools& pools, const int32_
                           int64_t cap, int64_t n_q, const QsaShapes& s, float* attn, const void* qf, uint16_t* o16,
                           RowQ rq, cudaStream_t st) {
     if (!split_d_nvfp4_ready<GATE, BF>()) return false;
-    const int bytes = (int) sizeof(SplitNv4Smem);
+    const int bytes = (int) sizeof(SplitNv4Smem) + kSmemShift;
     split_d_nvfp4_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;

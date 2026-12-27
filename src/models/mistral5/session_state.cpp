@@ -306,6 +306,14 @@ size_t Session::running_bytes() const {
     return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
 }
 
+void Session::running_view(core::RunningState& st, bool marked) const {
+    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
+    st.regions.push_back({marked ? gs_win_ : gs_, gs_floats_ * 4});
+    st.regions.push_back({marked ? rec_in_ : gconv_, conv});
+    if (m_.mtp()) st.regions.push_back({marked ? tap_ : h_last_, (size_t) g_.n_embd * 4});
+    st.stream = stream_;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative checkpoint position"};
     std::string err;
@@ -315,12 +323,9 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
-    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, conv});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
-    st.stream = stream_;
+    running_view(st, false);
     if (m_.tp2()) {
+        const size_t conv = st.regions[1].bytes;
         st.head = {'T', 'P', '2', 1};
         st.peer_regions.push_back({r1_.gs, gs_floats_ * 4});
         st.peer_regions.push_back({r1_.gconv, conv});
@@ -384,6 +389,29 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return ok1;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    return {};
+}
+
+// A slot takes the start of another slot's conversation: its cells card to card, then the caller restores the checkpoint
+// at `positions`. Cells below a checkpoint never change, so the source may be decoding.
+bool Session::copies_cells() const { return m_.slots() > 1 && !m_.tp2(); }
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* f = dynamic_cast<const Session*>(&from);
+    return f != nullptr && f != this && &f->m_ == &m_ && copies_cells() && positions > 0 && positions <= f->backed_;
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions)) return {model::Status::Error, "mistral5: that slot's cells cannot be copied"};
+    Session& f = static_cast<Session&>(from);
+    if (model::Result r = ensured(positions); !r.ok()) return r;
+    if (positions > f.backed_) return {model::Status::Error, "mistral5: the other slot gave its cells up"};   // to make the room above
+    if (cudaStreamSynchronize(f.stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: the session stream failed"};
+    // on the session's stream and waited for: a plain card-to-card copy returns before it is done
+    if (cudaMemcpyAsync(cells_, f.cells_, (size_t) positions * (size_t) cs_, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: copying another slot's cells failed"};
     return {};
 }
 

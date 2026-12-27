@@ -112,6 +112,7 @@ struct LoadRequest {
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     bool prompt_replay = false;       ///< a read's layers past that one run its last window of rows only (changes output)
+    bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
     bool vram_reserve_given = false;  ///< --vram-reserve-mib passed on the command line (honour even below a model's default floor)
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
@@ -119,6 +120,7 @@ struct LoadRequest {
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
+    bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
     std::string ablate_file;          ///< --ablate FILE: an external direction bank
@@ -129,6 +131,8 @@ struct LoadRequest {
     int64_t kv_floor = 0;             ///< --kv-pool: the KV held from start as a floor, in tokens (core::kKvFloorFull: all of it); 0: none, the pool is elastic
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    std::string lptune_file;          ///< --lptune-file: the adapter file (empty: beside the pack)
+    float lptune_strength = 0.f;      ///< --lptune-strength: the edit scale (0: the edit does not run)
 };
 
 struct DecodeRequest {
@@ -150,6 +154,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// Row zero consumes the first generated token, after every prompt row has committed.
+    bool first_continuation = false;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -193,6 +199,10 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, for a model with checkpoints_inside(): the running state after this position, inside the tokens and not at
+    /// their end, goes to `checkpoint` on the calling thread before prefill_chunk returns; the read does not stop there.
+    int64_t checkpoint_at = -1;
+    std::function<bool(int64_t pos, const core::RunningState& state, std::string& error)> checkpoint;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -360,6 +370,9 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether prefill_chunk takes a checkpoint inside its tokens (PrefillRequest::checkpoint_at). Such a model never reads
+    /// beside running windows on another thread (prefill_beside_rows).
+    virtual bool checkpoints_inside() const { return false; }
     /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
     virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
@@ -487,6 +500,9 @@ public:
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions) { (void) shapes; (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// Replay the recurrent-state edit at `pos` while a same-reply continuation rebuilds its state, before the
+    /// reply's tokens are read again. True when the model has no edit or it applied.
+    virtual Result replay_lptune(int64_t pos) { (void) pos; return {}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).

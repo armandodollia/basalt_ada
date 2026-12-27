@@ -537,7 +537,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         if (shared_out && nhits) {
             cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
-            if (!exec) {
+            if (!exec && graph_pause_ > 0) {
+                --graph_pause_;
+                gpu_share();
+            } else if (!exec) {
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                     err = "deepseek41: cannot capture a layer's experts";
@@ -547,12 +550,17 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 const cudaError_t ce = cudaStreamEndCapture(st, &g);
                 const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
                 if (g) cudaGraphDestroy(g);
-                if (ci != cudaSuccess) {
+                if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                    (void) cudaGetLastError();
+                    exec = nullptr;
+                    graph_pause_ = kGraphPause;
+                    gpu_share();
+                } else if (ci != cudaSuccess) {
                     err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);
                     return false;
                 }
             }
-            if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
+            if (exec && core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
                 err = "deepseek41: launching a layer's experts failed";
                 return false;
             }

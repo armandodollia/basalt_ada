@@ -178,6 +178,9 @@ public:
 private:
     friend class Session;
     friend class PromptRead;
+    float* lptune_weights_ = nullptr;
+    bool load_lptune(std::string& error);
+    bool edit_response(int slot, const basalt::model::DecodeRequest& request, std::string& error);
     using Context::o;
     using Context::model_file;
     using Context::err;
@@ -323,6 +326,10 @@ private:
     float fast_decay{};
     bool peer_excl{};
     bool xq_across{};
+    int xq_pools = 0;                  // how many expert sizes the pack has, when layers of one size share their slots on one card (else 0)
+    std::vector<int32_t> xq_pool_of;   // each layer's size, 0 .. xq_pools - 1
+    int64_t xq_win_ = 0;               // the window count at the last round
+    std::vector<int32_t> ahead_res_;   // rank_ahead: the residency once the copies in flight have landed
     std::vector<XSwap> xq{};
     int xq_stage{};
     bool xq_saturated{};
@@ -824,6 +831,7 @@ private:
     int init_prompt();
     int init_verify();
     int init_tiers();
+    void share_slots();
     int init_memory();
     int capture_windows();
 };

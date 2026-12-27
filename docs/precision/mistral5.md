@@ -37,10 +37,19 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
+  values); the experts run grouped by expert against their MXFP4 bytes in place, with the same MXFP8 activations, except for the few pairs
+  of a short read that the CPU computes ([Routed reads](#routed-reads)). Below compute
+  capability 10.0 each 32 inputs of an expert's product sum in FP16, the weights halved so that no sum can overflow, and those
+  sums add up in FP32: within 2.3e-4 of the summed magnitudes of a double reference. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
   a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
   FP32 bits; both are within 1e-6 of an FP64 reference.
+- **System prompt's checkpoint:** On one card, a text prompt with more than 128 tokens to read up to the system prompt's end is not
+  split there: the checkpoint keeps the state the pass computed up to that row, and the first chat's logits do not depend on it.
+  Other reads, and all with `--reproducible`, are split at that row. A chat that resumes runs its own rows in other passes than a
+  full read, so its state and logits are rounded differently. Measured RTX 4090, KLD against the full read from the top 20:
+  with 13 further rows 0.0066, where a split read gives 0.0015 (46 chats); with 493 or more 0.0086 against 0.0088, no
+  difference measured (166 chats).
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
@@ -111,6 +120,20 @@ two runs without the profile:
 | PPL ratio | 1.005204 ± 0.000201 | 1.005204 ± 0.000193 | 1.005164 ± 0.000188 |
 
 The two runs without it differ by 0.000008 ± 0.000019.
+
+## Routed reads
+
+A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts copies in only the experts its rows chose
+([Prompt and decode](../models/mistral5.md#prompt-and-decode)). An expert off the card that at most eight of a layer's pairs chose
+runs on the CPU, with a decode window's arithmetic, so which experts sit on the card moves the rounding of these reads, as it does
+in decode. Without that share the reads give the same bits as copying every expert.
+Scored against the decode windows over the last 256 rows of 40 texts of 600 to 2,040 tokens (code, documentation, logs; `sm_89`,
+24 GB, ± one standard error):
+
+| | every expert | routed | paired difference |
+|---|---:|---:|---:|
+| Mean KLD | 0.00560 | 0.00557 | −0.00003 ± 0.00011 |
+| Top-1 agreement | 96.71 % | 96.67 % | |
 
 ## Tight staging
 

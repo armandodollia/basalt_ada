@@ -2,6 +2,7 @@
 // norms' BF16 weights made fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV
 // pool.
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/ablation.hpp"
 
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
@@ -370,6 +371,9 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
+// kernels' modules, library handles and streams, where a start does not count each region
+constexpr uint64_t kUncounted = 256 * kMiB;
+
 // One plain GGUF slot: attach_bytes includes lay_own. Budget the same three page-rounded
 // regions and graph allowance as attach(). place_native still protects against allocator drift.
 static bool exact_slot(const Geometry& g, int sessions, bool drafter) {
@@ -387,7 +391,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : 256 * kMiB);
+    return attach_bytes(p, context, kv, sessions, drafter, rows) + (exact_slot(g, sessions, drafter) ? 0 : kUncounted);
 }
 
 namespace {
@@ -489,6 +493,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    AblationBank ablation;
+    uint64_t ablation_bytes = 0;
+    if (!req.ablate_file.empty()) {
+        if (!load_ablation_file(req.ablate_file, g.n_layers, g.n_embd, ablation, err)) return fail(err);
+        ablation_bytes = (uint64_t) (ablation.attn_active + ablation.mlp_active) * (uint64_t) E * sizeof(float);
+    }
     if (g.native) {
         const bool draft = req.draft && g.draft.layers > 0;
         size_t free = 0, total = 0;
@@ -501,7 +511,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                               (uint64_t) reserve.mib * kMiB + vision_room(pack_, req.vision, draft) +
                               conversation_budget(pack_, want, kv_, slots, draft, gran) +
                               slot_room(g, req.sessions, kv_, draft);
-        uint64_t weights = card_weights(pack_, want, draft);
+        uint64_t weights = card_weights(pack_, want, draft) + ablation_bytes;
         const uint64_t pinned = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
                                              weights, &mapped_);
         if (weights > free || need > free - weights)
@@ -575,6 +585,20 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
+        if (!ablation.layers.empty()) {
+            const auto up_vec = [&](const std::vector<float>& v, float sc, const float*& dst, float& ds) {
+                if (v.empty()) return true;
+                const size_t nb = (size_t) E * sizeof(float);
+                float* d = static_cast<float*>(device_buf(nb));
+                if (!d || core::device_copy(d, v.data(), nb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+                dst = d, ds = sc, weight_bytes_ += nb;
+                return true;
+            };
+            const AblationLayer& al = ablation.layers[(size_t) l];
+            if (!up_vec(al.attn, al.attn_scale, w.ablate_attn, w.ablate_attn_s) ||
+                !up_vec(al.mlp, al.mlp_scale, w.ablate_mlp, w.ablate_mlp_s))
+                return fail("out of device memory for ablation at layer " + std::to_string(l));
+        }
         if (g.native || pack_.mx8) continue;   // no static activation scales: GGUF / MXFP8 packs round per block
         const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
         const bool need_down_scale = !w.stq_down.blob;
@@ -591,6 +615,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             stq_dense_prepare_device();
         }
     }
+    if (!ablation.layers.empty())
+        basalt::log::info("basalt museglimmer", "ablation%s%s: %d attn, %d mlp layers active (%.2f MiB)",
+                          ablation.recipe.empty() ? "" : " ", ablation.recipe.c_str(),
+                          ablation.attn_active, ablation.mlp_active, (double) ablation_bytes / (double) kMiB);
     load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
@@ -688,7 +716,7 @@ bool MuseGlimmerModel::restore_projections() const {
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     const int cards = cut_.cards();
-    const bool cache = cards == 1 && exact_slot(geo(), std::max(1, req.sessions), has_drafter()) && !mapped_copies_.empty();
+    const bool cache = cards == 1 && geo().native && req.sessions <= 1 && !mapped_copies_.empty();
     if (cache && mapped_copies_.front().mat == &embd_)
         std::rotate(mapped_copies_.begin(), mapped_copies_.begin() + 1, mapped_copies_.end());
     if (cache && vis_.staged()) {
@@ -696,7 +724,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
         const uint64_t cached =
-            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), false, pack_.has_stq, stage_cells, pack_.mx8), region);
+            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8), region);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
             if (shared_region_) {
@@ -743,7 +771,9 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     for (auto& s : sessions)
         if (model::Result r = s->prepare(); !r.ok()) return r;
     if (cache) {
-        const uint64_t keep = one_conv(0) + floor_extras_[0];
+        // beside a drafter, what plan() leaves for the allocations nobody counts (shared_bytes) stays free too
+        const uint64_t uncounted = has_drafter() ? kUncounted : 0;
+        const uint64_t keep = one_conv(0) + floor_extras_[0] + uncounted;
         uint64_t room = pool_room(), remaining = 0, cached = 0;
         size_t count = 0;
         struct ExtraCached {

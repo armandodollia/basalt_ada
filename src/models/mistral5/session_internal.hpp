@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_mark.hpp"
 
 #include <cuda_runtime.h>
 
@@ -228,6 +229,7 @@ public:
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
+    bool checkpoints_inside() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -247,6 +249,9 @@ public:
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
+    bool copies_cells() const override;
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
@@ -334,6 +339,10 @@ private:
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0, int half = 0);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void keep_marked(float* to, const float* from, size_t bytes);
+    // The running state's regions. On one card a prompt pass leaves the buffers of a window's rows alone, so the state at
+    // the mark is kept there: `marked` names those.
+    void running_view(core::RunningState& st, bool marked) const;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
@@ -493,6 +502,8 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
+    // the position inside the read in hand whose state is copied on the way (prefill_chunk only)
+    PromptMark mark_;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

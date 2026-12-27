@@ -118,7 +118,20 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    // The end of the system prompt needs no stop of its own where the model saves its state on the way. A part short enough
+    // to be read as decode windows keeps the stop, and so does --reproducible: a chat that resumes at the checkpoint then
+    // reads its rows in the same pieces as this one.
+    root_inside = root_at - at > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr && !runtime_.o.reproducible &&
+                          runtime_.req_imgs.empty() && runtime_.slot_session(0).checkpoints_inside()
+                      ? root_at
+                      : -1;
+    // a same-reply continuation re-applies the edit at the reply boundary, once the prompt rows up to it are read;
+    // only when the read starts at or before the boundary, so a resume past it never replays at a passed position
+    int64_t lptune_at = req_reply > 0 && req_reply < n && req_reply >= resume && runtime_.o.lptune && lptune_marker()
+                            ? req_reply : -1;
+    lptune_stop_at = lptune_at;
+    std::vector<int64_t> stops{root_inside > 0 ? -1 : root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    if (lptune_at >= 0) stops.push_back(lptune_at);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -136,6 +149,12 @@ Flow Request::read_prompt() {
         const auto start = time_media ? Clock::now() : Clock::time_point{};
         const int64_t begin = at;
         const Flow flow = read_to(to);
+        if (lptune_at >= 0 && at >= lptune_at) {
+            const basalt::model::Result rr = replay_lptune_at(lptune_at);
+            if (!rr.ok()) { runtime_.err = rr.message; return Flow::error; }
+            lptune_at = -1;
+            lptune_stop_at = -1;
+        }
         if (time_media && flow == Flow::proceed && at > begin) {
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);

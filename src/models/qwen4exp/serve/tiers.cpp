@@ -208,6 +208,7 @@ SwapRankInput Engine::rank_input() {
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
+    if (xq_pools > 0) return swap_ranker_.by_pool(input, xq_pool_of, xq_pools, cap, saturation, swaps);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
@@ -215,8 +216,13 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
-    const SwapRankInput input = rank_input();
+    if (!batch_adapt || xq_stage == 1 || (xq_stage == 2 && xq_pools == 0) || (ba_win + 1) % o.adapt_every != 0) return;
+    SwapRankInput input = rank_input();
+    if (xq_stage == 2) {   // the copies in flight land before that round (batch.cpp): it reads the table with them in
+        ahead_res_ = host_res;
+        for (const XSwap& x : xq) ahead_res_[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        input.res = ahead_res_;
+    }
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
     ahead_base_ = base;
@@ -456,7 +462,7 @@ bool Engine::xq_round(bool defer_copies) {
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
         if (slot < 0) return true;
-        if (lay.has_per_expert(s.layer) && xcache.slot_offsets() != nullptr) {
+        if (xcache.slot_offsets() != nullptr) {
             const uint64_t* soff = xcache.slot_offsets();
             const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
             if (lay.blob_size(s.layer, s.in) > cap) return true;
@@ -498,7 +504,15 @@ bool Engine::xq_round(bool defer_copies) {
     const size_t n_base = std::min(swaps.size(), base);
     for (size_t i = 0; i < n_base; ++i)
         if (!plan(swaps[i])) { rollback_xq(); return false; }
-    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+    // rounds of shared slots come one or more windows apart and the counts keep the same rate by window: a round decays them by
+    // its share of the three windows a round otherwise takes, and adds that share to `heat`
+    const double thirds = xq_pools > 0 ? (double) std::clamp<int64_t>(ba_win - xq_win_, 1, 3) / 3.0 : 1.0;
+    const double decay = fast_decay, kept = thirds == 1.0 ? decay : std::pow(decay, thirds);   // (in double: near 1 the share divides small differences)
+    const float keep = (float) kept;
+    xq_win_ = ba_win;
+    // (without a decay the share's limit is the windows' own)
+    const double share = thirds == 1.0 ? 1.0 : decay == 1.0 ? thirds : (1.0 - kept) / (1.0 - decay);
+    for (size_t i = 0; i < heat.size(); ++i) heat[i] += share * (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
     if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
         // r0 is CUDA0 after the round: its victims are gone, so a peer copy of one is no second copy to drop
@@ -611,7 +625,7 @@ bool Engine::xq_round(bool defer_copies) {
         }
         xq_stage = 1;
     }
-    for (float& v : drive.d.usage) v *= fast_decay;
+    for (float& v : drive.d.usage) v *= keep;
     return true;
 }
 
@@ -897,6 +911,24 @@ int Engine::init_tiers() {
     // a drain), and the RAM pages of its experts
     xq_unsettled = false;
     return 0;
+}
+
+// One card and a pack of several expert sizes, one a layer: the layers of one size share their slots. Not when only the
+// file holds some experts at the start (`tier_spill`): the more frequent swaps can then cost more than their hits save.
+void Engine::share_slots() {
+    xq_pools = 0;
+    bool per_layer = !xq_across && !peer.valid() && xpeers.empty() && !multi_gpu && tier_spill.experts == 0;
+    for (int64_t l = 0; per_layer && l < g.n_layers; ++l) per_layer = !basalt::kernels::cpu::expert_layout().has_per_expert(l);
+    if (per_layer) {
+        std::map<int64_t, int32_t> size;
+        for (int64_t l = 0; l < g.n_layers; ++l) size.emplace((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), 0);
+        for (auto& s : size) s.second = xq_pools++;
+        xq_pool_of.clear();
+        for (int64_t l = 0; l < g.n_layers; ++l) xq_pool_of.push_back(size.at((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l)));
+        if (xq_pools == g.n_layers) xq_pools = 0;
+        else if (!drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0)
+            basalt::log::info("basalt serve", "adaptive tier: layers of one expert size share their slots (%d sizes)", xq_pools);
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

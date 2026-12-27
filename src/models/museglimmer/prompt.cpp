@@ -218,17 +218,22 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
-    if (zero_) {
-        const float constants[] = {0.f, 1.f};   // the products' beta, and the alpha of a matrix without a tensor scale
-        if (cudaMemcpy(zero_, constants, sizeof(constants), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaStreamSynchronize(nullptr) != cudaSuccess) {   // there before any chunk's stream reads them
-            cudaGetLastError();
-            park();   // the next call starts over
-            err = "cannot set the drafter products' constants";
-            return false;
-        }
+    if (!set_constants()) {
+        park();   // the next call starts over
+        err = "cannot set the drafter products' constants";
+        return false;
     }
     return true;
+}
+
+bool PromptPath::set_constants() {
+    if (!zero_) return true;
+    const float constants[] = {0.f, 1.f};   // the products' beta, and the alpha of a matrix without a tensor scale
+    if (cudaMemcpy(zero_, constants, sizeof(constants), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaStreamSynchronize(nullptr) == cudaSuccess)   // there before any chunk's stream reads them
+        return true;
+    cudaGetLastError();
+    return false;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
@@ -416,6 +421,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
+        if (w.ablate_attn) ablate_sublayer(tmp_, w.ablate_attn, w.ablate_attn_s, rows, E, st);
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (g.native) {
             bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
@@ -450,6 +456,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
         }
+        if (w.ablate_mlp) ablate_sublayer(mlp_, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = l + 1 < g.n_layers && normed_input(l + 1);
