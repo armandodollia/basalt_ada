@@ -147,7 +147,7 @@ public:
             return c;
         if (o.short_text_guard && meta) {
             const core::Json* name = kv ? kv->get("general.name") : nullptr;
-            if (!name || name->s.find(kFirstTokenCheckpoint) == std::string::npos) {
+            if (!name || !is_first_token_checkpoint(name->s)) {
                 basalt::log::error("basalt deepseek41", "--short-text-guard is made for DeepSeek-V4.1-Flash-1214; this pack is %s",
                                    name ? name->s.c_str() : "unnamed");
                 return 2;
