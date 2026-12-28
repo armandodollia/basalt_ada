@@ -287,6 +287,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
     const OnDevice on(device_);
+    if (!on_card(on, device_, err)) return false;
     const cudaStream_t s = stream_;
     if (x != x_host_) {
         if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
@@ -362,6 +363,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
         if (!ok) return false;
         if (groups == 0 && fetched_rows_ == 0) return true;
         const OnDevice on(device_);
+        if (!on_card(on, device_, err)) return false;
         basalt::kernels::exl3_copy_rows(x_map_, d_x_, armed_tok_ * n_embd_, stream_);
         queued_ = true;
         if (groups > 0 && !launch_stq_v8(layer, armed_tok_ * armed_k_, h_meta_, meta_map_, d_meta_, plan_experts_, groups, rows, stream_, err))
@@ -406,7 +408,8 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     const uint64_t aligned = (bytes + 255ull) & ~uint64_t(255u);
     uint8_t* dst = scratch_base_ + scratch_off_;
     const OnDevice on(device_);
-    cudaError_t status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
+    cudaError_t status = on.status;
+    if (status == cudaSuccess) status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
     if (status == cudaSuccess) {
         status = cudaEventRecord(fetch_ev_, fetch_);
         // Without a completion event the host source could be reused while the copy still reads it. A failed wait can be
@@ -479,6 +482,7 @@ bool PeerExperts::run_fetched(std::string& err) {
     if (fetched_rows_ == 0) return true;
     if (fetch_lost_) { err = "peer experts: an expert fetched for a share did not reach the card"; return false; }
     const OnDevice on(device_);
+    if (!on_card(on, device_, err)) return false;
     const cudaStream_t s = stream_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
     if (armed_stq_) {
@@ -515,8 +519,9 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     int groups = 0, rows = 0;
     if (!plan(layer, ids, n_tok, k, kind, groups, rows, err)) return false;
     if (groups == 0) return true;
-    launched_rows_ = rows;
     const OnDevice on(device_);
+    if (!on_card(on, device_, err)) return false;
+    launched_rows_ = rows;
     const cudaStream_t s = stream_;
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));

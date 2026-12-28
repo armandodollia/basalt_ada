@@ -605,7 +605,8 @@ void check_scratch_readers(const Pack& pack, float* h_rows) {
         CHECK(cudaMemcpyAsync(dev, h_rows, 256, cudaMemcpyHostToDevice, main) == cudaSuccess);
         end_waits_after(n);
         r.tier->lend_all();
-        const bool read = Locked()->copying.count({main, current_card()}) > 0;
+        const int card = current_card();
+        const bool read = Locked()->copying.count({main, card}) > 0;
         CHECK(r.tier->slots() > 0 || !read);
         ended = waits_ended();
     }
