@@ -827,6 +827,7 @@ bool PeerShare::join(void* stream, std::string& err) {
     if (m_->err != cudaSuccess) {
         const cudaError_t e = m_->err;
         m_->err = cudaSuccess;
+        m_->prepared = 0;
         err = std::string("peer share: ") + cudaGetErrorString(e);
         return false;
     }

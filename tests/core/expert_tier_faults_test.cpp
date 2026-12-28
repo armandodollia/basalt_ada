@@ -7,6 +7,8 @@
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/tier_policy.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -41,6 +43,8 @@ struct Faults {
     int waits_left = -1;      ///< >= 0: the waits that still pass before no_wait
     std::map<cudaStream_t, int> card;   ///< the card each stream was first used on
     std::set<Queue> copying;            ///< queues with work nobody has waited for
+    int copies_started = 0;             ///< non-refused async copies queued
+    int last_event_copies = 0;          ///< copies_started at the last non-refused event record
     int torn = 0;                       ///< events destroyed while there were some
     std::set<Queue> lost;
     std::set<cudaEvent_t> lost_events;
@@ -62,6 +66,7 @@ struct Faults {
 };
 static Faults g_fault;
 static std::mutex g_fault_mu;
+static std::condition_variable g_fault_cv;
 
 // The loader's, a prompt share's and a wake's threads call the runtime beside the test's: `g_fault` is reached under its lock
 // alone, which nobody holds across a call into the runtime.
@@ -130,6 +135,7 @@ extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t
             const Queue q = f->queue(stream, current);
             f->last_in[q] = call == Call::CopyOut ? nullptr : dst;
             f->copying.insert(q);
+            ++f->copies_started;
             if (fault == Fault::Lose) f->lost.insert(q);
         }
     }
@@ -154,6 +160,8 @@ extern "C" cudaError_t __wrap_cudaEventRecord(cudaEvent_t ev, cudaStream_t strea
         } else if (!fault) {
             if (f->lost.count(q)) f->lost_events.insert(ev);
             else f->lost_events.erase(ev);
+            f->last_event_copies = f->copies_started;
+            g_fault_cv.notify_all();
         }
     }
     if (torn_copy) (void) __real_cudaMemsetAsync(torn_copy, 0x5a, 64, stream);
@@ -679,14 +687,17 @@ void finish_cards(const Rig::Setup& setup) {
         CHECK(cudaSetDevice(card) == cudaSuccess && __real_cudaDeviceSynchronize() == cudaSuccess);
 }
 
-/// Starts a share's copies of `blobs`, each `bytes` long.
+/// Starts a share's copies of `blobs`, each `bytes` long, and waits until the worker has queued them on its stream.
 void start_staging(prefill::PeerShare& share, const std::vector<const uint8_t*>& blobs, uint64_t bytes) {
     prefill::PeerShare::Layer layer;
     layer.blob_bytes = (size_t) bytes;
     layer.stride = (layer.blob_bytes + 255) / 256 * 256;
     std::vector<prefill::PeerShare::Expert> experts;
     for (const uint8_t* at : blobs) experts.push_back({.blob = at});
+    const int want = Locked()->copies_started + (int) blobs.size();
     share.prepare(layer, experts);
+    std::unique_lock<std::mutex> lk(g_fault_mu);
+    CHECK(g_fault_cv.wait_for(lk, std::chrono::seconds(10), [&] { return g_fault.last_event_copies >= want; }));
 }
 
 /// Copies on their way when the tier ends: promotions, and a prompt share's experts out of the RAM tier.

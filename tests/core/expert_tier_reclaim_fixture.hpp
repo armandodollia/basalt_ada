@@ -72,7 +72,7 @@ Pack make_pack(Sizes sizes, const std::string& file) {
     const bool mixed = sizes == Sizes::Mixed;
     Pack p;
     p.path = std::string(BASALT_TEST_TMPDIR) + "/" + file;
-    if (sizes == Sizes::Pieces) p.n_embd = 1024, p.n_ff = 640;
+    if (sizes == Sizes::Pieces) p.n_embd = 1024, p.n_ff = 768;
     Lcg rng{mixed ? 24680ull : 13579ull};
     const auto size_of = [&](int type) { return kernels::native_expert_layout(type, type, p.n_embd, p.n_ff).bytes; };
     for (int l = 0; l < (sizes == Sizes::Pieces ? 2 : 3); ++l) {
