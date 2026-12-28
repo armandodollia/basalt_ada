@@ -161,6 +161,7 @@ struct PeerShare::Impl {
 
     // Queues the copies of `blobs` into the staging buffer of group number `gi`, once the last group there is done.
     void stage_group(const Layer& L, const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint64_t gi) {
+        if (err != cudaSuccess) return;
         const int b = (int) (gi % (uint64_t) d.stage_bufs);
         const core::OnDevice od(peer);
         if (!core::cuda_took(od.status)) {
@@ -678,6 +679,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
     m.post([w, L, n_tokens, act_copy, acc_bytes, use_reduce, w_count, acc_dst, dst, r, nb, tok, pair, bounds, prepared,
             groups = std::move(groups), nums = std::move(nums), blobs = std::move(blobs)] {
         Impl& m = *w;
+        if (m.err != cudaSuccess) return;
         const Dims& d = m.d;
         const cudaStream_t mr = m.s_rows, ps = m.s_prod, so = m.s_out;
         if (r > 0) {
@@ -703,6 +705,7 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& g = groups[gi];
             if ((int) gi >= prepared) m.stage_group(L, blobs[gi], nums[gi]);
+            if (m.err != cudaSuccess) return;
             const int sb = (int) (nums[gi] % (uint64_t) d.stage_bufs);
             const core::OnDevice od(m.peer);
             if (!core::cuda_took(od.status)) {
