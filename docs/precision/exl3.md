@@ -232,9 +232,9 @@ Decode parity uses Flash-Next expert geometry and a double-precision reference. 
 |---|---|---|
 | GPU decode | All 11 K values and 7 mixed gate/down pairs | Aggregate relative error < 1e-4 and element relative error < 1e-3. Bit-identical across pass widths and positions. |
 | GPU prompt dequantization | EXL3 weights reconstructed to fp16 | Within 0.52 ulp of the double-precision weights. |
-| CPU decode | All 11 K values, scalar and AVX2 | Aggregate relative error < 1e-3 and per-row error < 1e-2. AVX2 bit-identical to scalar, and across batch positions. |
+| CPU decode | All 11 K values, scalar, AVX2 and AVX-512 | Aggregate relative error < 1e-3 and per-row error < 1e-2. AVX2 and AVX-512 bit-identical to scalar, and across batch positions. |
 
-There is no AVX-512 kernel: AVX-512 CPUs run the AVX2 one.
+CPUs with AVX-512 VNNI run the AVX-512 rows; the activation and output transforms are the AVX2 ones.
 
 ### CPU kernel time
 

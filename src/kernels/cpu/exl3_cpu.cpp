@@ -1,6 +1,6 @@
 // src/kernels/cpu/exl3_cpu.cpp - see include/basalt/kernels/cpu/exl3_cpu.hpp: the scalar reference decoder and
 // kernel, the activation transform and the run-time ISA choice.  Compiled for the baseline x86-64 (no AVX), so
-// everything here runs on any CPU; the AVX2 kernel, which AVX-512 CPUs also run, is in its own translation unit.
+// everything here runs on any CPU; the AVX2 and AVX-512 kernels are in their own translation units.
 //
 // THE ARITHMETIC, identical on every ISA so every path gives the same bits (and so does any token-group size):
 //   xr      = H (suh * x), in float (hadamard128)
