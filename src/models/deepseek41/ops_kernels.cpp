@@ -364,6 +364,10 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
                 continue;
             }
         }
+        if (tier_ && tier_->tier_failed()) {
+            err = "deepseek41: the VRAM expert tier failed and cannot give room to " + std::to_string(positions) + " positions";
+            return false;
+        }
         if (attempt <= 2 && tier_) {
             const int64_t before = tier_->slots();
             cudaDeviceSynchronize();

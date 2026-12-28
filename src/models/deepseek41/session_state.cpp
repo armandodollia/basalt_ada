@@ -47,6 +47,7 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->lend_all();
+            if (t[c]->tier_failed()) return {model::Status::Error, "the VRAM expert tier failed and keeps its slots"};
         }
     } else {
         for (int c = 0; c < nc_; ++c) {
