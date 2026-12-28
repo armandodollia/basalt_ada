@@ -306,7 +306,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading || n_fetched) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
@@ -605,7 +605,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
+    if (cpu || reading || n_fetched) tier_->promote(tl, lk);
     if (peer && !peer->finish(nullptr, err)) return false;
     jw.raise();
     tier_->mark_gap(st);
