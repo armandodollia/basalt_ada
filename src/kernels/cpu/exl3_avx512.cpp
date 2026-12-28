@@ -36,8 +36,8 @@ BASALT_FORCEINLINE void reduce8(const __m256i (&acc)[8], __m256i& lo, __m256i& h
     hi = _mm256_permute2x128_si256(q[0], q[1], 0x31);
 }
 
-// Sums of the eight tiles of a block for group (lo, hi), per token.  Each int32 lane adds 32 products of a weight in
-// [0, 1020] and an int16 in [-32767, 32767]: at most 1,069,514,880, under INT32_MAX / 2, so the fold fits as well.
+// Sums of the eight tiles of a block for group (lo, hi), per token.  Each int32 lane adds 16 products of a weight in
+// [0, 1020] and an int16 in [-32767, 32767], and the fold adds two lanes: at most 1,069,514,880, under INT32_MAX / 2.
 // One accumulator a token: a tile's state decode takes longer than vpdpwssd's latency, so more would only add sums.
 template<int NT, int SH, bool FirstGroup>
 BASALT_FORCEINLINE void group_sums(const uint8_t* tp, size_t tile, const Chunk512& lo, const Chunk512& hi,
