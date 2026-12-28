@@ -8,6 +8,7 @@
 
 #include <cstdlib>
 #include <immintrin.h>
+#include <type_traits>
 
 namespace basalt::kernels::cpu::exl3_detail {
 namespace {
@@ -36,12 +37,14 @@ BASALT_FORCEINLINE void reduce8(const __m256i (&acc)[8], __m256i& lo, __m256i& h
     hi = _mm256_permute2x128_si256(q[0], q[1], 0x31);
 }
 
+using ActivationTile = std::remove_extent_t<decltype(Exl3Act::qp)>;
+
 // Sums of the eight tiles of a block for group (lo, hi), per token.  Each int32 lane adds 16 products of a weight in
 // [0, 1020] and an int16 in [-32767, 32767], and the fold adds two lanes: at most 1,069,514,880, under INT32_MAX / 2.
 // One accumulator a token: a tile's state decode takes longer than vpdpwssd's latency, so more would only add sums.
 template<int NT, int SH, bool FirstGroup>
 BASALT_FORCEINLINE void group_sums(const uint8_t* tp, size_t tile, const Chunk512& lo, const Chunk512& hi,
-                                   const int16_t* const (&qp)[NT], __m256i (&blk)[NT][8], int g) {
+                                   const ActivationTile* const (&qp)[NT], __m256i (&blk)[NT][8], int g) {
     const ChunkRegs512 rlo = load_chunk512(lo), rhi = load_chunk512(hi);
     __m512i acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
@@ -50,7 +53,7 @@ BASALT_FORCEINLINE void group_sums(const uint8_t* tp, size_t tile, const Chunk51
         windows512<SH, FirstGroup>(tp, tile, lo, hi, v0, v1);
         const __m512i w01 = _mm512_packs_epi32(weights16(states16(v0, rlo)), weights16(states16(v1, rhi)));
         for (int t = 0; t < NT; ++t)
-            acc[t] = _mm512_dpwssd_epi32(acc[t], w01, _mm512_load_si512((const __m512i*) (qp[t] + 32 * i)));
+            acc[t] = _mm512_dpwssd_epi32(acc[t], w01, _mm512_load_si512((const __m512i*) qp[t][i]));
     }
     for (int t = 0; t < NT; ++t) blk[t][g] = fold512(acc[t]);
 }
@@ -66,8 +69,8 @@ void rows_nt_512(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, fl
         for (int t = 0; t < NT; ++t) facc[t][0] = facc[t][1] = _mm256_setzero_ps();
         for (int b = 0; b < kt_n / 8; ++b) {
             const uint8_t* bp = wb + (size_t) 8 * b * tile;
-            const int16_t* qp[NT];
-            for (int t = 0; t < NT; ++t) qp[t] = a[t]->qp[8 * b];
+            const ActivationTile* qp[NT];
+            for (int t = 0; t < NT; ++t) qp[t] = &a[t]->qp[8 * b];
             __m256i blk[NT][8];
             group_sums<NT, SH, true>(bp, tile, tb.c[0], tb.c[1], qp, blk, 0);
             for (int g = 1; g < 8; ++g) group_sums<NT, SH, false>(bp, tile, tb.c[2 * g], tb.c[2 * g + 1], qp, blk, g);
