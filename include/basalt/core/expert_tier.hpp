@@ -266,7 +266,7 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     /// With spill_fetch_min, shrink, lend_all and reclaim also close the fetch scratch and only `grow` opens it again, in
-    /// what every slot that fits leaves free: call it after a shrink even when no slot was closed (closed_wanted is 0).
+    /// what every slot that fits leaves free: call it after a shrink even when no slot was closed (closed_slot_bytes is 0).
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
@@ -301,8 +301,10 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// Storage for all closed slots, even when the free memory and fetch scratch already cover it.
+    uint64_t closed_slot_bytes() const;
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
-    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    /// need to open again (reclaim, then grow) above the floor, after crediting reclaimable fetch scratch.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
     bool on_file() const { return homes_.file > 0; }   ///< some experts are read from the pack file

@@ -944,7 +944,7 @@ void ExpertTier::grow() {
     grow_finish();
 }
 
-uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
+uint64_t ExpertTier::closed_slot_bytes() const {
     uint64_t closed = 0;
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
     if (lent_per_layer_ > 0) {
@@ -958,6 +958,11 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     }
     if (ext_per_layer_ == 0 && ext_n_ > 0)
         closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
+    return closed;
+}
+
+uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
+    const uint64_t closed = closed_slot_bytes();
     if (closed == 0) return 0;
     if (spill_fetch()) free_bytes += fetch_scratch_bytes();   // the slots take it first
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;

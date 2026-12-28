@@ -10,6 +10,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -172,10 +173,17 @@ bool open_tier(Tier& t, const Pack& p, int least, const Shape& shape, float* h_r
     core::ExpertTier::Reserve reserve;
     reserve.beside_homes = reserve.modules = 0;   // the VRAM floor alone decides what comes back
     if (!shape.homes) reserve.homes = 1ull << 40;   // more than a card has
-    if (shape.beside) {   // room for the base slots alone, but for a half of one more in every layer
-        uint64_t one_each = 0;
-        for (const auto& l : p.layers) one_each += (l.blob_bytes + 255) / 256 * 256;
-        reserve.copies = free_bytes() - (uint64_t) (shape.vram - shape.beside) * one_each - one_each / 2;
+    constexpr int bank = kMaxRows * kPicks;
+    if (shape.beside) {   // room for the base slots plus half of one more in every layer
+        uint64_t one_each = 0, largest = 0;
+        for (const auto& l : p.layers) {
+            const uint64_t bytes = (l.blob_bytes + 255) / 256 * 256;
+            one_each += bytes;
+            largest = std::max(largest, bytes);
+        }
+        // open() holds one bank while it measures free VRAM on hosts with limited registration.
+        const uint64_t guard = platform::kBoundHostRegistration ? bank * largest : 0;
+        reserve.copies = free_bytes() - guard - (uint64_t) (shape.vram - shape.beside) * one_each - one_each / 2;
     }
     core::ExpertTierSpec s;
     s.area = "basalt test";
@@ -193,7 +201,7 @@ bool open_tier(Tier& t, const Pack& p, int least, const Shape& shape, float* h_r
     s.pool_workers = 2;
     s.admit_margin = 2;
     s.victim_half_life = 64;
-    s.fetch_scratch = kMaxRows * kPicks;   // a bank holds every miss of a window
+    s.fetch_scratch = bank;   // a bank holds every miss of a window
     s.spill_fetch_min = least;
     t.tier = std::make_unique<core::ExpertTier>(s);
     core::LoadPlan plan;
@@ -383,21 +391,24 @@ void compare(const Pack& pack, const Shape& shape, const Card& card, float* h_ro
         b->grow();
         CHECK(b->slots() == planned);
 
-        const uint64_t wanted = a->closed_wanted(0), closed = wanted ? wanted - a->free_floor() : 0;
+        const uint64_t wanted = a->closed_wanted(0), closed = a->closed_slot_bytes();
         CHECK((closed > 0) == (a->slots() < planned));
         if (!loan.all) beside_bytes = closed;
         // the scratch keeps 64 MiB free, and slots of several sizes are sized with 4 MiB to spare
         const uint64_t room = loan.base_tight ? closed - beside_bytes + 6 * kMiB : closed + 62 * kMiB;
         const auto tight = (int64_t) ((free_bytes() - room) / kMiB);
         CHECK(a->grow_finish());   // as after a grow whose slots did not fit: the scratch has their room
+        CHECK(a->closed_slot_bytes() == closed);
         CHECK(closed == 0 || a->closed_wanted(0) < wanted);
+        if (loan.all && !shape.homes) CHECK(closed > 0 && a->closed_wanted(0) == 0);
+        const bool reclaim = loan.reclaim && a->closed_slot_bytes() > 0;
         a->set_free_floor(tight);
-        if (loan.reclaim) CHECK(a->reclaim(err));
+        if (reclaim) CHECK(a->reclaim(err));
         a->grow_start();
         CHECK(a->grow_finish());
         CHECK(a->slots() == planned && a->closed_wanted(0) == 0);
         // with no slot closed nothing gave the scratch's room back, so it stands
-        for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/closed == 0 && !loan.reclaim);
+        for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/closed == 0);
         a->set_free_floor(-1);
         a->grow();   // no slot is closed: the scratch alone opens
         for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/true);

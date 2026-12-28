@@ -225,7 +225,7 @@ void Session::kv_room_take() {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
-        if (t->closed_wanted(0) > 0) {
+        if (t->closed_slot_bytes() > 0) {
             cudaDeviceSynchronize();
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         }
