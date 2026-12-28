@@ -44,13 +44,13 @@ const ExpertLayer kNoExperts{};                // a layer the pack's expert layo
 }  // namespace
 
 GlmModel::~GlmModel() {
-    // The tiers write through the pinned expert rows, so they go first.
-    tier_.reset();
-    draft_tier_.reset();
+    // The tiers write through the pinned expert rows, so they go first. A card that could not be waited for keeps the rows.
+    const bool rows_idle = core::close_tier(tier_);
+    const bool idle = core::close_tier(draft_tier_) && rows_idle;
     for (auto& [name, t] : dev_)
         if (t.ptr) cudaFree(t.ptr);
-    if (h_rows_) cudaFreeHost(h_rows_);
-    if (h_act_) cudaFreeHost(h_act_);
+    if (idle && h_rows_) cudaFreeHost(h_rows_);
+    if (idle && h_act_) cudaFreeHost(h_act_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 

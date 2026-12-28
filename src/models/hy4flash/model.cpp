@@ -81,7 +81,7 @@ Hy4Model::~Hy4Model() {
     for (int c = 0; c < cards(); ++c) {
         const core::OnDevice dev(card_device(c));
         scratch_[(size_t) c].reset();
-        shared_tier_[(size_t) c].tier.reset();
+        if (!core::close_tier(shared_tier_[(size_t) c].tier)) continue;   // the card may still use the rows
         if (shared_tier_[(size_t) c].h_x) {
             cudaFreeHost(shared_tier_[(size_t) c].h_x);
             shared_tier_[(size_t) c].h_x = nullptr;

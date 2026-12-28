@@ -36,6 +36,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -240,6 +241,10 @@ public:
 
     explicit ExpertTier(ExpertTierSpec spec);
     ~ExpertTier();
+    /// Waits for every card and frees what the tier holds, as the destructor does: whether the cards were idle. When one could
+    /// not be waited for, the tier leaves its memory in place, and `h_rows` of open() and the rows given to the peers stay in
+    /// use. Nothing else may be called after it.
+    bool close();
     ExpertTier(const ExpertTier&) = delete;
     ExpertTier& operator=(const ExpertTier&) = delete;
 
@@ -438,6 +443,8 @@ public:
     bool registered_layer(int layer) const { return cuda_pinned(layer); }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
+    /// The buffers a second card's share of the spec's prompt chunks takes.
+    static prefill::PeerShare::Dims share_dims(const ExpertTierSpec& spec);
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
@@ -700,6 +707,8 @@ private:
     const ExpertTierSpec s_;
     core::ExpertCache cache_;
     int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
+    std::optional<bool> closed_;            ///< close() ran: whether every card was idle
+    bool tear_down();
     /// Waits for the tier's own card, whatever device is current.
     cudaError_t synchronize_card() const;
     int n_layers_ = 0, n_expert_ = 0;
@@ -922,6 +931,14 @@ private:
 inline void CpuJoin::now() {
     if (tier) tier->finish_cpu();
     tier = nullptr;
+}
+
+/// Closes a model's tier and lets it go: whether the pinned rows it was opened with may be freed.
+template <class TierPtr>
+bool close_tier(TierPtr& tier) {
+    const bool idle = !tier || tier->close();
+    tier.reset();
+    return idle;
 }
 
 // (inline: the models that do not link the tier's other code call it too)

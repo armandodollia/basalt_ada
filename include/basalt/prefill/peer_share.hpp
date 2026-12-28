@@ -46,6 +46,10 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    /// Ends the share's thread and waits for both cards: whether nothing uses the share's buffers or the experts it was given
+    /// any more; `err` when a card could not be waited for. The share runs nothing after it, and its destructor keeps the
+    /// buffers a card may still use.
+    bool drain(std::string& err);
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {

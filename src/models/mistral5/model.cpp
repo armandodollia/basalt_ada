@@ -151,8 +151,8 @@ Mistral5Model::~Mistral5Model() {
     if (side_[0]) cudaStreamDestroy(side_[0]);
     if (stream_[0]) cudaStreamDestroy(stream_[0]);
     experts_.reset();   // its thread first, then the tier it reads
-    tier_.reset();
-    if (tier_rows_) cudaFreeHost(tier_rows_);
+    const bool rows_idle = core::close_tier(tier_);
+    if (rows_idle && tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
     for (void* p : dev_[0]) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
