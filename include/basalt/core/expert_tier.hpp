@@ -191,6 +191,15 @@ struct JoinWord {
     }
 };
 
+class ExpertTier;
+
+// Joins a started CPU share on every way out of a layer's experts: the pool takes no other batch before that.
+struct CpuJoin {
+    ExpertTier* tier = nullptr;
+    ~CpuJoin() { now(); }
+    void now();
+};
+
 /// The tier is the peer of every model that runs it (model/peer_hooks.hpp): each second card holds the second-card homes of
 /// a block of layers and the prompt share of those layers.
 class ExpertTier final : public model::PeerHooks {
@@ -909,6 +918,11 @@ private:
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
+
+inline void CpuJoin::now() {
+    if (tier) tier->finish_cpu();
+    tier = nullptr;
+}
 
 // (inline: the models that do not link the tier's other code call it too)
 inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,

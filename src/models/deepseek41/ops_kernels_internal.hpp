@@ -57,16 +57,6 @@ static_assert(kAttnMaxRows == kMaxRows, "the projections take a batch window's r
 /// A mapped id not written yet (-1 is an entry --route-tail-skip dropped).
 constexpr int32_t kIdPending = INT32_MIN;
 
-// Joins a started CPU share on every way out of a layer's experts.
-struct CpuJoin {
-    core::ExpertTier* tier = nullptr;
-    ~CpuJoin() { now(); }
-    void now() {
-        if (tier) tier->finish_cpu();
-        tier = nullptr;
-    }
-};
-
 // The word a layer's weighted sum waits for is core::JoinWord: the host raises it once the CPU's and the second
 // card's rows landed, or on any way out, so the stream never waits for good.
 
