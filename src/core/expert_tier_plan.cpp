@@ -700,6 +700,8 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
+    // The slots come first, and grow_start's are still closed here: grow_finish opens the scratch in what they leave.
+    if (spill_fetch()) close_fetch_scratch();
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
@@ -734,8 +736,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         uint64_t free_b = 0, total_b = 0;
         std::string why;
         if (core::device_memory(-1, free_b, total_b, why)) {
-            const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
-            const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
+            const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + fetch_scratch_bytes();
             const int64_t could = tiered_copies
                 ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
                 : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
@@ -743,7 +744,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         }
     }
     if (lent_per_layer_ == 0) {
-        open_fetch_scratch(/*after_reclaim=*/true);
+        if (!spill_fetch()) open_fetch_scratch(/*after_reclaim=*/true);
         return true;
     }
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
@@ -763,7 +764,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         return false;
     }
     if (!reopen_base(n, err)) return false;
-    open_fetch_scratch(/*after_reclaim=*/true);
+    if (!spill_fetch()) open_fetch_scratch(/*after_reclaim=*/true);
     if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
     if (n < want)
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %lld of its %lld slots per layer (%lld MiB free)", (long long) n,
@@ -845,7 +846,8 @@ bool ExpertTier::plan_ext(std::string& err) {
         return false;
     }
     grow_start();
-    if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    // not grow_finish: attach opens the scratch, behind the routing flags' tables
+    if (!finish_bulk()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
     return true;
 }
 
@@ -885,13 +887,14 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
         if (!rebalance_weighted_base(free_b, room, err)) return false;
     }
     grow_start();
-    if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    if (!finish_bulk()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
     open_fetch_scratch(/*after_reclaim=*/token_ > 0);
     return true;
 }
 
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
+    if (spill_fetch()) close_fetch_scratch();   // open since an earlier grow whose slots did not fit
     const int64_t n = ext_n_;
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
@@ -956,6 +959,7 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     if (ext_per_layer_ == 0 && ext_n_ > 0)
         closed += any_per_expert() ? tiered_ext_bytes(ext_n_) : (uint64_t) ext_n_ * one_each_;
     if (closed == 0) return 0;
+    if (spill_fetch()) free_bytes += fetch_scratch_bytes();   // the slots take it first
     return closed + free_floor_ > free_bytes ? closed + free_floor_ - free_bytes : 0;
 }
 

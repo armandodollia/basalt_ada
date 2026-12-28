@@ -265,6 +265,8 @@ public:
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
+    /// With spill_fetch_min, shrink, lend_all and reclaim also close the fetch scratch and only `grow` opens it again, in
+    /// what every slot that fits leaves free: call it after a shrink even when no slot was closed (closed_wanted is 0).
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
@@ -807,6 +809,7 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
+    uint64_t fetch_scratch_bytes() const { return (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_; }
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a

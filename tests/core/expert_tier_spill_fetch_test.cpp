@@ -1,10 +1,13 @@
 // tests/core/expert_tier_spill_fetch_test.cpp - RAM-to-GPU fetches beside the file reads of a spilled tier
 // (ExpertTierSpec::spill_fetch_min): two tiers of one synthetic pack follow the same routing stream, one fetching and one
 // not. The placement stays the same, the fetched blobs are the pack's bytes, no expert a read is filling is fetched, and
-// the rows are the CPU's: bit for bit where the CPU still runs them, within the activation's rounding on the card.
+// the rows are the CPU's: bit for bit where the CPU still runs them, within the activation's rounding on the card. What a
+// prompt or a cache took comes back slots first: the fetch scratch opens only in what they leave.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -35,7 +38,15 @@ namespace {
 
 // layer 0 has experts of two sizes (size-classed RAM places), layer 1 one size (a swap spare, so homes move too)
 constexpr int kLayers = 2, kExperts = 48, kDim = 256, kQ8_0 = 8, kQ6K = 14;
-constexpr int kVram = 6, kRam = 16, kPicks = 6, kMaxRows = 4, kLeast = 3;
+constexpr int kPicks = 6, kMaxRows = 4, kLeast = 3;
+constexpr uint64_t kMiB = 1ull << 20;
+
+/// One tier's size: the slots a layer has on the card, `beside` of them outside the base arena, and its RAM places.
+struct Shape {
+    const char* name;
+    int vram, beside, ram;
+    bool homes;   ///< the base slots are homes, else copies, which a fetch could claim
+};
 
 struct Lcg {
     uint64_t s;
@@ -150,7 +161,22 @@ bool write_pack(Pack& p) {
     return p.fd >= 0;
 }
 
-bool open_tier(Tier& t, const Pack& p, int least, const core::ExpertTier::Reserve& reserve, float* h_rows) {
+uint64_t free_bytes() {
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    CHECK(core::device_memory(-1, free_b, total_b, why));
+    return free_b;
+}
+
+bool open_tier(Tier& t, const Pack& p, int least, const Shape& shape, float* h_rows) {
+    core::ExpertTier::Reserve reserve;
+    reserve.beside_homes = reserve.modules = 0;   // the VRAM floor alone decides what comes back
+    if (!shape.homes) reserve.homes = 1ull << 40;   // more than a card has
+    if (shape.beside) {   // room for the base slots alone, but for a half of one more in every layer
+        uint64_t one_each = 0;
+        for (const auto& l : p.layers) one_each += (l.blob_bytes + 255) / 256 * 256;
+        reserve.copies = free_bytes() - (uint64_t) (shape.vram - shape.beside) * one_each - one_each / 2;
+    }
     core::ExpertTierSpec s;
     s.area = "basalt test";
     s.name = least ? "spill-fetch" : "spill-cpu";
@@ -162,8 +188,8 @@ bool open_tier(Tier& t, const Pack& p, int least, const core::ExpertTier::Reserv
     s.path = p.path;
     s.fd = p.fd;
     s.range = core::FileRange(p.path, 0, p.data.size());
-    s.diag_tier_vram = kVram;
-    s.diag_tier_ram = kRam;
+    s.diag_tier_vram = shape.vram;
+    s.diag_tier_ram = shape.ram;
     s.pool_workers = 2;
     s.admit_margin = 2;
     s.victim_half_life = 64;
@@ -207,9 +233,10 @@ void run_on_card(const Card& c, int type, const uint8_t* blob, const float* x, c
         p.dst[j] = j;
         p.tok[j] = w.tok[w.start[i] + j];
     }
-    CHECK(cudaMemcpy(c.rows, x, (size_t) w.rows * kDim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    // both uploads on the kernels' stream: a copy off it is not ordered with them
+    CHECK(cudaMemcpyAsync(c.rows, x, (size_t) w.rows * kDim * sizeof(float), cudaMemcpyHostToDevice, c.stream) == cudaSuccess);
     kernels::native_expert_act_rows(f, c.rows, w.rows, c.act, c.stream);
-    CHECK(cudaMemcpy(c.plan, &p, sizeof(p), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpyAsync(c.plan, &p, sizeof(p), cudaMemcpyHostToDevice, c.stream) == cudaSuccess);
     const Plan* d = static_cast<const Plan*>(c.plan);
     kernels::native_expert_grouped(L, d->ptr, d->start, d->groups, d->dst, d->tok, 1, n, c.act, c.scratch, c.rows, c.stream);
     CHECK(cudaStreamSynchronize(c.stream) == cudaSuccess);
@@ -279,13 +306,24 @@ void check_rows(Tier& a, Tier& b, int layer, const float* x, const Window& w, co
     }
 }
 
-// One routing stream through both tiers, a fetching and b not, whose card slots `reserve` makes homes or copies.
-void compare(const Pack& pack, const core::ExpertTier::Reserve& reserve, const Card& card, float* h_rows, Counts& seen, double& worst) {
+/// How a round takes the card from the tiers and gives it back.
+struct Loan {
+    bool all;       ///< lend_all, else shrink
+    bool reclaim;   ///< reclaim before grow
+    bool base_tight;   ///< the reserve leaves room for the base slots alone, else for every slot and not the scratch
+};
+
+// One routing stream through both tiers, a fetching and b not.
+void compare(const Pack& pack, const Shape& shape, const Card& card, float* h_rows) {
+    Counts seen;
+    double worst = 0;
     Tier a, b;
-    const bool open = open_tier(a, pack, kLeast, reserve, h_rows) && open_tier(b, pack, 0, reserve, h_rows);
+    const bool open = open_tier(a, pack, kLeast, shape, h_rows) && open_tier(b, pack, 0, shape, h_rows);
     CHECK(open);
     if (!open) return;
     CHECK(a->reads_open() && b->reads_open());
+    const int64_t planned = a->slots();
+    CHECK(planned == kLayers * shape.vram && b->slots() == planned);
 
     Lcg rng{4711};
     std::vector<float> x((size_t) kMaxRows * kDim);
@@ -329,15 +367,41 @@ void compare(const Pack& pack, const core::ExpertTier::Reserve& reserve, const C
     };
     int at = 0;
     for (; at < 400 && !g_fail; ++at) run_window(at, /*scratch_open=*/true);
-    CHECK(seen.fetched > 0 && seen.beside_reads > 0);
+    CHECK(seen.fetched > 0 && seen.beside_reads > 0 && seen.all_on_bus > 0);
     CHECK(a->residency_table() != placed);   // the stream promoted experts, so equal tables say something
-    CHECK(worst < 0.03);
 
-    // A prompt takes the card: the scratch goes with the slots it borrows, and comes back with them.
-    for (Tier* t : {&a, &b}) t->tier->shrink();
-    for (int i = 0; i < 8 && !g_fail; ++i) run_window(at++, /*scratch_open=*/false);
-    for (Tier* t : {&a, &b}) t->tier->grow();
-    for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/true);
+    // A prompt or a cache takes the card, and the scratch goes with the slots. With room for the slots alone they all come
+    // back, whoever held it meanwhile, and take the same experts as b's; the scratch follows once it has room too.
+    uint64_t beside_bytes = 0;
+    constexpr Loan kLoans[] = {{false, false, false}, {false, true, false}, {true, true, false}, {true, true, true}};
+    for (const Loan& loan : kLoans) {
+        if (g_fail) break;
+        for (Tier* t : {&a, &b}) loan.all ? t->tier->lend_all() : t->tier->shrink();
+        CHECK(a->slots() == (shape.homes ? planned : loan.all ? 0 : planned - kLayers * shape.beside));
+        for (int i = 0; i < 8 && !g_fail; ++i) run_window(at++, /*scratch_open=*/false);
+        if (loan.reclaim) CHECK(b->reclaim(err));
+        b->grow();
+        CHECK(b->slots() == planned);
+
+        const uint64_t wanted = a->closed_wanted(0), closed = wanted ? wanted - a->free_floor() : 0;
+        CHECK((closed > 0) == (a->slots() < planned));
+        if (!loan.all) beside_bytes = closed;
+        // the scratch keeps 64 MiB free, and slots of several sizes are sized with 4 MiB to spare
+        const uint64_t room = loan.base_tight ? closed - beside_bytes + 6 * kMiB : closed + 62 * kMiB;
+        const auto tight = (int64_t) ((free_bytes() - room) / kMiB);
+        CHECK(a->grow_finish());   // as after a grow whose slots did not fit: the scratch has their room
+        CHECK(closed == 0 || a->closed_wanted(0) < wanted);
+        a->set_free_floor(tight);
+        if (loan.reclaim) CHECK(a->reclaim(err));
+        a->grow_start();
+        CHECK(a->grow_finish());
+        CHECK(a->slots() == planned && a->closed_wanted(0) == 0);
+        // with no slot closed nothing gave the scratch's room back, so it stands
+        for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/closed == 0 && !loan.reclaim);
+        a->set_free_floor(-1);
+        a->grow();   // no slot is closed: the scratch alone opens
+        for (int i = 0; i < 40 && !g_fail; ++i) run_window(at++, /*scratch_open=*/true);
+    }
 
     // A lookup that reads into the places a fetch is still copying from, before anything waited for the copies.
     for (int l = 0; l < kLayers; ++l) {
@@ -347,8 +411,9 @@ void compare(const Pack& pack, const core::ExpertTier::Reserve& reserve, const C
             if (s.pinned && held.size() < kPicks) held.push_back(e);
             else if (!s.dev && !s.pinned) filed.push_back(e);
         }
-        CHECK(held.size() == kPicks && filed.size() >= kRam);
+        CHECK(held.size() == kPicks && !filed.empty());
         if (g_fail) break;
+        filed.resize(std::min(filed.size(), (size_t) shape.ram));
         a->settle();
         a->begin_token(1);
         const Window w = window_of({held});
@@ -356,7 +421,7 @@ void compare(const Pack& pack, const core::ExpertTier::Reserve& reserve, const C
         const int n = a->fetch_rows(l, a.lk, w.start);
         CHECK(n > 0);
         const auto first = std::make_unique<core::ExpertTier::Lookup>(a.lk);
-        CHECK(a->lookup(l, filed.data(), kRam, a.lk, err) && a->await_reads(err));
+        CHECK(a->lookup(l, filed.data(), (int) filed.size(), a.lk, err) && a->await_reads(err));
         CHECK(a->await_fetch(card.stream, err) && cudaStreamSynchronize(card.stream) == cudaSuccess);
         for (int i = 0; i < w.n; ++i) {
             if (!first->fetched[i]) continue;
@@ -366,6 +431,52 @@ void compare(const Pack& pack, const core::ExpertTier::Reserve& reserve, const C
         }
         a->release_fetch(card.stream);
     }
+    CHECK(worst < 0.03);
+    std::printf("expert_tier_spill_fetch_test: %s: %lld fetched, %lld layers beside reads, %lld all on the bus, "
+                "card vs CPU rel %.2e\n",
+                shape.name, (long long) seen.fetched, (long long) seen.beside_reads, (long long) seen.all_on_bus, worst);
+}
+
+// The bus's share follows the CPU's part of the resident misses. A CPU batch of read experts ends with the disk, so it
+// moves nothing, as after a layer whose resident misses all crossed the bus.
+void reads_train_nothing(const Pack& pack, const Shape& shape, const Card& card, float* h_rows) {
+    Tier t;
+    const bool open = open_tier(t, pack, kLeast, shape, h_rows);
+    CHECK(open);
+    std::vector<float> x(kDim, 0.5f);
+    std::string err;
+    constexpr int kHeld = kPicks - 1;
+    const auto fetched = [&](int at, bool resident_cpu) {
+        const int l = at % kLayers;
+        t->settle();
+        t->begin_token(1);
+        std::vector<int32_t> ids;
+        int32_t filed = -1;
+        for (int e = 0; e < kExperts; ++e) {
+            const core::ExpertTier::Source s = t->locate(l, e);
+            if (s.pinned && !s.dev && ids.size() < kHeld) ids.push_back(e);
+            else if (!s.pinned && !s.dev) filed = e;
+        }
+        CHECK(ids.size() == kHeld && filed >= 0);
+        ids.push_back(filed);
+        const Window w = window_of({ids});
+        CHECK(t->lookup(l, w.ids, w.n, t.lk, err) && t.lk.reading[kHeld]);
+        const int n = t->fetch_rows(l, t.lk, w.start);
+        CHECK(t->await_fetch(card.stream, err) && cudaStreamSynchronize(card.stream) == cudaSuccess);   // the bus is idle
+        if (resident_cpu) run_cpu(t, l, x.data(), w);
+        else if (at / kLayers % 2) CHECK(t->run_reading_cpu(l, x.data(), t.lk, w.start, w.tok, w.row, t.rows.data(), err));
+        else CHECK(t->run_reading_cpu(l, x.data(), t.lk, nullptr, nullptr, nullptr, t.rows.data(), err));
+        t->release_fetch(card.stream);
+        return n;
+    };
+    using namespace core::policy;
+    const int first = spill_bus_count(kHeld, 0, kBusShareInit, kLeast), most = spill_bus_count(kHeld, 0, kBusShareMax, kLeast);
+    CHECK(first < most);
+    int at = 0;
+    for (; at < 2 * (int) kBusShareFastObs && !g_fail; ++at) CHECK(fetched(at, /*resident_cpu=*/false) == first);
+    int last = 0;
+    for (; at < 4 * (int) kBusShareFastObs && !g_fail; ++at) last = fetched(at, /*resident_cpu=*/true);
+    CHECK(last >= most - 1);   // the same bus does train it (every 32nd whole layer keeps one miss for the CPU)
 }
 
 }  // namespace
@@ -388,12 +499,11 @@ int main() {
     CHECK(cudaMalloc(&card.plan, 256) == cudaSuccess);
     CHECK(cudaMalloc((void**) &card.rows, (size_t) kMaxRows * kDim * sizeof(float)) == cudaSuccess);
 
-    Counts seen;
-    double worst = 0;
-    core::ExpertTier::Reserve copies_only;
-    copies_only.homes = 1ull << 40;   // more than a card has: its slots are copies, which a fetch could claim
-    for (const core::ExpertTier::Reserve& reserve : {core::ExpertTier::Reserve{}, copies_only})
-        if (!g_fail) compare(pack, reserve, card, h_rows, seen, worst);
+    const Shape homes{"homes", 6, 0, 16, true}, copies{"copies", 6, 0, 16, false};
+    const Shape beside{"copies and slots beside them", 18, 12, 30, false};
+    for (const Shape& shape : {homes, copies, beside})
+        if (!g_fail) compare(pack, shape, card, h_rows);
+    if (!g_fail) reads_train_nothing(pack, copies, card, h_rows);
 
     cudaFree(card.act);
     cudaFree(card.scratch);
@@ -402,7 +512,6 @@ int main() {
     cudaStreamDestroy(card.stream);
     cudaFreeHost(h_rows);
     platform::close_fd(pack.fd);
-    std::printf("expert_tier_spill_fetch_test: %lld fetched, %lld layers beside reads, %lld all on the bus, card vs CPU rel %.2e: %s\n",
-                (long long) seen.fetched, (long long) seen.beside_reads, (long long) seen.all_on_bus, worst, g_fail ? "FAILED" : "ok");
+    std::printf("expert_tier_spill_fetch_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
 }
