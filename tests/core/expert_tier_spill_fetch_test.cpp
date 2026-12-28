@@ -181,9 +181,13 @@ bool open_tier(Tier& t, const Pack& p, int least, const Shape& shape, float* h_r
             one_each += bytes;
             largest = std::max(largest, bytes);
         }
-        // open() holds one bank while it measures free VRAM on hosts with limited registration.
-        const uint64_t guard = platform::kBoundHostRegistration ? bank * largest : 0;
-        reserve.copies = free_bytes() - guard - (uint64_t) (shape.vram - shape.beside) * one_each - one_each / 2;
+        // Match the guard held by open() while measuring free VRAM, including the driver's page rounding.
+        void* guard = nullptr;
+        if constexpr (platform::kBoundHostRegistration) {
+            if (cudaMalloc(&guard, bank * largest) != cudaSuccess) return false;
+        }
+        reserve.copies = free_bytes() - (uint64_t) (shape.vram - shape.beside) * one_each - one_each / 2;
+        if (guard && cudaFree(guard) != cudaSuccess) return false;
     }
     core::ExpertTierSpec s;
     s.area = "basalt test";
