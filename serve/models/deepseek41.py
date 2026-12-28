@@ -42,8 +42,8 @@ _CONTENT_HOLD = (CALLS_START,)
 _VALUE_HOLD = (PARAM_END,)
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
-# the frontend's levels -> the encoder's scale (low 50, high 75, max 100, or 1-100); medium is the model's default (high)
-EFFORTS = {"low": "low", "medium": None, "high": "high", "max": "max"}
+# the frontend's levels -> the encoder's 1-100 scale (low 25, medium 50, high 75, max 100; xhigh maps to max)
+EFFORTS = {"low": 25, "medium": 50, "high": 75, "max": 100}
 
 
 class DeepseekTemplate:
