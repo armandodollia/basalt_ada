@@ -6,6 +6,7 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -115,6 +116,7 @@ struct Rig {
     Lcg rng{97531};
     std::string err{};
     bool fetches = false;   ///< a lookup's misses go over the bus, as with every expert in RAM
+    int fetched = 0;        ///< the last lookup's misses that did
     int failed_fetches = 0;
 
     struct Setup {
@@ -122,7 +124,17 @@ struct Rig {
         bool homes = false;   ///< the base slots are the main card's own experts, else copies like the slots beside them
         int ram = kRam;       ///< RAM places per layer
         int fetch_scratch = 0;
+        int route_tail_skip = 0;
+        int peer_homes = 0;   ///< > 0: the GPU is also its own second card, with about this many homes per layer
     };
+    // The second card's reserve that leaves its slots `homes` experts of each layer.
+    bool peer_reserve(int homes, float* h_rows, int& mib) {
+        core::PeerExperts probe;
+        if (!probe.open_plain(0, pack.n_layers(), kExperts, pack.n_embd, pack.n_ff, h_rows, err)) return false;
+        const uint64_t want = (uint64_t) homes * pack.n_layers() * ((pack.largest + 255) / 256 * 256);
+        mib = (int) ((probe.room() - want) >> 20);
+        return true;
+    }
     bool open(const Setup& u, float* h_rows) {
         core::ExpertTierSpec s;
         s.area = "basalt test";
@@ -144,6 +156,12 @@ struct Rig {
         s.lend_segment = 2ull << 20;
         s.reclaim_copies = u.reclaim;
         s.fetch_scratch = u.fetch_scratch;
+        s.route_tail_skip = u.route_tail_skip;
+        if (u.peer_homes > 0) {
+            s.gpus.mode = program::GpuMode::Peer;
+            s.gpus.cards.resize(2);
+            if (!peer_reserve(u.peer_homes, h_rows, s.peer_reserve_mib)) return false;
+        }
         tier = std::make_unique<core::ExpertTier>(s);
         uint64_t free_b = 0, total_b = 0;
         if (!core::device_memory(-1, free_b, total_b, err)) return false;
@@ -198,7 +216,11 @@ struct Rig {
         core::ExpertTier::Lookup lk;
         CHECK(tier->lookup(l, ids, n, lk, err));
         CHECK(tier->await_reads(err));
-        if (fetches && tier->fetch(l, lk) > 0 && !tier->await_fetch(nullptr, err)) {   // it ends the request
+        // a lost fetch ends the request, at the latest where the host waits for the main stream behind it
+        fetched = fetches ? tier->fetch(l, lk) : 0;
+        if (fetched > 0 &&
+            (!tier->await_fetch(nullptr, err) || cudaStreamSynchronize(nullptr) != cudaSuccess)) {
+            (void) cudaGetLastError();
             ++failed_fetches;
             tier->release_fetch(nullptr);
             return;
@@ -207,8 +229,8 @@ struct Rig {
         for (int i = 0; i < n; ++i) {
             const size_t bytes = (size_t) pack.bytes(l, ids[i]);
             const uint8_t* at = lk.host[i];
-            if (lk.dev[i]) {
-                CHECK(cudaMemcpy(got.data(), lk.dev[i], bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            if (const uint8_t* const slot = lk.dev[i] ? lk.dev[i] : lk.peer[i]) {
+                CHECK(cudaMemcpy(got.data(), slot, bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
                 at = got.data();
             }
             CHECK(at && std::memcmp(at, pack.blob(l, ids[i]), bytes) == 0);

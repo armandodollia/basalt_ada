@@ -91,6 +91,7 @@ void PeerExperts::close() {
     scratch_.clear();
     scratch_ptr_.clear();
     scratch_used_ = 0;
+    fetch_lost_ = false;
     fetch_ = nullptr;
     fetch_ev_ = nullptr;
     h_fplan_ = fplan_map_ = d_fplan_ = nullptr;

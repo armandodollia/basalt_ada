@@ -522,7 +522,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const int bank = fetch_scratch_bank_;
     uint64_t scratch_off = 0;
     bool waited_scratch = false;
-    for (int idx = 0; idx < n_ord && left > 0; ++idx) {
+    for (int idx = 0; idx < n_ord && left > 0 && !fetch_lost_; ++idx) {
         const int i = order[idx];
         --left;
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
@@ -572,12 +572,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
-        if (!took(cudaEventRecord(fetch_ev_, fetch_stream_), "fetch event") &&
-            !landed(cudaStreamSynchronize(fetch_stream_), "fetch")) {
-            fetch_lost_ = true;
-            for (Pending& p : pending_)
-                if (p.layer == layer) p.in_ok = false;
-        }
+        if (!took(cudaEventRecord(fetch_ev_, fetch_stream_), "fetch event"))
+            (void) landed(cudaStreamSynchronize(fetch_stream_), "fetch");
         submit(fetch_stream_);
         // keep background promotions behind this layer's critical-path fetch
         (void) took(cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0), "fetch order");

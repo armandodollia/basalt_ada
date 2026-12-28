@@ -416,10 +416,8 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
 }
 
 void ExpertTier::close_fetch_scratch() {
-    if (fetch_stream_) (void) landed(cudaStreamSynchronize(fetch_stream_), "close fetch scratch");
     for (int i = 0; i < 2; ++i) {
         if (fetch_done_ev_[i]) {
-            if (fetch_scratch_released_[i]) (void) landed(cudaEventSynchronize(fetch_done_ev_[i]), "close fetch scratch");
             cudaEventDestroy(fetch_done_ev_[i]);
             fetch_done_ev_[i] = nullptr;
         }
@@ -468,8 +466,8 @@ bool ExpertTier::open_route(std::string& err) {
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
     (void) landed(cudaEventSynchronize(held_ev_), "held table");   // the last publish's copies have read the staging
+    if (tier_failed_) return;                                      // or may read it still
     const size_t ne = (size_t) n_expert_;
-    constexpr int32_t kUnpublished = -2;   // neither state of an entry: the next window sends it again
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {

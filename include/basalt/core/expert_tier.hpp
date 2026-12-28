@@ -506,9 +506,11 @@ private:
     bool reopen_base(int64_t n, std::string& err);
     /// The result of a CUDA call the tier can go on without (cuda_took), a failure logged. True on success.
     bool took(cudaError_t e, const char* what) const;
-    /// The result of a wait. False: the work behind it did not land. The whole device is then waited for, so the memory that
-    /// work touches can be used again; when that fails too it never is (tier_failed_).
+    /// The result of a wait. False: the work behind it did not land, and no copy on its way counts as landed any more
+    /// (distrust_unlanded). The whole device is then waited for, so the memory that work touches can be used again; when that
+    /// fails too it never is (tier_failed_).
     bool landed(cudaError_t synced, const char* what);
+    void distrust_unlanded();
     /// The next work on `stream` starts behind `ev`, which the host waits for when the stream refuses to. False: what `ev`
     /// stands behind did not land.
     bool behind(cudaStream_t stream, cudaEvent_t ev, const char* what);
@@ -622,8 +624,8 @@ private:
     int32_t take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before,
                            const uint8_t* leaving = nullptr);
     void vacate_ram(int layer, int32_t place);
-    /// Before slots leave the main card: the copies in flight land and, with reclaim_, nothing reads the RAM places that
-    /// save_copies writes over any more. False: the device could not be waited for, and no slot may leave.
+    /// Before slots leave the main card: the copies in flight land and nothing reads the RAM places that save_copies writes
+    /// over (reclaim_) or the fetch scratch any more. False: the device could not be waited for, and no slot may leave.
     bool ready_to_leave();
     /// Before `slots` of `layer` leave the main card: the copies in them without a RAM place start for the places of experts
     /// it keeps or that were used longer ago, the most recently used first. land_saves publishes them once copy_stream_ was
@@ -642,7 +644,7 @@ private:
     /// there (reclaim_).
     int32_t claim(int layer, int e, const uint8_t* src, bool homes_too = false, const Lookup* lk = nullptr);
     /// The same for a layer that waits on the copy: it goes out whole on fetch_stream_, into a slot whose expert RAM also
-    /// holds. -1 as well when the copy is refused.
+    /// holds. -1 as well when the copy is refused; one that may not have landed fails the fetch (fetch_lost_).
     int32_t claim_now(int layer, int e, const uint8_t* src);
     /// The slot a claim of (layer, e) takes, or -1; and the claim taking it.
     int32_t claimable(int layer, int e, bool homes_too);
@@ -782,7 +784,7 @@ private:
     int fetch_scratch_banks_ = 0;           ///< 0 (off), 1 (single-buffered), or 2 (double-buffered)
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
-    bool fetch_lost_ = false;               ///< the last fetch's copies did not land: await_fetch refuses
+    bool fetch_lost_ = false;               ///< a wait failed since the last fetch began: await_fetch refuses its copies
     bool fetch_scratch_released_[2] = {false, false};
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
@@ -860,7 +862,7 @@ private:
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
-    void close_fetch_scratch();
+    void close_fetch_scratch();             ///< once nothing uses it (ready_to_leave)
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
@@ -896,6 +898,7 @@ private:
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
+    static constexpr int32_t kUnpublished = -2;   ///< in held_pub_: neither state, so the next window sends the entry again
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;

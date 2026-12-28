@@ -24,8 +24,23 @@ bool ExpertTier::took(cudaError_t e, const char* what) const {
 
 bool ExpertTier::landed(cudaError_t synced, const char* what) {
     if (took(synced, what)) return true;
+    distrust_unlanded();
     if (!took(cudaDeviceSynchronize(), what)) tier_failed_ = true;
     return false;
+}
+
+// A failed wait says that something queued on the card did not land, not what, and the wait for the device behind it takes the
+// error away from the later waits.
+void ExpertTier::distrust_unlanded() {
+    for (Pending& p : pending_) p.in_ok = p.out_ok = false;
+    for (Queued& q : queue_) {
+        if (q.off > 0) q.p.in_ok = false;
+        if (q.off > 0 || q.home_off > 0) q.p.out_ok = false;
+    }
+    if (!bulk_pending_.empty() || !d2d_pending_.empty()) bulk_submit_failed_ = true;
+    fetch_lost_ = true;
+    std::fill(held_pub_.begin(), held_pub_.end(), kUnpublished);
+    for (const bool staged : stage_in_flight_) tier_failed_ = tier_failed_ || staged;   // published as they were queued
 }
 
 bool ExpertTier::behind(cudaStream_t stream, cudaEvent_t ev, const char* what) {
@@ -290,11 +305,9 @@ int32_t ExpertTier::claim_now(int layer, int e, const uint8_t* src) {
     const int ev = free_events_.back();
     take_slot(layer, e, slot);
     pending_.push_back({layer, e, slot, ev});
-    if (took(cudaEventRecord(events_[(size_t) ev], fetch_stream_), "fetch event") ||
-        landed(cudaStreamSynchronize(fetch_stream_), "fetch copy"))
-        return slot;
-    pending_.back().in_ok = false;
-    return -1;
+    if (!took(cudaEventRecord(events_[(size_t) ev], fetch_stream_), "fetch event"))
+        (void) landed(cudaStreamSynchronize(fetch_stream_), "fetch copy");
+    return slot;
 }
 
 void ExpertTier::mark_gap(cudaStream_t main) {
@@ -375,8 +388,8 @@ void ExpertTier::issue(int layer, int pieces) {
             out(q);
             // what reads and clears the slot is done before the copy in writes it
             if (!q.p.kept)
-                q.p.out_ok = q.out_marked ? behind(copy_stream_, out_events_[(size_t) q.p.event], "copy out")
-                                          : landed(cudaStreamSynchronize(out_stream_), "copy out");
+                q.p.out_ok = (q.out_marked ? behind(copy_stream_, out_events_[(size_t) q.p.event], "copy out")
+                                           : landed(cudaStreamSynchronize(out_stream_), "copy out")) && q.p.out_ok;
             if (q.p.kept || tier_failed_) {
                 q.off = q.bytes;
                 pending_.push_back(q.p);

@@ -290,7 +290,7 @@ bool ExpertTier::restore(bool ranked_too) {
 
 bool ExpertTier::ready_to_leave() {
     settle();
-    if (reclaim_ && !tier_failed_) (void) landed(cudaDeviceSynchronize(), "RAM readers");
+    if ((reclaim_ || fetch_scratch_) && !tier_failed_) (void) landed(cudaDeviceSynchronize(), "readers");
     return !tier_failed_;
 }
 
@@ -696,6 +696,7 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     keep_hottest(keep, save_end, staged_layers);
     if (tier_failed_) return false;
     shrink();
+    if (tier_failed_) return false;   // the slots beside the base arena could not leave
     if (reuse) {
         // The caller can write the very same pages. keep_hottest has removed the owners in the
         // tail and synchronized their copies. The shorter live prefixes exclude it from placement.

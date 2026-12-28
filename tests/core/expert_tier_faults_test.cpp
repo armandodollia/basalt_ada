@@ -1,7 +1,7 @@
 // tests/core/expert_tier_faults_test.cpp - the expert tier when CUDA calls fail: each call behind a promotion, a shrink, a
 // lend, a refill or a layer's fetch in turn is refused, or accepted and lost. Every place the tier still names holds the
 // pack's bytes, the next kernel launch does not meet the handled error, and slots and RAM places come back. When nothing can
-// be waited for the tier gives nothing away.
+// be waited for the tier gives nothing away, and a tier that ends frees nothing a copy may still use.
 #include "expert_tier_reclaim_fixture.hpp"
 
 #include "basalt/core/region_copy.hpp"
@@ -9,7 +9,9 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
+#include <utility>
 
 enum class Call { CopyOut, CopyIn, CopyIntoSlot, Memset, Record, WaitEvent, SyncEvent, SyncStream, SyncDevice };
 enum class Fault {
@@ -18,14 +20,24 @@ enum class Fault {
               ///< fails, until the device was waited for
 };
 
+struct Shot {
+    const char* name;
+    Call call;
+    Fault fault = Fault::Refuse;
+    uint64_t bytes = 0;   ///< > 0: only copies of this size count
+    int skip = 0;         ///< the calls of its sort that still pass
+};
+
 // The one fault armed at a time. The tier calls the runtime on the test's thread only.
 static struct {
-    bool armed = false;
-    Call call{};
-    Fault fault{};
-    int skip = 0;         ///< the calls of its sort that still pass
-    uint64_t bytes = 0;   ///< > 0: only copies of this size count
+    std::optional<Shot> armed;
+    std::optional<Shot> next;   ///< armed once `armed` happened
+    bool happened = false;
     bool no_wait = false; ///< every wait fails, the device's too
+    int waits_left = -1;  ///< >= 0: the waits that still pass before no_wait
+    std::set<cudaStream_t> copying;   ///< streams with work nobody has waited for
+    int torn = 0;                     ///< events destroyed while there were some
+    Fault fault{};                    ///< of the last one that happened
     std::set<cudaStream_t> lost_streams;
     std::set<cudaEvent_t> lost_events;
     std::map<cudaStream_t, void*> last_in;   ///< where the stream's last copy to the card goes
@@ -36,6 +48,7 @@ cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, c
 cudaError_t __real_cudaMemsetAsync(void*, int, size_t, cudaStream_t);
 cudaError_t __real_cudaEventRecord(cudaEvent_t, cudaStream_t);
 cudaError_t __real_cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned);
+cudaError_t __real_cudaEventDestroy(cudaEvent_t);
 cudaError_t __real_cudaEventSynchronize(cudaEvent_t);
 cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
 cudaError_t __real_cudaDeviceSynchronize();
@@ -53,9 +66,18 @@ static cudaError_t refuse() {
 }
 
 static bool hit(Call call, uint64_t bytes = 0) {
-    if (!g_fault.armed || g_fault.call != call || (g_fault.bytes > 0 && g_fault.bytes != bytes) || g_fault.skip-- > 0) return false;
-    g_fault.armed = false;
+    if (!g_fault.armed || g_fault.armed->call != call || (g_fault.armed->bytes > 0 && g_fault.armed->bytes != bytes) ||
+        g_fault.armed->skip-- > 0)
+        return false;
+    g_fault.fault = g_fault.armed->fault;
+    g_fault.happened = true;
+    g_fault.armed = std::exchange(g_fault.next, std::nullopt);
     return true;
+}
+
+static bool no_wait() {
+    if (g_fault.waits_left >= 0 && g_fault.waits_left-- == 0) g_fault.no_wait = true;
+    return g_fault.no_wait;
 }
 
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t stream) {
@@ -63,6 +85,7 @@ extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t
                       : kind == cudaMemcpyHostToDevice ? Call::CopyIn
                                                        : Call::CopyIntoSlot;
     g_fault.last_in[stream] = call == Call::CopyOut ? nullptr : dst;
+    g_fault.copying.insert(stream);
     if (!hit(call, n)) return __real_cudaMemcpyAsync(dst, src, n, kind, stream);
     if (g_fault.fault == Fault::Refuse) return refuse();
     g_fault.lost_streams.insert(stream);
@@ -88,42 +111,47 @@ extern "C" cudaError_t __wrap_cudaStreamWaitEvent(cudaStream_t stream, cudaEvent
     if (g_fault.lost_events.count(ev)) g_fault.lost_streams.insert(stream);
     return __real_cudaStreamWaitEvent(stream, ev, flags);
 }
+extern "C" cudaError_t __wrap_cudaEventDestroy(cudaEvent_t ev) {
+    g_fault.torn += !g_fault.copying.empty();
+    g_fault.lost_events.erase(ev);
+    return __real_cudaEventDestroy(ev);
+}
 extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t ev) {
-    if (g_fault.no_wait || hit(Call::SyncEvent) || g_fault.lost_events.count(ev)) return refuse();
+    if (no_wait() || hit(Call::SyncEvent) || g_fault.lost_events.count(ev)) return refuse();
     return __real_cudaEventSynchronize(ev);
 }
 extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
-    if (g_fault.no_wait || hit(Call::SyncStream) || g_fault.lost_streams.erase(stream)) return refuse();
+    if (no_wait() || hit(Call::SyncStream) || g_fault.lost_streams.erase(stream)) return refuse();
+    g_fault.copying.erase(stream);
     return __real_cudaStreamSynchronize(stream);
 }
 extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
-    if (g_fault.no_wait || hit(Call::SyncDevice)) return refuse();
+    if (no_wait() || hit(Call::SyncDevice)) return refuse();
     g_fault.lost_streams.clear();
+    g_fault.copying.clear();
     return __real_cudaDeviceSynchronize();
 }
 
 namespace {
 
-struct Shot {
-    const char* name;
-    Call call;
-    Fault fault = Fault::Refuse;
-    uint64_t bytes = 0;
-};
-
-void arm(const Shot& s, int skip) {
-    g_fault.call = s.call;
-    g_fault.fault = s.fault;
-    g_fault.skip = skip;
-    g_fault.bytes = s.bytes;
-    g_fault.armed = true;
+void arm(Shot s, int skip, const std::optional<Shot>& next = std::nullopt) {
+    s.skip = skip;
+    g_fault.armed = s;
+    g_fault.next = next;
+    g_fault.happened = false;
 }
 
 /// True when the armed fault happened; none is armed afterwards.
 bool disarm() {
-    const bool happened = !g_fault.armed;
-    g_fault.armed = false;
-    return happened;
+    g_fault.armed = g_fault.next = std::nullopt;
+    return g_fault.happened;
+}
+
+/// Opens `r` with nothing left of an earlier tier's faults: the runtime gives its streams and events out again.
+bool open_clean(Rig& r, const Rig::Setup& setup, float* h_rows) {
+    CHECK(__real_cudaDeviceSynchronize() == cudaSuccess);
+    g_fault = {};
+    return r.open(setup, h_rows);
 }
 
 /// The next kernel launch of this thread, whose check reads the last error.
@@ -156,6 +184,10 @@ uint64_t part_lend_bytes(const Rig& r) {
 
 const Drive kPromotions{"promotions", [](Rig& r, const auto& stage) {
     r.run(2);
+    stage();
+}};
+const Drive kLongDecode{"longer decode", [](Rig& r, const auto& stage) {
+    r.run(8);
     stage();
 }};
 const Drive kShrink{"shrink", [](Rig& r, const auto& stage) {
@@ -218,8 +250,9 @@ void check_sound(const Rig& r) {
     CHECK(r.bytes_right());
 }
 
-/// Fails the n-th call of each sort during `drive`, for n up to the number of them. The faults that happened.
-int sweep(Rig& r, const Drive& drive, const std::vector<Shot>& shots, int ram_places) {
+/// Fails the n-th call of each sort during `drive`, for n up to the number of them, and `next` after it. The faults that
+/// happened.
+int sweep(Rig& r, const Drive& drive, const std::vector<Shot>& shots, int ram_places, const std::optional<Shot>& next = std::nullopt) {
     const int64_t full = r.tier->slots();
     int total = 0;
     for (const Shot& shot : shots) {
@@ -227,10 +260,12 @@ int sweep(Rig& r, const Drive& drive, const std::vector<Shot>& shots, int ram_pl
         for (int n = 0;; n += 1 + n / 8) {
             const int before = g_fail, fetches = r.failed_fetches;
             r.run(6);
-            arm(shot, n);
+            arm(shot, n, next);
             drive.run(r, [&] { check_sound(r); });
             const bool hit_one = disarm();
-            if (shot.call != Call::Record || shot.fault != Fault::Lose) CHECK(r.failed_fetches == fetches);
+            // the main stream's own wait may be the one refused
+            const bool may_end = next || shot.call == Call::SyncStream || (shot.call == Call::Record && shot.fault == Fault::Lose);
+            if (!may_end) CHECK(r.failed_fetches == fetches);
             // the tier fills up again
             r.tier->shrink();
             r.tier->grow();
@@ -238,7 +273,8 @@ int sweep(Rig& r, const Drive& drive, const std::vector<Shot>& shots, int ram_pl
             r.run(30);
             check_sound(r);
             for (int l = 0; l < r.pack.n_layers(); ++l) CHECK(r.ram_count(l) == ram_places);
-            if (g_fail > before) std::fprintf(stderr, "  in %s, %s number %d\n", drive.name, shot.name, n);
+            if (g_fail > before)
+                std::fprintf(stderr, "  in %s, %s number %d%s%s\n", drive.name, shot.name, n, next ? ", then " : "", next ? next->name : "");
             if (!hit_one || g_fail > before) break;
             ++happened;
         }
@@ -295,7 +331,7 @@ void check_refused_save(Rig& r) {
 // still write is named.
 void check_no_wait(const Pack& pack, const Rig::Setup& setup, float* h_rows, const std::function<void(Rig&)>& give_up) {
     Rig r{pack};
-    if (!r.open(setup, h_rows)) return;
+    if (!open_clean(r, setup, h_rows)) return;
     r.run(60);
     r.decode(4);
     const int64_t full = r.tier->slots();
@@ -319,6 +355,25 @@ void check_no_wait(const Pack& pack, const Rig::Setup& setup, float* h_rows, con
     CHECK(r.bytes_right());
 }
 
+// The first piece of a promotion is lost and another copy's failed wait takes the error away before the rest is queued: what
+// is queued behind it lands, and the expert is not published.
+void check_lost_piece(Rig& r) {
+    const Shot lost{"lost first piece in", Call::CopyIn, Fault::Lose, core::policy::kPieceBytes};
+    int both = 0;
+    for (int n = 0; n < 40; ++n) {
+        r.run(3);
+        arm(lost, n % 20, Shot{"event sync", Call::SyncEvent, Fault::Refuse, 0, n % 3});
+        r.run(8);
+        both += g_fault.happened && !g_fault.armed;
+        disarm();
+        check_sound(r);
+        r.tier->shrink();
+        r.tier->grow();
+        r.run(20);
+    }
+    CHECK(both > 0);
+}
+
 void check_file_tier(const Pack& pack, Sizes sizes, float* h_rows) {
     const std::vector<Shot> moves = {{"copy out", Call::CopyOut},
                                      {"lost copy out", Call::CopyOut, Fault::Lose},
@@ -337,12 +392,13 @@ void check_file_tier(const Pack& pack, Sizes sizes, float* h_rows) {
         std::printf("expert_tier_faults_test: %s, %s\n", name_of(sizes), homes ? "homes" : "copies only");
         const Rig::Setup setup{.homes = homes};
         Rig r{pack};
-        if (!r.open(setup, h_rows)) return;
+        if (!open_clean(r, setup, h_rows)) return;
         r.run(120);
         CHECK(sweep(r, kPromotions, moves, kRam) > 0);
         if (sizes == Sizes::Pieces) {
             const Shot tail{"second piece in", Call::CopyIn, Fault::Refuse, pack.largest - core::policy::kPieceBytes};
             CHECK(sweep(r, kPromotions, {tail}, kRam) > 0);
+            check_lost_piece(r);
         }
         CHECK(sweep(r, kShrink, moves, kRam) > 0);
         check_refused_save(r);
@@ -359,6 +415,30 @@ void check_file_tier(const Pack& pack, Sizes sizes, float* h_rows) {
     }
 }
 
+// The first of a layer's fetches is lost; the event of the next one is refused, so the wait there shows it: the layer fails.
+void check_earlier_fetch(const Pack& pack, float* h_rows) {
+    Rig r{pack};
+    r.fetches = true;
+    if (!open_clean(r, {.reclaim = false, .ram = kExperts}, h_rows)) return;
+    for (int l = 0; l < pack.n_layers(); ++l) {
+        int32_t ids[kPicks];
+        int n = 0;
+        for (int32_t e = 0; e < kExperts && n < kPicks; ++e)
+            if (!r.on_card(l, e)) ids[n++] = e;
+        CHECK(n == kPicks);
+        r.tier->begin_token(1);
+        r.look(l, ids, n);
+        r.tier->begin_token(1);
+        arm({"lost copy in", Call::CopyIn, Fault::Lose}, 0, Shot{"the next event record", Call::Record, Fault::Refuse, 0, 1});
+        r.look(l, ids, n);   // repeat misses go over the bus
+        CHECK(r.fetched > 1 && !g_fault.armed);
+        CHECK(disarm());
+        CHECK(r.failed_fetches == l + 1);
+        r.tier->settle();
+        check_sound(r);
+    }
+}
+
 // With every expert in RAM a layer waits for the copies of its misses.
 void check_fetches(const Pack& pack, float* h_rows) {
     const std::vector<Shot> moves = {{"copy in", Call::CopyIn},
@@ -370,13 +450,157 @@ void check_fetches(const Pack& pack, float* h_rows) {
     for (const int scratch : {0, 4}) {
         Rig r{pack};
         r.fetches = true;
-        if (!r.open({.reclaim = false, .ram = kExperts, .fetch_scratch = scratch}, h_rows)) return;
+        if (!open_clean(r, {.reclaim = false, .ram = kExperts, .fetch_scratch = scratch}, h_rows)) return;
         CHECK(!r.tier->on_file());
         r.run(60);
         CHECK(r.tier->offloaded() > 0);
         CHECK(sweep(r, kPromotions, moves, kExperts) > 0);
         CHECK(r.failed_fetches > 0);
+        const Shot lost{"lost copy in", Call::CopyIn, Fault::Lose}, later{"a later event record", Call::Record, Fault::Refuse, 0, 1};
+        CHECK(sweep(r, kLongDecode, {lost}, kExperts, later) > 0);
     }
+}
+
+// Every wait fails from the n-th on: a tier that cannot be waited for has given nothing away, whichever wait showed it.
+void check_waits_end(const Pack& pack, const Rig::Setup& setup, float* h_rows) {
+    const auto lend_all = [](Rig& r) {
+        r.tier->lend_all();
+        return r.tier->slots() == 0;
+    };
+    const auto lend = [](Rig& r) { return r.tier->lend(part_lend_bytes(r)); };
+    const auto lend_scratch = [](Rig& r) { return r.tier->lend(part_lend_bytes(r), /*scratch=*/true, 8 * r.pack.largest, 1); };
+    for (const std::function<bool(Rig&)>& give : {std::function<bool(Rig&)>(lend_all), std::function<bool(Rig&)>(lend),
+                                                  std::function<bool(Rig&)>(lend_scratch)}) {
+        bool ended = true;
+        for (int n = 0; ended && n < 200; ++n) {
+            Rig r{pack};
+            if (!open_clean(r, setup, h_rows)) return;
+            r.run(30);
+            r.decode(2);
+            g_fault.waits_left = n;
+            CHECK(!give(r) || !r.tier->tier_failed());
+            ended = g_fault.no_wait;
+            g_fault.no_wait = false;
+            g_fault.waits_left = -1;
+        }
+        CHECK(!ended);
+    }
+}
+
+// The main stream's work may read the fetch scratch: lend_all gives nothing away before it has waited for that, whichever
+// wait is the last to pass.
+void check_scratch_readers(const Pack& pack, float* h_rows) {
+    cudaStream_t main = nullptr;
+    uint8_t* dev = nullptr;
+    CHECK(cudaStreamCreate(&main) == cudaSuccess && cudaMalloc((void**) &dev, 256) == cudaSuccess);
+    bool ended = true;
+    for (int n = 0; ended && n < 200; ++n) {
+        Rig r{pack};
+        r.fetches = true;
+        if (!open_clean(r, {.reclaim = false, .ram = kExperts, .fetch_scratch = 4}, h_rows)) break;
+        r.run(10);
+        CHECK(cudaMemcpyAsync(dev, h_rows, 256, cudaMemcpyHostToDevice, main) == cudaSuccess);
+        g_fault.waits_left = n;
+        r.tier->lend_all();
+        CHECK(r.tier->slots() > 0 || !g_fault.copying.count(main));
+        ended = g_fault.no_wait;
+        g_fault.no_wait = false;
+        g_fault.waits_left = -1;
+    }
+    CHECK(!ended);
+    cudaFree(dev);
+    cudaStreamDestroy(main);
+}
+
+// The lossy routing's table on the card is what the tier holds once a later window publishes, whatever the last one lost.
+void check_held_table(const Pack& pack, float* h_rows) {
+    Rig r{pack};
+    if (!open_clean(r, {.route_tail_skip = 1}, h_rows)) return;
+    cudaStream_t main = nullptr;
+    CHECK(cudaStreamCreate(&main) == cudaSuccess);
+    r.run(30);
+    const auto right = [&] {
+        std::vector<int32_t> got((size_t) kExperts);
+        for (int l = 0; l < pack.n_layers(); ++l) {
+            CHECK(cudaMemcpy(got.data(), r.tier->held_tabs(l).t[0], got.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess);
+            for (int e = 0; e < kExperts; ++e)
+                if ((got[(size_t) e] == 0) != r.on_card(l, e)) return false;
+        }
+        return true;
+    };
+    for (const Shot& shot : {Shot{"refused table", Call::CopyIn}, Shot{"lost table", Call::CopyIn, Fault::Lose},
+                             Shot{"table event", Call::Record}, Shot{"table event behind a lost copy", Call::Record, Fault::Lose}}) {
+        r.run(8);
+        arm(shot, 0);
+        r.tier->publish_held(main);
+        CHECK(disarm());
+        r.tier->publish_held(main);
+        CHECK(cudaStreamSynchronize(main) == cudaSuccess);
+        CHECK(right());
+        check_sound(r);
+    }
+    cudaStreamDestroy(main);
+}
+
+// A tier ends while no card can be waited for: the RAM its copies read and write stays.
+void check_teardown_no_wait(const Pack& pack, const Rig::Setup& setup, float* h_rows) {
+    Rig r{pack};
+    if (!open_clean(r, setup, h_rows)) return;
+    r.run(60);
+    std::vector<std::pair<const uint8_t*, std::pair<int, int>>> ram;
+    for (int l = 0; l < pack.n_layers(); ++l)
+        for (int e = 0; e < kExperts; ++e)
+            if (const uint8_t* at = r.tier->pinned_blob(l, e)) ram.push_back({at, {l, e}});
+    CHECK(!ram.empty());
+    g_fault.no_wait = true;
+    r.tier.reset();
+    g_fault.no_wait = false;
+    CHECK(cudaPeekAtLastError() == cudaSuccess);
+    for (const auto& [at, id] : ram)
+        CHECK(std::memcmp(at, pack.blob(id.first, id.second), (size_t) pack.bytes(id.first, id.second)) == 0);
+}
+
+// A second card's failed wait ends the tier with that card's copies on their way: it is waited for before anything goes.
+void check_peer_teardown(const Pack& pack, float* h_rows) {
+    const Rig::Setup setup{.reclaim = false, .ram = kExperts, .peer_homes = 12};
+    for (const bool one_layer : {true, false}) {
+        Rig r{pack};
+        if (!open_clean(r, setup, h_rows)) return;
+        // the second card's experts go unused, so promotions replace them
+        int32_t ids[kPicks];
+        const auto pick = [&](int l) {
+            for (int n = 0; n < kPicks;) {
+                const int32_t e = (int32_t) (r.rng.next() % kExperts);
+                if (!r.tier->locate(l, e).peer && std::find(ids, ids + n, e) == ids + n) ids[n++] = e;
+            }
+        };
+        for (int t = 0; t < 4000 && !r.tier->tier_failed(); ++t) {
+            r.tier->begin_token(1);
+            for (int l = 0; l < pack.n_layers(); ++l) {
+                pick(l);
+                r.look(l, ids, kPicks);
+            }
+            if (one_layer) {   // the main card recovers from a wait refused for its copies, until one is the second card's
+                arm({"event sync", Call::SyncEvent}, t % 5);
+                core::ExpertTier::Lookup lk;
+                for (int l = 0; l < pack.n_layers() && !r.tier->tier_failed(); ++l) {
+                    pick(l);
+                    CHECK(r.tier->lookup(l, ids, kPicks, lk, r.err) != r.tier->tier_failed());
+                }
+            } else {
+                arm({"stream sync", Call::SyncStream}, 0);
+                r.tier->settle();
+            }
+            disarm();
+        }
+        CHECK(r.tier->tier_failed());
+        CHECK(!g_fault.copying.empty());
+        g_fault.torn = 0;
+        r.tier.reset();
+        CHECK(g_fault.torn == 0);
+        CHECK(g_fault.copying.empty());
+    }
+    check_teardown_no_wait(pack, setup, h_rows);
 }
 
 }  // namespace
@@ -394,7 +618,16 @@ int main() {
         float* h_rows = alloc_rows(pack);
         CHECK(h_rows != nullptr);
         check_file_tier(pack, sizes, h_rows);
-        if (sizes == Sizes::One) check_fetches(pack, h_rows);
+        if (sizes == Sizes::One) {
+            check_fetches(pack, h_rows);
+            check_earlier_fetch(pack, h_rows);
+            check_waits_end(pack, {}, h_rows);
+            check_waits_end(pack, {.reclaim = false, .ram = kExperts, .fetch_scratch = 4}, h_rows);
+            check_scratch_readers(pack, h_rows);
+            check_held_table(pack, h_rows);
+            check_teardown_no_wait(pack, {}, h_rows);
+            check_peer_teardown(pack, h_rows);
+        }
         cudaFreeHost(h_rows);
         platform::close_fd(pack.fd);
     }

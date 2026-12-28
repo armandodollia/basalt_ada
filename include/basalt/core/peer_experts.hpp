@@ -307,6 +307,7 @@ private:
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1
     std::vector<const uint8_t*> scratch_ptr_;         ///< [scratch slot] the flat-packed destination of its copy
     int scratch_used_ = 0;
+    bool fetch_lost_ = false;                         ///< a copy fetched for the armed share may not have landed
     cudaStream_t fetch_ = nullptr;                    ///< the scratch slots' copies
     cudaEvent_t fetch_ev_ = nullptr;                  ///< behind the last of them
     void* h_fplan_ = nullptr;                         ///< the fetched entries' plan: staging (mapped), as this card

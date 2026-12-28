@@ -1,5 +1,6 @@
 // src/core/peer_experts_run.cpp - peer experts: planning, launching and the fetched-expert path.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -281,6 +282,7 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
     scratch_used_ = 0;
     scratch_off_ = 0;
+    fetch_lost_ = false;
     fetched_groups_ = fetched_rows_ = 0;
     const int64_t cap = n_tok * k;
     if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
@@ -406,8 +408,9 @@ const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t b
     cudaError_t status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
     if (status == cudaSuccess) {
         status = cudaEventRecord(fetch_ev_, fetch_);
-        // Without a completion event the host source could be reused while the copy still reads it.
-        if (status != cudaSuccess) (void) cudaStreamSynchronize(fetch_);
+        // Without a completion event the host source could be reused while the copy still reads it. A failed wait can be
+        // about any copy of the share, not this one alone.
+        if (status != cudaSuccess && !cuda_took(cudaStreamSynchronize(fetch_))) fetch_lost_ = true;
     }
     if (status != cudaSuccess) {
         (void) cudaGetLastError();
@@ -473,6 +476,7 @@ bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kin
 
 bool PeerExperts::run_fetched(std::string& err) {
     if (fetched_rows_ == 0) return true;
+    if (fetch_lost_) { err = "peer experts: an expert fetched for a share did not reach the card"; return false; }
     On on(device_);
     const cudaStream_t s = stream_;
     if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
