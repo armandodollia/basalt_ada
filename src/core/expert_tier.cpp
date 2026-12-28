@@ -708,6 +708,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        reclaim_ = s_.reclaim_copies && !direct_vram_ssd_;
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a

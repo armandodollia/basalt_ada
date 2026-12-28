@@ -9,11 +9,22 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace basalt::core {
+
+namespace {
+
+std::vector<int32_t> slot_run(int64_t lo, int64_t n) {
+    std::vector<int32_t> slots((size_t) n);
+    std::iota(slots.begin(), slots.end(), (int32_t) lo);
+    return slots;
+}
+
+}  // namespace
 
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -303,10 +314,49 @@ bool ExpertTier::restore(bool ranked_too) {
     return finish_bulk();
 }
 
+void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
+    if (!reclaim_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    std::erase_if(slots, [&](int32_t s) {
+        const int32_t o = owner_[(size_t) s];
+        return o < 0 || busy_[(size_t) s] || res_[base + o] != s || pinned(layer, o);
+    });
+    std::stable_sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        return stamp_[base + owner_[(size_t) a]] > stamp_[base + owner_[(size_t) b]];
+    });
+    // a prompt's last copies out of the RAM tier are done before its places are written
+    if (saves_.empty() && !slots.empty()) cudaDeviceSynchronize();
+    for (int32_t s : slots) {
+        const int32_t o = owner_[(size_t) s];
+        const uint64_t bytes = blob_bytes_at(layer, o);
+        const int32_t place = take_ram_place(layer, bytes, nullptr, 0, stamp_[base + o], /*copies=*/false);
+        if (place < 0) continue;
+        const cudaError_t ce =
+            cudaMemcpyAsync(ram_slot_ptr(layer, place), slot_ptr(s), bytes, cudaMemcpyDeviceToHost, copy_stream_);
+        if (ce != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save copy: %s", cudaGetErrorString(ce));
+        saves_.push_back({layer, o, place, ce == cudaSuccess});
+    }
+}
+
+void ExpertTier::land_saves(cudaError_t synced) {
+    if (synced != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save sync: %s", cudaGetErrorString(synced));
+    for (const Save& s : saves_) {
+        if (synced != cudaSuccess || !s.ok) {   // the file still has the expert
+            vacate_ram(s.layer, s.place);
+            continue;
+        }
+        ram_idx_[(size_t) s.layer * n_expert_ + s.expert] = s.place;
+        ++saved_;
+    }
+    saves_.clear();
+}
+
 void ExpertTier::shrink() {
     if (ext_per_layer_ == 0) return;
     settle();
     const int64_t nb = base_slots();
+    for (int l = 0; l < n_layers_; ++l) save_copies(l, slot_run(nb + (int64_t) l * ext_per_layer_, ext_per_layer_));
+    if (!saves_.empty()) land_saves(cudaStreamSynchronize(copy_stream_));
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + (int64_t) l * ext_per_layer_, ext_per_layer_);
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
         const int32_t o = owner_[(size_t) s];
@@ -323,6 +373,8 @@ void ExpertTier::lend_all() {
     shrink();
     if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
     settle();
+    for (int l = 0; l < n_layers_; ++l) save_copies(l, slot_run(base_lo_[(size_t) l], live_n(l)));
+    if (!saves_.empty()) land_saves(cudaStreamSynchronize(copy_stream_));
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
     owner_.clear();
@@ -498,9 +550,16 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             res_[base + e] = dst;
             owner_[(size_t) src] = -1;
         };
+        const auto save_cold = [&] {   // before a move writes over their slots: copy_stream_ keeps the order
+            std::vector<int32_t> cold;
+            for (int32_t s : held)
+                if (!hot[(size_t) owner_[(size_t) s]]) cold.push_back(s);
+            save_copies(l, std::move(cold));
+        };
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
+            save_cold();
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
             for (size_t i = 0; i < nh; ++i) {
@@ -542,6 +601,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                 hot[(size_t) e] = 1;
                 if (src < lo || src >= lo + kept) outside_hot.push_back(src);
             }
+            save_cold();
             // Step 2: place outside hot experts (largest first) via tightest free kept slot or exact BFS augmenting
             // chain executed backwards on copy_stream_ (guaranteed feasible by Berge's Lemma).
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
@@ -602,6 +662,8 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                     move_slot(src, (int32_t) (lo + cur));
                 }
             }
+        } else {
+            save_cold();
         }
         // Record every expert not retained in the kept prefix (both displaced kept-prefix owners and dropped tails).
         if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -622,10 +684,12 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s) drop(s);
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
+    const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
+    if (ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
     }
+    if (!saves_.empty()) land_saves(ce);
 }
 
 const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {

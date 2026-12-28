@@ -30,14 +30,31 @@ const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
 }
 
 void ExpertTier::apply(const Pending& p) {
-    const size_t in = (size_t) p.layer * n_expert_ + p.expert;
-    res_[in] = p.slot;
+    const size_t base = (size_t) p.layer * n_expert_, in = base + p.expert;
+    const bool home = home_slot(p.slot);
     busy_[(size_t) p.slot] = 0;
     free_events_.push_back(p.event);
-    if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
-        ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
+    // A copy that failed is not published: the expert that came is in RAM or the file, the one that left in the file.
+    if (p.in_ok || (home && !on_file())) {
+        res_[in] = p.slot;
+    } else {
+        cudaStreamSynchronize(copy_stream_);
+        owner_[(size_t) p.slot] = -1;
+    }
+    if (home && p.out >= 0) {   // the home that came gives its RAM place up for the next one that leaves
         spare_[(size_t) p.layer] = ram_idx_[in];
         ram_idx_[in] = -1;
+    } else if (home && res_[in] >= 0) {
+        vacate_ram(p.layer, ram_idx_[in]);
+        ram_idx_[in] = -1;
+    }
+    if (p.out < 0) return;
+    if (p.out_ok || !on_file()) {
+        ram_idx_[base + p.out] = p.place;
+        demoted_ += !home;
+    } else {
+        cudaStreamSynchronize(out_stream_);
+        vacate_ram(p.layer, p.place);
     }
 }
 
@@ -59,13 +76,15 @@ void ExpertTier::land(int layer) {
     issue(layer, 0);
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
-        const Pending p = pending_[i];
+        Pending p = pending_[i];
         if (p.layer != layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            p.in_ok = p.out_ok = false;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -87,9 +106,11 @@ void ExpertTier::land(int layer) {
 void ExpertTier::land_all() {
     finish_bulk();
     issue(-1, kAllPieces);
-    for (const Pending& p : pending_) {
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+    for (Pending& p : pending_) {
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
+            p.in_ok = p.out_ok = false;
+        }
         apply(p);
     }
     pending_.clear();
@@ -432,10 +453,52 @@ void ExpertTier::finish_cpu() {
     }
 }
 
+void ExpertTier::vacate_ram(int layer, int32_t place) {
+    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+    vacant_ram_[(size_t) layer].push_back(place);
+}
+
+int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies) {
+    const size_t base = (size_t) layer * n_expert_;
+    const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
+    const uint64_t* caps = tiered ? ram_slot_cap_[(size_t) layer].data() : nullptr;
+    if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+        auto& vac = vacant_ram_[(size_t) layer];
+        size_t best_i = tiered ? vac.size() : vac.size() - 1;
+        for (size_t i = 0; tiered && i < vac.size(); ++i) {
+            const uint64_t c = caps[(size_t) vac[i]];
+            if (c >= need && (best_i == vac.size() || c < caps[(size_t) vac[best_i]])) best_i = i;
+        }
+        if (best_i < vac.size()) {
+            const int32_t place = vac[best_i];
+            vac[best_i] = vac.back();
+            vac.pop_back();
+            return place;
+        }
+    }
+    int v = -1;
+    if (copies) {
+        const auto on_card = [&](int e) {
+            const int32_t s = res_[base + e];
+            return s >= 0 && !busy_[(size_t) s];
+        };
+        v = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks_.empty() ? nullptr : &looks_[base], &stamp_[base],
+                                         n_expert_, keep, n_keep, caps, need);
+        reclaimed_ += v >= 0;
+    }
+    if (v < 0) {
+        v = tiered ? core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep, caps, need)
+                   : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep);
+        if (v < 0 || stamp_[base + v] >= before) return -1;
+    }
+    const int32_t place = ram_idx_[base + v];
+    ram_idx_[base + v] = -1;
+    return place;
+}
+
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;
-    const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -451,39 +514,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         const uint64_t need = blob_bytes_at(layer, e);
-        int32_t slot = -1;
-        if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
-            auto& vac = vacant_ram_[(size_t) layer];
-            if (!tiered) {
-                slot = vac.back();
-                vac.pop_back();
-            } else {
-                size_t best_i = vac.size();
-                uint64_t best_cap = ~0ull;
-                const auto& caps = ram_slot_cap_[(size_t) layer];
-                for (size_t vi = 0; vi < vac.size(); ++vi) {
-                    const uint64_t c = caps[(size_t) vac[vi]];
-                    if (c >= need && c < best_cap) {
-                        best_cap = c;
-                        best_i = vi;
-                    }
-                }
-                if (best_i < vac.size()) {
-                    slot = vac[best_i];
-                    vac[best_i] = vac.back();
-                    vac.pop_back();
-                }
-            }
-        }
-        if (slot < 0) {
-            const int v = tiered
-                              ? core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
-                                                                ram_slot_cap_[(size_t) layer].data(), need)
-                              : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-            if (v < 0) continue;   // every fitting place holds one of `ids`: the CPU reads this one from the mapped file
-            slot = ram_idx_[base + v];
-            ram_idx_[base + v] = -1;
-        }
+        const int32_t slot = take_ram_place(layer, need, ids, k, ~0ull, reclaim_);
+        if (slot < 0) continue;   // every fitting place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
@@ -500,11 +532,10 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
 bool ExpertTier::await_reads(std::string& err) {
     if (reads_.wait(err)) return true;
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
-    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
     for (size_t i = 0; i < blobs_.size(); ++i) {
         if (read_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready) continue;
         int32_t& slot = ram_idx_[(size_t) read_layer_ * n_expert_ + read_experts_[i]];
-        vacant_ram_[(size_t) read_layer_].push_back(slot);
+        vacate_ram(read_layer_, slot);
         slot = -1;
     }
     return false;
@@ -641,7 +672,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     return true;
 }
 
-int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later) {
+int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole, bool later,
+                          const Lookup* lk) {
     if (claims_ >= claim_cap_ || free_events_.empty()) {
         ++dropped_;
         return -1;
@@ -657,8 +689,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
-    const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
-    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : slot_stride;
+    const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
     int32_t place = -1;
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
@@ -666,24 +697,25 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         for (uint64_t off = 0; off < len; off += piece)
             cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
     };
-    if (home) {   // the home's bytes first: the stream keeps the order
+    if (home && o >= 0) {   // the home's bytes first: the stream keeps the order
         place = spare_[(size_t) layer];
         spare_[(size_t) layer] = -1;
+    } else if (!home && lk && reclaim_ && o >= 0 && !pinned(layer, o)) {   // nothing but the file would have it
+        place = take_ram_place(layer, home_bytes, lk->experts, lk->k, stamp_[(size_t) layer * n_expert_ + o], /*copies=*/true);
     }
+    uint8_t* const out_to = place >= 0 ? ram_slot_ptr(layer, place) : nullptr;
     const int ev = free_events_.back();
     free_events_.pop_back();
     ++promoted_;
     ++claims_;
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src,
-                 home ? ram_[(size_t) layer] + (size_t) place * slot_stride : nullptr, bytes, home_bytes};
-        queue_.push_back(q);
+        queue_.push_back({{layer, e, slot, ev, out_to ? o : -1, place}, dst, src, out_to, bytes, home_bytes});
         return slot;
     }
-    if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
+    if (out_to) pieces(out_to, dst, home_bytes, cudaMemcpyDeviceToHost);
     pieces(dst, src, bytes, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
-    pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
+    pending_.push_back({layer, e, slot, ev, out_to ? o : -1, place});
     return slot;
 }
 
@@ -731,14 +763,15 @@ void ExpertTier::issue(int layer, int pieces) {
     const uint64_t P = core::policy::kPieceBytes;
     // A copy engine takes copies in the order they were queued, whatever their stream: a copy queued later (a layer's
     // bus fetch, a window's rows, the drafter's result) would wait for every piece queued before it. A small operation
-    // between two pieces lets it go first, after one piece at most. The home's bytes go out on a stream of their own, so
+    // between two pieces lets it go first, after one piece at most. What a promotion replaces goes out on a stream of its own, so
     // the pieces in do not wait for them, nor they for the copies in.
-    const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
+    const auto out = [&](Queued& q) {   // the expert q replaces, out to RAM, and the event behind it
         if (!q.home_to || q.home_off >= q.home_bytes) return;
-        cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, cudaMemcpyDeviceToHost, out_stream_);
+        q.p.out_ok = cudaMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, cudaMemcpyDeviceToHost,
+                                     out_stream_) == cudaSuccess;
         cudaMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
         q.home_off = q.home_bytes;
-        cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
+        q.p.out_ok = cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_) == cudaSuccess && q.p.out_ok;
     };
     // One copy per run of a promotion's pieces, so the bytes reach the slot in the same order and the same total, in one
     // transfer: a whole 12.58 MB expert goes over the bus faster than thirteen 1 MB pieces, and each piece was a call
@@ -747,16 +780,17 @@ void ExpertTier::issue(int layer, int pieces) {
         if (q.off >= q.bytes || budget <= 0) return 0;
         if (q.home_to && q.off == 0) {
             out(q);
-            cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0);
+            q.p.out_ok = cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0) == cudaSuccess && q.p.out_ok;
         }
         const uint64_t left = q.bytes - q.off;
         const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
         const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
         if (q.off == 0) cudaMemsetAsync(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
-        cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_);
+        q.p.in_ok = cudaMemcpyAsync(q.dst + q.off, q.src + q.off, len, cudaMemcpyHostToDevice, copy_stream_) == cudaSuccess &&
+                    q.p.in_ok;
         q.off += len;
         if (q.off >= q.bytes) {
-            cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
+            q.p.in_ok = cudaEventRecord(events_[(size_t) q.p.event], copy_stream_) == cudaSuccess && q.p.in_ok;
             pending_.push_back(q.p);
         }
         return n;
@@ -994,7 +1028,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             }
         }
         if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
-            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
+            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true, &lk);
     }
 }
 

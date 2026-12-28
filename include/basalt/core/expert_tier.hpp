@@ -3,9 +3,10 @@
 // An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier or the pack file mapped
 // read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in the file, the RAM tier
 // is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
-// pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
-// core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
-// loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
+// pinned ones (FileReads), and the CPU computes them from there; with ExpertTierSpec::reclaim_copies the places of experts
+// the main card also holds go first, and a copy without a RAM place goes back to RAM as it leaves the card. The main card's
+// other slots (shared core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU,
+// and a home that loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
 // computed are copied into the main card's LRU on a side stream so the next token finds them there.
 #pragma once
@@ -136,6 +137,11 @@ struct ExpertTierSpec {
     /// from RAM. False: only the experts no card homes are in RAM, and the copy slots past them stay empty. Needs
     /// per-expert layers; such a tier opens no extra slots beside the prompt workspaces (they could not be filled).
     bool lead_copies = false;
+    /// With experts in the file: a file read takes the RAM place of an expert the main card also holds before one only RAM
+    /// holds, and a copy that leaves the card without a RAM place moves into the place of an expert used longer ago (behind a
+    /// promotion, or before a prompt borrows its slot). False: the RAM place used longest ago gives way, whatever the card
+    /// holds, and such a copy is read from the file again.
+    bool reclaim_copies = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
@@ -497,13 +503,15 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
-    /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.
+    /// A slot's copy on its way. `out` >= 0: the expert it replaces is on its way to RAM place `place`, a home to the
+    /// layer's spare one, a copy to one take_ram_place freed.
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
+        bool in_ok = true, out_ok = true;   ///< every call behind the copy in, and the one out, succeeded
     };
-    /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
-    /// into `dst` once they are out.
+    /// A promotion whose copies wait for an idle bus: the bytes of the home or demoted copy out to `home_to` (on the out
+    /// stream), then `src` into `dst` once they are out.
     struct Queued {
         Pending p;
         uint8_t* dst;
@@ -591,14 +599,23 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    /// Frees a RAM place of `layer` for `need` bytes: a vacant one, with `copies` one of an expert the main card also holds,
+    /// else the one used longest ago if that was before `before`; never one of `keep`. The place, or -1.
+    int32_t take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies);
+    void vacate_ram(int layer, int32_t place);
+    /// Before `slots` of `layer` leave the main card: the copies in them without a RAM place start for the places of experts
+    /// used longer ago, the most recently used first. land_saves publishes them once copy_stream_ is synchronized.
+    void save_copies(int layer, std::vector<int32_t> slots);
+    void land_saves(cudaError_t synced);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
+    /// With `lk`, the layer's lookup, a copy the claim replaces goes back to RAM when it has no place there (reclaim_).
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, const Lookup* lk = nullptr);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
@@ -698,11 +715,17 @@ private:
     bool bulk_submit_failed_ = false;
     bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
+    struct Save {
+        int layer = 0, expert = 0;
+        int32_t place = -1;
+        bool ok = false;
+    };
+    std::vector<Save> saves_;               ///< copies on their way to RAM on copy_stream_ before their slots leave the card
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
-    std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
+    std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the expert a promotion replaces
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int claim_cap_ = 0;                     ///< what this window may claim
@@ -718,7 +741,7 @@ private:
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
-    cudaStream_t out_stream_ = nullptr;     ///< the homes they replace, out to RAM beside them
+    cudaStream_t out_stream_ = nullptr;     ///< the homes and copies they replace, out to RAM beside them
     cudaStream_t fetch_stream_ = nullptr;   ///< copies a layer waits for (high priority)
     cudaEvent_t fetch_ev_ = nullptr;
     cudaEvent_t fetch_done_ev_[2] = {nullptr, nullptr}; ///< recorded on main after each scratch bank is consumed
@@ -763,7 +786,10 @@ private:
     int read_index_[kMaxK] = {};                 ///< lookup entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
-    std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
+    std::vector<std::vector<int32_t>> vacant_ram_; ///< the RAM places of failed reads and copies, available again
+    bool reclaim_ = false;                  ///< ExpertTierSpec::reclaim_copies, with the RAM tier caching the file
+    int64_t reclaimed_ = 0;                 ///< RAM places taken from experts the main card also holds
+    int64_t demoted_ = 0, saved_ = 0;       ///< copies that went back to RAM behind a promotion, and before a prompt
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

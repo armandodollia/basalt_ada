@@ -103,6 +103,11 @@ void ExpertTier::report(const char* tag) const {
                           (long long) c.in_ram, (double) c.in_ram_bytes / 1073741824.0, (long long) c.card_only,
                           (double) c.card_only_bytes / 1073741824.0);
     }
+    if (reclaim_)
+        basalt::log::info(s_.area.c_str(),
+                          "TIER %s: %lld RAM places taken from experts the main card held, %lld copies back to RAM behind "
+                          "promotions and %lld before prompts",
+                          tag, (long long) reclaimed_, (long long) demoted_, (long long) saved_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
