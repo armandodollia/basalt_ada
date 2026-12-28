@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
 
+#include "basalt/core/device_copy.hpp"
+
 namespace basalt::models::deepseek41 {
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
@@ -224,11 +226,20 @@ void Session::kv_room_take() {
     std::string e;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (here.status != cudaSuccess) continue;
+        if (!core::cuda_took(here.status)) {
+            basalt::log::warn("basalt deepseek41", "cannot select card %d for tier reclaim: %s",
+                              cs_[(size_t) c].dev, cudaGetErrorString(here.status));
+            continue;
+        }
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
         if (t->closed_slot_bytes() > 0) {
-            if (cudaDeviceSynchronize() != cudaSuccess) continue;
+            const cudaError_t se = cudaDeviceSynchronize();
+            if (!core::cuda_took(se)) {
+                basalt::log::warn("basalt deepseek41", "cannot synchronize card %d for tier reclaim: %s",
+                                  cs_[(size_t) c].dev, cudaGetErrorString(se));
+                continue;
+            }
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         }
         t->grow();

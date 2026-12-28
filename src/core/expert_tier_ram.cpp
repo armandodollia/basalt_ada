@@ -3,7 +3,9 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
@@ -363,9 +365,11 @@ void ExpertTier::init_sparse_down() {
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || (reads_.is_open() && !spill_fetch())) return;
+    const OnDevice on(device_);
+    if (!cuda_took(on.status)) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return;
+    if (!core::device_memory(device_, free_b, total_b, why)) return;
     const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
     const uint64_t keep = free_floor_ + headroom;
     if (free_b <= keep) return;

@@ -160,12 +160,19 @@ extern "C" cudaError_t __wrap_cudaEventRecord(cudaEvent_t ev, cudaStream_t strea
         } else if (!fault) {
             if (f->lost.count(q)) f->lost_events.insert(ev);
             else f->lost_events.erase(ev);
-            f->last_event_copies = f->copies_started;
-            g_fault_cv.notify_all();
         }
     }
     if (torn_copy) (void) __real_cudaMemsetAsync(torn_copy, 0x5a, 64, stream);
-    return fault ? refuse() : __real_cudaEventRecord(ev, stream);
+    if (fault) return refuse();
+    const cudaError_t rc = __real_cudaEventRecord(ev, stream);
+    if (rc == cudaSuccess) {
+        {
+            const Locked f;
+            f->last_event_copies = f->copies_started;
+        }
+        g_fault_cv.notify_all();
+    }
+    return rc;
 }
 extern "C" cudaError_t __wrap_cudaStreamWaitEvent(cudaStream_t stream, cudaEvent_t ev, unsigned flags) {
     const int current = current_card();

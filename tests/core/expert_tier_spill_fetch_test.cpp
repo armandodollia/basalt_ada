@@ -391,6 +391,7 @@ void compare(const Pack& pack, const Shape& shape, const Card& card, float* h_ro
     for (; at < 400 && !g_fail; ++at) run_window(at, /*scratch_open=*/true);
     CHECK(seen.fetched > 0 && seen.beside_reads > 0 && seen.all_on_bus > 0);
     CHECK(a->residency_table() != placed);   // the stream promoted experts, so equal tables say something
+    if (shape.reclaim) CHECK(a->copy_count().card_only > 0);
 
     // A prompt or a cache takes the card, and the scratch goes with the slots. With room for the slots alone they all come
     // back, whoever held it meanwhile, and take the same experts as b's; the scratch follows once it has room too.
@@ -529,7 +530,7 @@ int main() {
 
     const Shape homes{"homes", 6, 0, 16, true}, copies{"copies", 6, 0, 16, false};
     const Shape beside{"copies and slots beside them", 18, 12, 30, false};
-    const Shape reclaim_beside{"copies, reclaim, and slots beside them", 18, 12, 22, false, true};
+    const Shape reclaim_beside{"copies, reclaim, and slots beside them", 18, 12, 24, false, true};
     for (const Shape& shape : {homes, copies, beside, reclaim_beside})
         if (!g_fail) compare(pack, shape, card, h_rows);
     if (!g_fail) reads_train_nothing(pack, copies, card, h_rows);
