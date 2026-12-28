@@ -498,6 +498,13 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
+/// The bus's part of a layer whose other misses a file read is filling: `pinned` experts already in RAM and `mapped` ones
+/// only the CPU can read start now, the reads do not count. The bus takes its share of them from `least` on (0: never);
+/// the CPU runs fewer alone.
+inline int spill_bus_count(int pinned, int mapped, float share, int least) {
+    return least > 0 && pinned + mapped >= least ? adaptive_bus_count(pinned, mapped, share) : 0;
+}
+
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
 /// grows when it was idle, and always stays in [kBusShareMin, kBusShareMax]. The first kBusShareFastObs observations of
 /// a regime ramp by kBusShareFastStep so a short cold probe reaches the measured split quickly.

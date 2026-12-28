@@ -53,6 +53,9 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
+// misses the CPU could start at once from which the bus takes a share while other experts come from the file; it runs
+// fewer alone (core::ExpertTierSpec::spill_fetch_min)
+constexpr int kSpillFetchMin = 3;
 // The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
 // the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
 constexpr float kLayerSlotWeights[40] = {
@@ -301,6 +304,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
+    s.spill_fetch_min = kSpillFetchMin;
     s.ring_pieces = prefillp::kRingPieces;
     // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
     if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&

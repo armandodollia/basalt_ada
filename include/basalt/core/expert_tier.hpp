@@ -151,6 +151,11 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// With fetch_scratch, while the RAM tier caches the file: a layer with at least this many misses the CPU could start
+    /// at once sends the bus's share of the resident ones to the scratch slots, beside the file reads. Those copies never
+    /// take a permanent slot (promote() admits their experts as if the CPU had run them, so the placement does not depend
+    /// on the split), and the caller calls promote() for a window that fetched as well. 0: such a tier fetches nothing.
+    int spill_fetch_min = 0;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -281,6 +286,8 @@ public:
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones. A failed tier
     /// (tier_failed) gives nothing back, here and in the lends: a copy may still use its memory.
+    /// With spill_fetch_min, shrink, lend_all and reclaim also close the fetch scratch and only `grow` opens it again, in
+    /// what every slot that fits leaves free: call it after a shrink even when no slot was closed (closed_slot_bytes is 0).
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
@@ -315,8 +322,10 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
+    /// Storage for all closed slots, even when the free memory and fetch scratch already cover it.
+    uint64_t closed_slot_bytes() const;
     /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
-    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
+    /// need to open again (reclaim, then grow) above the floor, after crediting reclaimable fetch scratch.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
     bool on_file() const { return homes_.file > 0; }   ///< some experts are read from the pack file
@@ -377,7 +386,8 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
+    /// makes `main` wait for them. While the RAM tier caches the file it follows ExpertTierSpec::spill_fetch_min and never
+    /// takes an expert a read is filling (`reading`). A direct file fetch also marks cold CPU misses in `reading`: wait
     /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
@@ -386,8 +396,8 @@ public:
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
-    /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
-    /// VRAM tier (side stream, off the token path, in pieces).
+    /// Queues the pinned misses the CPU computed (or a spilled tier's fetch did) that missed before within kPromoteWindow
+    /// tokens for a copy into the VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
@@ -606,6 +616,10 @@ private:
     bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
     bool finish_bulk();
+    /// Whether fetch() shares the bus with the file reads (ExpertTierSpec::spill_fetch_min).
+    bool spill_fetch() const { return s_.spill_fetch_min > 0 && reads_.is_open() && !direct_vram_ssd_; }
+    /// The fetch copies have left the RAM places they read, so a file read may fill them.
+    bool await_fetch_sources(std::string& err);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// A lead tier's expert only RAM homes (no second card holds it): a lend and a take-back favour its copy.
     bool ram_homed(int layer, int e) const { return !ram_home_.empty() && ram_home_[(size_t) layer * n_expert_ + e] != 0; }
@@ -791,6 +805,7 @@ private:
     /// Multi-miss layers that sent every miss over the bus, counted to re-probe the split every 32nd one.
     std::atomic<uint32_t> bus_probe_tick_{0};
     std::atomic<bool> fetch_active_{false}; ///< the last fetch started bus copies; finish_cpu observes their events once
+    bool fetch_reads_ram_ = false;          ///< fetch copies may still read RAM places a file read could take
     bool fetch_main_ = false;               ///< the last active fetch recorded fetch_ev_ on the main card
     core::PeerExperts* fetch_peer_ = nullptr; ///< the last active fetch started copies on this peer card (or null)
     cudaStream_t copy_stream_ = nullptr;    ///< promotions, off the token path
@@ -883,6 +898,7 @@ private:
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();             ///< once nothing uses it (ready_to_leave)
+    uint64_t fetch_scratch_bytes() const { return (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_; }
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
 
     // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a

@@ -121,6 +121,17 @@ int main() {
         }
     }
 
+    // beside file reads the bus shares a layer from `least` startable misses on, at the split of a tier that reads nothing
+    for (int p = 0; p <= 12; ++p)
+        for (int f = 0; f <= 12; ++f)
+            for (const float share : {kBusShareMin, kBusShareInit, kBusShareMax}) {
+                CHECK(spill_bus_count(p, f, share, 3) == (p + f < 3 ? 0 : adaptive_bus_count(p, f, share)));
+                CHECK(spill_bus_count(p, f, share, 0) == 0);
+            }
+    CHECK(spill_bus_count(2, 0, kBusShareMax, 3) == 0);
+    CHECK(spill_bus_count(3, 0, kBusShareMin, 3) == 1);
+    CHECK(spill_bus_count(0, 5, kBusShareMax, 3) == 0);   // nothing in RAM to send
+
     // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
     // and keeps the floor at or below the even split
     CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);

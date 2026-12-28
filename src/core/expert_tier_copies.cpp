@@ -166,6 +166,7 @@ void ExpertTier::settle() {
     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
              {{"settle copy", copy_stream_}, {"settle out", out_stream_}, {"settle fetch", fetch_stream_}}})
         (void) landed(cudaStreamSynchronize(st), name);
+    if (!tier_failed_) fetch_reads_ram_ = false;
 }
 
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
