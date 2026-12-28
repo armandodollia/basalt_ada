@@ -206,10 +206,7 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 uint64_t ExpertTier::ram_bytes() const {
     if (ram_.empty() || cover_ <= 0) return 0;
     uint64_t n = 0;
-    for (int l = 0; l < n_layers_; ++l)
-        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
-                 ? ram_compact_span_[(size_t) l]
-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
+    for (int l = 0; l < n_layers_; ++l) n += ram_layer_span(l);
     return n;
 }
 
@@ -437,8 +434,8 @@ void ExpertTier::finish_cpu() {
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
+    const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -453,13 +450,37 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             }
             continue;
         }
-        int32_t slot;
+        const uint64_t need = blob_bytes_at(layer, e);
+        int32_t slot = -1;
         if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
-            slot = vacant_ram_[(size_t) layer].back();
-            vacant_ram_[(size_t) layer].pop_back();
-        } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
-            if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+            auto& vac = vacant_ram_[(size_t) layer];
+            if (!tiered) {
+                slot = vac.back();
+                vac.pop_back();
+            } else {
+                size_t best_i = vac.size();
+                uint64_t best_cap = ~0ull;
+                const auto& caps = ram_slot_cap_[(size_t) layer];
+                for (size_t vi = 0; vi < vac.size(); ++vi) {
+                    const uint64_t c = caps[(size_t) vac[vi]];
+                    if (c >= need && c < best_cap) {
+                        best_cap = c;
+                        best_i = vi;
+                    }
+                }
+                if (best_i < vac.size()) {
+                    slot = vac[best_i];
+                    vac[best_i] = vac.back();
+                    vac.pop_back();
+                }
+            }
+        }
+        if (slot < 0) {
+            const int v = tiered
+                              ? core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
+                                                                ram_slot_cap_[(size_t) layer].data(), need)
+                              : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            if (v < 0) continue;   // every fitting place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
         }
@@ -467,8 +488,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+        blobs_.push_back({blob_off_at(layer, e), need, ram_slot_ptr(layer, slot), &read_states_[read]});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;

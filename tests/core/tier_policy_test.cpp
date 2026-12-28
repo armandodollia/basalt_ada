@@ -929,6 +929,102 @@ int main() {
         CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
     }
 
+    // tiered variable-size RAM slots: Hall's condition, exact-fit matching, monotonicity, and sized victim LRU
+    {
+        // DeepSeek-V4.1-Flash-1214 STQ-1.750bpw-v2 realistic 6-bucket distribution (384 experts/layer)
+        constexpr uint64_t b0 = 7417344, b1 = 7970304, b2 = 8523264, b3 = 9076224, b4 = 9629184, b5 = 10182144;
+        std::vector<uint64_t> all;
+        all.insert(all.end(), 11, b5);
+        all.insert(all.end(), 10, b4);
+        all.insert(all.end(), 18, b3);
+        all.insert(all.end(), 30, b2);
+        all.insert(all.end(), 46, b1);
+        all.insert(all.end(), 269, b0);
+        CHECK(all.size() == 384);
+        uint64_t prev_bytes = 0;
+        for (int N : {16, 64, 132, 162, 220, 383, 384}) {
+            std::vector<uint64_t> init(all.begin(), all.begin() + N);
+            std::vector<RamSlotClass> cls;
+            plan_tiered_ram_classes(init, all, N, 8, cls);
+            int64_t total_slots = 0;
+            uint64_t total_bytes = 0;
+            std::vector<uint64_t> caps;
+            for (const auto& sc : cls) {
+                total_slots += sc.count;
+                total_bytes += (uint64_t) sc.count * sc.cap;
+                for (int64_t k = 0; k < sc.count; ++k) caps.push_back(sc.cap);
+            }
+            CHECK(total_slots == N);
+            CHECK(total_bytes >= prev_bytes);
+            prev_bytes = total_bytes;
+            std::vector<std::pair<int, uint64_t>> exps;
+            for (int e = 0; e < N; ++e) exps.emplace_back(e, init[(size_t) e]);
+            std::vector<std::pair<int, int32_t>> assigned;
+            CHECK(assign_ram_slots(caps, exps, assigned));
+            CHECK((int) assigned.size() == N);
+            for (const auto& [e, s] : assigned) CHECK(caps[(size_t) s] >= init[(size_t) e]);
+            if (N == 162) {
+                // Worst case (all 115 higher-bpw experts in the hot prefix): 162/layer still fits in ~50 GiB
+                // (vs >61 GiB with uniform max-blob padding).
+                CHECK(total_bytes * 40ull < (51ull << 30));
+                CHECK((uint64_t) (N + 1) * b5 * 40ull > (61ull << 30));
+            }
+        }
+
+        // pick_victim_sized: respects capacity, LRU order, tightest-fit tie-break, busy skip, and -1 when full
+        int32_t idx[5] = {0, 1, 2, 3, -1};
+        uint64_t slot_cap[4] = {b0, b5, b0, b2};
+        uint64_t st[5] = {10, 10, 20, 10, 0};
+        // need b0 at equal stamp 10: picks slot 0 (cap b0) over slot 1 (b5) and slot 3 (b2)
+        CHECK(pick_victim_sized(idx, st, 5, nullptr, 0, slot_cap, b0) == 0);
+        // need b3: only slot 1 (b5) qualifies
+        CHECK(pick_victim_sized(idx, st, 5, nullptr, 0, slot_cap, b3) == 1);
+        // busy skips expert 1 -> no fitting slot left for b3 -> -1
+        int busy1[1] = {1};
+        CHECK(pick_victim_sized(idx, st, 5, busy1, 1, slot_cap, b3) == -1);
+        // older timestamp wins over smaller capacity: make expert 1 (b5) strictly older than expert 0 (b0)
+        st[1] = 5;
+        CHECK(pick_victim_sized(idx, st, 5, nullptr, 0, slot_cap, b0) == 1);
+
+        // 100-step variable-size SSD-miss LRU simulation: bijection and blob_bytes <= slot_cap hold every step
+        constexpr int n_sim = 24, n_ram = 12;
+        std::vector<uint64_t> sim_sz(n_sim);
+        for (int e = 0; e < n_sim; ++e) sim_sz[(size_t) e] = (e % 6 == 0) ? b5 : (e % 3 == 0) ? b2 : b0;
+        std::vector<uint64_t> sim_init(sim_sz.begin(), sim_sz.begin() + n_ram);
+        std::vector<RamSlotClass> scls;
+        plan_tiered_ram_classes(sim_init, sim_sz, n_ram, 4, scls);
+        std::vector<uint64_t> scaps;
+        for (const auto& sc : scls)
+            for (int64_t k = 0; k < sc.count; ++k) scaps.push_back(sc.cap);
+        std::vector<std::pair<int, uint64_t>> sexps;
+        for (int e = 0; e < n_ram; ++e) sexps.emplace_back(e, sim_sz[(size_t) e]);
+        std::vector<std::pair<int, int32_t>> sass;
+        CHECK(assign_ram_slots(scaps, sexps, sass));
+        std::vector<int32_t> sidx(n_sim, -1);
+        std::vector<uint64_t> sstamp(n_sim, 0);
+        for (const auto& [e, s] : sass) sidx[(size_t) e] = s;
+        for (int step = 0; step < 100; ++step) {
+            const int cand = (step * 7 + 3) % n_sim;
+            sstamp[(size_t) cand] = (uint64_t) step + 1;
+            if (sidx[(size_t) cand] >= 0) continue;
+            const int v = pick_victim_sized(sidx.data(), sstamp.data(), n_sim, &cand, 1, scaps.data(),
+                                            sim_sz[(size_t) cand]);
+            CHECK(v >= 0);
+            const int32_t s = sidx[(size_t) v];
+            CHECK(scaps[(size_t) s] >= sim_sz[(size_t) cand]);
+            sidx[(size_t) v] = -1;
+            sidx[(size_t) cand] = s;
+            std::vector<int> seen(n_ram, 0);
+            for (int e = 0; e < n_sim; ++e) {
+                if (sidx[(size_t) e] >= 0) {
+                    ++seen[(size_t) sidx[(size_t) e]];
+                    CHECK(scaps[(size_t) sidx[(size_t) e]] >= sim_sz[(size_t) e]);
+                }
+            }
+            for (int c : seen) CHECK(c == 1);
+        }
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
