@@ -416,10 +416,10 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
 }
 
 void ExpertTier::close_fetch_scratch() {
-    if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    if (fetch_stream_) (void) landed(cudaStreamSynchronize(fetch_stream_), "close fetch scratch");
     for (int i = 0; i < 2; ++i) {
         if (fetch_done_ev_[i]) {
-            if (fetch_scratch_released_[i]) cudaEventSynchronize(fetch_done_ev_[i]);
+            if (fetch_scratch_released_[i]) (void) landed(cudaEventSynchronize(fetch_done_ev_[i]), "close fetch scratch");
             cudaEventDestroy(fetch_done_ev_[i]);
             fetch_done_ev_[i] = nullptr;
         }
@@ -467,8 +467,9 @@ bool ExpertTier::open_route(std::string& err) {
 
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
-    cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
+    (void) landed(cudaEventSynchronize(held_ev_), "held table");   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
+    constexpr int32_t kUnpublished = -2;   // neither state of an entry: the next window sends it again
     for (int l = 0; l < n_layers_;) {
         // a run of layers that changed goes out in one copy
         const auto changed = [&](int layer) {
@@ -488,10 +489,13 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         }
         int hi = l + 1;
         while (hi < n_layers_ && changed(hi)) ++hi;
-        cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4, cudaMemcpyHostToDevice, stream);
+        if (!took(cudaMemcpyAsync(held_dev_ + (size_t) l * ne, held_pin_ + (size_t) l * ne, (size_t) (hi - l) * ne * 4,
+                                  cudaMemcpyHostToDevice, stream), "held table"))
+            std::fill_n(held_pub_.begin() + (std::ptrdiff_t) (l * ne), (size_t) (hi - l) * ne, kUnpublished);
         l = hi + 1;   // layer hi was checked (and is unchanged, or past the end)
     }
-    cudaEventRecord(held_ev_, stream);
+    if (!took(cudaEventRecord(held_ev_, stream), "held table event"))
+        (void) landed(cudaStreamSynchronize(stream), "held table");
 }
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
@@ -845,7 +849,8 @@ void ExpertTier::vacate_ram(int layer, int32_t place) {
     vacant_ram_[(size_t) layer].push_back(place);
 }
 
-int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies) {
+int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before,
+                                   const uint8_t* leaving) {
     const size_t base = (size_t) layer * n_expert_;
     const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
     const uint64_t* caps = tiered ? ram_slot_cap_[(size_t) layer].data() : nullptr;
@@ -864,10 +869,10 @@ int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep
         }
     }
     int v = -1;
-    if (copies) {
+    if (reclaim_) {
         const auto on_card = [&](int e) {
             const int32_t s = res_[base + e];
-            return s >= 0 && !busy_[(size_t) s];
+            return s >= 0 && !busy_[(size_t) s] && !(leaving && leaving[e]);
         };
         v = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks_.empty() ? nullptr : &looks_[base], &stamp_[base],
                                          n_expert_, keep, n_keep, caps, need);
@@ -884,8 +889,11 @@ int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep
 }
 
 void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
-    if (!reclaim_) return;
+    if (!reclaim_ || tier_failed_) return;
     const size_t base = (size_t) layer * n_expert_;
+    std::vector<uint8_t> leaving((size_t) n_expert_);
+    for (int32_t s : slots)
+        if (owner_[(size_t) s] >= 0) leaving[(size_t) owner_[(size_t) s]] = 1;
     std::erase_if(slots, [&](int32_t s) {
         const int32_t o = owner_[(size_t) s];
         return o < 0 || busy_[(size_t) s] || res_[base + o] != s || pinned(layer, o);
@@ -893,29 +901,24 @@ void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
     std::stable_sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
         return stamp_[base + owner_[(size_t) a]] > stamp_[base + owner_[(size_t) b]];
     });
-    // a prompt's last copies out of the RAM tier are done before its places are written
-    if (saves_.empty() && !slots.empty()) cudaDeviceSynchronize();
     for (int32_t s : slots) {
         const int32_t o = owner_[(size_t) s];
         const uint64_t bytes = blob_bytes_at(layer, o);
-        const int32_t place = take_ram_place(layer, bytes, nullptr, 0, stamp_[base + o], /*copies=*/false);
+        const int32_t place = take_ram_place(layer, bytes, nullptr, 0, stamp_[base + o], leaving.data());
         if (place < 0) continue;
-        const cudaError_t ce =
-            cudaMemcpyAsync(ram_slot_ptr(layer, place), slot_ptr(s), bytes, cudaMemcpyDeviceToHost, copy_stream_);
-        if (ce != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save copy: %s", cudaGetErrorString(ce));
-        saves_.push_back({layer, o, place, ce == cudaSuccess});
+        saves_.push_back({layer, o, place, took(cudaMemcpyAsync(ram_slot_ptr(layer, place), slot_ptr(s), bytes,
+                                                                cudaMemcpyDeviceToHost, copy_stream_), "save copy")});
     }
 }
 
-void ExpertTier::land_saves(cudaError_t synced) {
-    if (synced != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save sync: %s", cudaGetErrorString(synced));
+void ExpertTier::land_saves(bool ok) {
     for (const Save& s : saves_) {
-        if (synced != cudaSuccess || !s.ok) {   // the file still has the expert
+        if (ok && s.ok) {
+            ram_idx_[(size_t) s.layer * n_expert_ + s.expert] = s.place;
+            ++saved_;
+        } else if (!tier_failed_) {   // the file still has the expert; a copy that may yet write the place keeps it out of use
             vacate_ram(s.layer, s.place);
-            continue;
         }
-        ram_idx_[(size_t) s.layer * n_expert_ + s.expert] = s.place;
-        ++saved_;
     }
     saves_.clear();
 }

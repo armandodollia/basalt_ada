@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
 #include "peer_experts_internal.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -38,6 +39,13 @@ namespace {
 /// Bytes of one token's activation row on the card: the q8_1 blocks, or the tile products' f16 / bf16 values (the wider).
 size_t act_row_bytes(int64_t n_embd) {
     return std::max<size_t>((size_t) (n_embd / 32) * 36, basalt::kernels::moe::tile_row_bytes(n_embd));
+}
+
+/// A call of an exchange, whose caller handles a refusal.
+bool exchange_ck(cudaError_t e) {
+    if (cuda_took(e)) return true;
+    basalt::log::error("basalt", "peer expert exchange: %s", cudaGetErrorString(e));
+    return false;
 }
 
 }  // namespace
@@ -300,26 +308,26 @@ void PeerExperts::exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, u
     slot_in(slot, in, 0, bytes);
 }
 
-void PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n) {
+bool PeerExperts::slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(out + off, cache_.device_slot(slot) + off, n, cudaMemcpyDeviceToHost, refill_);
+    return exchange_ck(cudaMemcpyAsync(out + off, cache_.device_slot(slot) + off, n, cudaMemcpyDeviceToHost, refill_));
 }
 
-void PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
+bool PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n) {
     On on(device_);
-    cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_);
+    return exchange_ck(cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_));
 }
 
 int64_t PeerExperts::mark_in() {
     if (marks_.empty()) return -1;
     On on(device_);
-    cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_);
+    if (!exchange_ck(cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_))) return -1;
     return marks_made_++;
 }
 
-void PeerExperts::copies_after(cudaEvent_t ev) {
+bool PeerExperts::copies_after(cudaEvent_t ev) {
     On on(device_);
-    cudaStreamWaitEvent(refill_, ev, 0);
+    return exchange_ck(cudaStreamWaitEvent(refill_, ev, 0)) || exchange_ck(cudaEventSynchronize(ev));
 }
 
 bool PeerExperts::read_wait(std::string& err) {

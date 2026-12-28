@@ -63,9 +63,8 @@ ExpertTier::~ExpertTier() {
         std::string e;
         for (const auto& p : peers_) p->read_wait(e);
     }
-    if (copy_stream_) cudaStreamSynchronize(copy_stream_);
-    if (out_stream_) cudaStreamSynchronize(out_stream_);
-    if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    for (cudaStream_t st : {copy_stream_, out_stream_, fetch_stream_})
+        if (st) (void) landed(cudaStreamSynchronize(st), "close");
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -82,7 +81,7 @@ ExpertTier::~ExpertTier() {
     ram_allocations_.clear();
     platform::free_aligned(act_);
     if (held_ev_) {
-        cudaEventSynchronize(held_ev_);
+        (void) landed(cudaEventSynchronize(held_ev_), "close");
         cudaEventDestroy(held_ev_);
     }
     cudaFree(held_dev_);

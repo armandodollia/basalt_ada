@@ -9,9 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -334,7 +332,7 @@ void ExpertTier::finish_cpu() {
     if (!fetch_active_.exchange(false, std::memory_order_acquire) || !had_cpu) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
-    if (q == cudaSuccess || q == cudaErrorNotReady) {
+    if (q == cudaErrorNotReady || took(q, "fetch query")) {
         // the CPU share just joined: either PCIe link still busy says the bus share was too big, both idle says it was small.
         // Only a layer that ran a CPU batch beside the bus measures anything: with every miss on the bus the query says
         // busy no matter how the split performs.
@@ -364,7 +362,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         const uint64_t need = blob_bytes_at(layer, e);
-        const int32_t slot = take_ram_place(layer, need, ids, k, ~0ull, reclaim_);
+        const int32_t slot = take_ram_place(layer, need, ids, k, ~0ull);
         if (slot < 0) continue;   // every fitting place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();
@@ -439,6 +437,7 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
+    fetch_lost_ = false;
     if (s_.diag_tier_frozen) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     // with the RAM tier caching the file the bus stays with the reads and the promotions
@@ -533,7 +532,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                                                       : (!protect_lru || earns_slot(i)));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             if (admit) {
-                const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
+                const int32_t slot = claim(layer, lk.experts[i], lk.host[i]);
                 if (slot < 0 && !use_scratch) continue;
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
@@ -542,7 +541,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             ++far_started;
         } else {
             int32_t slot = -1;
-            if (admit) slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true);
+            if (admit) slot = claim_now(layer, lk.experts[i], lk.host[i]);
             if (slot >= 0) {
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;
@@ -551,12 +550,14 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
                 if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
                 if (!waited_scratch && fetch_scratch_released_[bank]) {
-                    cudaStreamWaitEvent(fetch_stream_, fetch_done_ev_[bank], 0);
+                    (void) behind(fetch_stream_, fetch_done_ev_[bank], "fetch scratch");
                     fetch_scratch_released_[bank] = false;
                     waited_scratch = true;
                 }
+                if (tier_failed_) break;
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                if (!took(cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_), "fetch copy"))
+                    continue;   // the CPU computes it
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
@@ -571,9 +572,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
-        cudaEventRecord(fetch_ev_, fetch_stream_);
-        (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
-        cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
+        if (!took(cudaEventRecord(fetch_ev_, fetch_stream_), "fetch event") &&
+            !landed(cudaStreamSynchronize(fetch_stream_), "fetch")) {
+            fetch_lost_ = true;
+            for (Pending& p : pending_)
+                if (p.layer == layer) p.in_ok = false;
+        }
+        submit(fetch_stream_);
+        // keep background promotions behind this layer's critical-path fetch
+        (void) took(cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0), "fetch order");
     }
     if (started > 0 || far_started > 0) {
         fetch_main_ = started > 0;
@@ -585,9 +592,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 
 bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
     if (direct_vram_ssd_) return await_direct_ssd(main, err);
-    const cudaError_t ce = cudaStreamWaitEvent(main, fetch_ev_, 0);
-    if (ce == cudaSuccess) return true;
-    err = std::string("waiting for expert fetch: ") + cudaGetErrorString(ce);
+    if (!fetch_lost_ && behind(main, fetch_ev_, "fetch wait")) return true;
+    err = s_.name + ": the experts fetched for a layer did not reach the card";
     return false;
 }
 
@@ -595,8 +601,10 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;
-    if (fetch_done_ev_[bank])
-        fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
+    if (fetch_done_ev_[bank]) {
+        fetch_scratch_released_[bank] = took(cudaEventRecord(fetch_done_ev_[bank], main), "fetch release");
+        if (!fetch_scratch_released_[bank]) (void) landed(cudaStreamSynchronize(main), "fetch release");
+    }
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }
 
@@ -620,7 +628,7 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
             }
         }
         if (!move_to_peer(layer, lk.experts[i], lk.host[i]))
-            claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true, &lk);
+            claim(layer, lk.experts[i], lk.host[i], /*homes_too=*/true, &lk);
     }
 }
 

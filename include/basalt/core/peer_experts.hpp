@@ -73,13 +73,13 @@ public:
     /// memory); `read_wait` waits for those queued.
     void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
     /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
-    /// `in + off` into the slot.
-    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
-    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
-    /// The copies queued from now on start after `ev` (an event of any card).
-    void copies_after(cudaEvent_t ev);
+    /// `in + off` into the slot. False: it was refused.
+    bool slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    bool slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    /// The copies queued from now on start after `ev` (an event of any card). False: it could not be waited for.
+    bool copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
-    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
+    /// A mark behind the pieces queued so far, or -1; `read_until` waits until they landed (-1: every piece queued).
     int64_t mark_in();
     bool read_until(int64_t mark, std::string& err);
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch

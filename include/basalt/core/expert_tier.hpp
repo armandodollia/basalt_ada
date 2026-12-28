@@ -138,8 +138,8 @@ struct ExpertTierSpec {
     /// per-expert layers; such a tier opens no extra slots beside the prompt workspaces (they could not be filled).
     bool lead_copies = false;
     /// With experts in the file: a file read takes the RAM place of an expert the main card also holds before one only RAM
-    /// holds, and a copy that leaves the card without a RAM place moves into the place of an expert used longer ago (behind a
-    /// promotion, or before a prompt borrows its slot). False: the RAM place used longest ago gives way, whatever the card
+    /// holds, and a copy that leaves the card without a RAM place (behind a promotion, or before a prompt borrows its slot)
+    /// moves into the place of an expert the card still holds, or of one used longer ago. False: the RAM place used longest ago gives way, whatever the card
     /// holds, and such a copy is read from the file again.
     bool reclaim_copies = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
@@ -265,7 +265,8 @@ public:
     ///
     /// Gives the VRAM slots that the prompt path's workspaces occupy back to the driver (call before they are
     /// allocated); `grow` opens the planned slots beside the base arena again once they are free, with the experts a
-    /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
+    /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones. A failed tier
+    /// (tier_failed) gives nothing back, here and in the lends: a copy may still use its memory.
     void shrink();
     void grow();
     /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
@@ -503,12 +504,25 @@ public:
 private:
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
+    /// The result of a CUDA call the tier can go on without (cuda_took), a failure logged. True on success.
+    bool took(cudaError_t e, const char* what) const;
+    /// The result of a wait. False: the work behind it did not land. The whole device is then waited for, so the memory that
+    /// work touches can be used again; when that fails too it never is (tier_failed_).
+    bool landed(cudaError_t synced, const char* what);
+    /// The next work on `stream` starts behind `ev`, which the host waits for when the stream refuses to. False: what `ev`
+    /// stands behind did not land.
+    bool behind(cudaStream_t stream, cudaEvent_t ev, const char* what);
+    /// The driver starts `stream`'s queued work now: it can hold it back until a query.
+    void submit(cudaStream_t stream) const;
+    /// A second card's exchange failed after its slot was written over: neither expert's place is known.
+    void fail_peer(const std::string& why);
     /// A slot's copy on its way. `out` >= 0: the expert it replaces is on its way to RAM place `place`, a home to the
     /// layer's spare one, a copy to one take_ram_place freed.
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
         bool in_ok = true, out_ok = true;   ///< every call behind the copy in, and the one out, succeeded
+        bool kept = false;                  ///< the copy out was refused and nothing was written over `out` in its slot
     };
     /// A promotion whose copies wait for an idle bus: the bytes of the home or demoted copy out to `home_to` (on the out
     /// stream), then `src` into `dst` once they are out.
@@ -518,6 +532,7 @@ private:
         const uint8_t* src;
         uint8_t* home_to;
         uint64_t bytes, home_bytes, off = 0, home_off = 0;
+        bool out_marked = false;   ///< the event in out_events_ stands behind the bytes out
     };
     /// `in` on its way into the second card's `slot`, its pieces waiting for an idle bus; `out`, which held it, on its
     /// way to RAM place `place`: the slot's bytes out to `to` first, then `from` in.
@@ -526,8 +541,9 @@ private:
         uint8_t* to;
         const uint8_t* from;
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
-        int64_t in_mark = -1;   ///< the second card's mark behind its last piece
+        int64_t in_mark = -1;   ///< the second card's mark behind its last piece; -1: none, its landing waits for them all
         int card = 0;           ///< the second card the slot is on
+        bool kept = false;      ///< a piece out was refused and nothing was written over `out` in its slot
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -536,6 +552,7 @@ private:
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
     void land_all();
+    void land_copy(Pending p);
     void apply(const Pending& p);
     void apply(const PeerMove& m);
     /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
@@ -599,23 +616,37 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
-    /// Frees a RAM place of `layer` for `need` bytes: a vacant one, with `copies` one of an expert the main card also holds,
-    /// else the one used longest ago if that was before `before`; never one of `keep`. The place, or -1.
-    int32_t take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies);
+    /// Frees a RAM place of `layer` for `need` bytes: a vacant one, with reclaim_ one of an expert the main card also holds
+    /// and keeps (`leaving`: [expert] 1 where its slot is about to go), else the one used longest ago if that was before
+    /// `before`; never one of `keep`. The place, or -1.
+    int32_t take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before,
+                           const uint8_t* leaving = nullptr);
     void vacate_ram(int layer, int32_t place);
+    /// Before slots leave the main card: the copies in flight land and, with reclaim_, nothing reads the RAM places that
+    /// save_copies writes over any more. False: the device could not be waited for, and no slot may leave.
+    bool ready_to_leave();
     /// Before `slots` of `layer` leave the main card: the copies in them without a RAM place start for the places of experts
-    /// used longer ago, the most recently used first. land_saves publishes them once copy_stream_ is synchronized.
+    /// it keeps or that were used longer ago, the most recently used first. land_saves publishes them once copy_stream_ was
+    /// waited for, `ok` when they landed.
     void save_copies(int layer, std::vector<int32_t> slots);
-    void land_saves(cudaError_t synced);
+    void land_saves(bool ok);
+    /// ready_to_leave for the slots beside the base arena, and with `base_too` those in it, with their copies saved.
+    bool save_leaving(bool base_too);
+    void close_ext();
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
-    /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
-    /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
-    /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
-    /// With `lk`, the layer's lookup, a copy the claim replaces goes back to RAM when it has no place there (reclaim_).
-    int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false, const Lookup* lk = nullptr);
+    /// Queues a copy of (layer, e) from `src` into the least recently used free slot of the layer, for pump to issue in pieces
+    /// that let a waited copy pass; the slot, or -1. With `homes_too` that slot may be a home's, when the layer has a free
+    /// RAM place for it. With `lk`, the layer's lookup, a copy the claim replaces goes back to RAM when it has no place
+    /// there (reclaim_).
+    int32_t claim(int layer, int e, const uint8_t* src, bool homes_too = false, const Lookup* lk = nullptr);
+    /// The same for a layer that waits on the copy: it goes out whole on fetch_stream_, into a slot whose expert RAM also
+    /// holds. -1 as well when the copy is refused.
+    int32_t claim_now(int layer, int e, const uint8_t* src);
+    /// The slot a claim of (layer, e) takes, or -1; and the claim taking it.
+    int32_t claimable(int layer, int e, bool homes_too);
+    void take_slot(int layer, int e, int32_t slot);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify.
@@ -751,6 +782,7 @@ private:
     int fetch_scratch_banks_ = 0;           ///< 0 (off), 1 (single-buffered), or 2 (double-buffered)
     int fetch_scratch_bank_ = 0;            ///< active bank for current fetch() -> release_fetch()
     bool fetch_scratch_used_ = false;
+    bool fetch_lost_ = false;               ///< the last fetch's copies did not land: await_fetch refuses
     bool fetch_scratch_released_[2] = {false, false};
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
@@ -854,6 +886,7 @@ private:
     std::vector<DirectPending> direct_pending_;
     bool open_direct_staging(uint64_t max_blob);
     void close_direct_staging();
+    void wait_stage(int i);
     void wait_stage_all();
     void drain_direct_pending();
     void seed_direct_ext();

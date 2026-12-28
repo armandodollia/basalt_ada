@@ -55,6 +55,14 @@ inline bool cuda_drain_error(const char* what) {
     return false;
 }
 
+/// Whether a call succeeded whose failure the caller handles. The failure leaves the latch, where the next kernel launch's
+/// check would report it as its own; a device that failed fails its next call too.
+inline bool cuda_took(cudaError_t e) {
+    if (e == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    return false;
+}
+
 /// A checkpoint: the whole device synchronized, then the latch drained.  An error that surfaced since the last
 /// checkpoint is reported under `what` instead of at the next sync point.
 inline bool cuda_checkpoint(const char* what) {
