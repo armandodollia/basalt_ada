@@ -64,7 +64,7 @@ class Render(unittest.TestCase):
 
     def test_effort_words(self):
         m = [{"role": "user", "content": "hi"}]
-        for word, budget in (("low", 50), ("medium", 75), ("high", 75), ("max", 100), (None, 75), (30, 30), (100, 100)):
+        for word, budget in (("low", 25), ("medium", 50), ("high", 75), ("max", 100), (None, 75), (30, 30), (100, 100)):
             with self.subTest(word=word):
                 self.assertIn(f"Reasoning Effort: {budget} ", self.t.render(m, reasoning_effort=word))
 

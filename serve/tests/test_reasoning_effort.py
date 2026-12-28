@@ -235,7 +235,7 @@ class EffortTiers(unittest.TestCase):
         ernie = tier_service(Ernie55())
         self.assertEqual(ernie.supported_efforts(), ["high", "medium", "low", "none"])
         deepseek = tier_service(DeepSeek41())
-        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "low", "none"])  # its medium renders as high
+        self.assertEqual(deepseek.supported_efforts(), ["max", "high", "medium", "low", "none"])
         self.assertEqual(deepseek.default_effort(), "high")
         inkling = tier_service(Inkling2(), fixture("inkling2_chat_template.jinja"))
         self.assertEqual(inkling.supported_efforts(), ["max", "high", "medium", "low", "minimal", "none"])   # xhigh is max
@@ -417,10 +417,11 @@ class Vocabulary(unittest.TestCase):
 
     def test_deepseek_levels(self):
         svc = deepseek_service()
-        for effort, n in (("low", 50), ("medium", 75), ("high", 75), ("xhigh", 100), ("max", 100), ("40", 40)):
+        for effort, n in (("low", 25), ("medium", 50), ("high", 75), ("xhigh", 100), ("max", 100), ("40", 40)):
             self.assertIn(f"Reasoning Effort: {n} ", self.render(svc, effort), effort)
         self.assertNotIn("Reasoning Effort", self.render(svc, "none"))
-        self.assertEqual(self.render(svc, "medium"), self.render(svc, "high"))      # medium is the model's own, high
+        self.assertNotEqual(self.render(svc, "low"), self.render(svc, "medium"))
+        self.assertNotEqual(self.render(svc, "medium"), self.render(svc, "high"))
 
     def test_a_number_is_deepseeks_alone(self):
         with self.assertRaises(ValueError):
@@ -439,8 +440,8 @@ class HarnessReplay(unittest.TestCase):
     """The body quecto-harness sends, with and without the caps /props reports, renders the effort it asked for."""
     WANT = {"qwen": {"xhigh": "effort is set to xhigh", "high": "effort is set to xhigh", "medium": "",
                      "low": "effort is set to low"},
-            "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 75 ",
-                   "low": "Reasoning Effort: 50 "}}
+            "ds": {"xhigh": "Reasoning Effort: 100 ", "high": "Reasoning Effort: 75 ", "medium": "Reasoning Effort: 50 ",
+                   "low": "Reasoning Effort: 25 "}}
 
     def prompt(self, svc, body):
         msgs, tools, kw = openai_to_messages(body)
