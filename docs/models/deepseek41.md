@@ -140,7 +140,7 @@ modes it runs.
 - **Experts on disk:** while missed experts are read from the file, a decode layer with at least three other misses sends part of
   those already in pinned RAM to the main card, the ones most rows need first, and the CPU runs the rest. The split follows the
   measured bus and CPU times. The copies go to a small scratch buffer, never to a tier slot, so promotions pick the same experts
-  as without them. The buffer opens only when free VRAM allows it.
+  as without them. The buffer opens only in the free VRAM the tier's slots leave.
 
 ## Long prompts
 
