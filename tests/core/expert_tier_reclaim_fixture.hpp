@@ -125,13 +125,17 @@ struct Rig {
         int ram = kRam;       ///< RAM places per layer
         int fetch_scratch = 0;
         int route_tail_skip = 0;
-        int peer_homes = 0;   ///< > 0: the GPU is also its own second card, with about this many homes per layer
+        int peer_homes = 0;   ///< > 0: a second card, with about this many homes per layer
+        int peer_device = 0;  ///< the second card: 0, the GPU is also its own
+        bool share = false;   ///< the second card also takes a prompt share
     };
     // The second card's reserve that leaves its slots `homes` experts of each layer.
-    bool peer_reserve(int homes, float* h_rows, int& mib) {
+    bool peer_reserve(const Setup& u, const core::ExpertTierSpec& s, float* h_rows, int& mib) {
         core::PeerExperts probe;
-        if (!probe.open_plain(0, pack.n_layers(), kExperts, pack.n_embd, pack.n_ff, h_rows, err)) return false;
-        const uint64_t want = (uint64_t) homes * pack.n_layers() * ((pack.largest + 255) / 256 * 256);
+        if (!probe.open_plain(u.peer_device, pack.n_layers(), kExperts, pack.n_embd, pack.n_ff, h_rows, err)) return false;
+        prefill::PeerShare share;
+        if (u.share && !share.open(0, u.peer_device, core::ExpertTier::share_dims(s), err)) return false;
+        const uint64_t want = (uint64_t) u.peer_homes * pack.n_layers() * ((pack.largest + 255) / 256 * 256);
         mib = (int) ((probe.room() - want) >> 20);
         return true;
     }
@@ -157,10 +161,13 @@ struct Rig {
         s.reclaim_copies = u.reclaim;
         s.fetch_scratch = u.fetch_scratch;
         s.route_tail_skip = u.route_tail_skip;
+        s.pool_workers = 1;
         if (u.peer_homes > 0) {
             s.gpus.mode = program::GpuMode::Peer;
             s.gpus.cards.resize(2);
-            if (!peer_reserve(u.peer_homes, h_rows, s.peer_reserve_mib)) return false;
+            s.gpus.cards[1].device = u.peer_device;
+            if (u.share) s.share_max_tokens = 16, s.share_stride = (pack.largest + 255) / 256 * 256;
+            if (!peer_reserve(u, s, h_rows, s.peer_reserve_mib)) return false;
         }
         tier = std::make_unique<core::ExpertTier>(s);
         uint64_t free_b = 0, total_b = 0;
