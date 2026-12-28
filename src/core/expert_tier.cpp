@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -52,6 +53,7 @@ bool reads_bypass_file_cache(const std::string& path) {
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
+    const OnDevice here(device_);
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -59,12 +61,20 @@ ExpertTier::~ExpertTier() {
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
-    if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
-        std::string e;
-        for (const auto& p : peers_) p->read_wait(e);
+    // Every card is waited for, whatever the tier still lists: a failed landing has dropped copies that may be in flight.
+    shares_.clear();   // their threads queue copies out of the RAM tier
+    bool idle = true;
+    std::string why;
+    for (const auto& p : peers_) idle = p->drain(why) && idle;
+    if (device_ >= 0) idle = device_idle(why) && idle;
+    ext_.close();
+    cache_.close();
+    platform::free_aligned(act_);
+    if (!idle) {
+        basalt::log::error(s_.area.c_str(), "the expert tier keeps its RAM and buffers, which a card may still use: %s", why.c_str());
+        (void) new std::vector<core::RamAllocation>(std::move(ram_allocations_));   // never freed
+        return;
     }
-    for (cudaStream_t st : {copy_stream_, out_stream_, fetch_stream_})
-        if (st) (void) landed(cudaStreamSynchronize(st), "close");
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -79,11 +89,7 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
-    platform::free_aligned(act_);
-    if (held_ev_) {
-        (void) landed(cudaEventSynchronize(held_ev_), "close");
-        cudaEventDestroy(held_ev_);
-    }
+    if (held_ev_) cudaEventDestroy(held_ev_);
     cudaFree(held_dev_);
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);

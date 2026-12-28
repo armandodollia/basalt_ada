@@ -18,12 +18,11 @@ namespace basalt::core {
 
 namespace {
 
-/// Waits until nothing on the device uses the arena any more; `err` when it cannot, asked twice.
-bool device_idle(std::string& err) {
-    if (cuda_took(cudaDeviceSynchronize())) return true;
-    const cudaError_t e = cudaDeviceSynchronize();
-    if (cuda_took(e)) return true;
-    err = cudaGetErrorString(e);
+/// Whether the arena's memory may go: nothing on the device uses it any more.
+bool arena_unused() {
+    std::string err;
+    if (device_idle(err)) return true;
+    basalt::log::error("basalt", "the expert cache keeps its VRAM, which the device may still use: %s", err.c_str());
     return false;
 }
 
@@ -243,12 +242,10 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (std::string err; base_ == nullptr || device_idle(err)) {
+    if (base_ == nullptr || arena_unused()) {
         for (size_t i = 0; i < segs_.size(); ++i)
             if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
         if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
-    } else {
-        basalt::log::error("basalt", "the expert cache keeps its VRAM, which the device may still use: %s", err.c_str());
     }
     segs_.clear();
     layout_ = Segments{};
@@ -471,7 +468,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        if (arena_unused()) cudaFree(base_);
         base_ = nullptr;
     }
     residency_.clear();

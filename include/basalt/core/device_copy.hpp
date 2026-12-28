@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 
 #include <cstddef>
+#include <string>
 
 namespace basalt::core {
 
@@ -60,6 +61,15 @@ inline bool cuda_drain_error(const char* what) {
 inline bool cuda_took(cudaError_t e) {
     if (e == cudaSuccess) return true;
     (void) cudaGetLastError();
+    return false;
+}
+
+/// Waits until nothing on the current device uses any memory any more; `err` when it cannot, asked twice.
+inline bool device_idle(std::string& err) {
+    if (cuda_took(cudaDeviceSynchronize())) return true;
+    const cudaError_t e = cudaDeviceSynchronize();
+    if (cuda_took(e)) return true;
+    err = cudaGetErrorString(e);
     return false;
 }
 

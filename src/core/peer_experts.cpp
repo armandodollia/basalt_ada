@@ -52,34 +52,36 @@ bool exchange_ck(cudaError_t e) {
 
 PeerExperts::~PeerExperts() { close(); }
 
-void PeerExperts::close() {
+bool PeerExperts::drain(std::string& err) {
     if (wake_thread_.joinable()) wake_thread_.join();
+    if (device_ < 0) return true;
+    std::string ignored;
+    raise(0, nullptr, nullptr, ignored);   // an armed share's wait ends
+    On on(device_);
+    return device_idle(err);
+}
+
+void PeerExperts::close() {
+    std::string why;
+    const bool idle = drain(why);
     if (device_ < 0) return;
     {
-        std::string e;
-        raise(0, nullptr, nullptr, e);   // an armed share's wait ends
         On on(device_);
-        if (stream_) cudaStreamSynchronize(stream_);
-        if (refill_) cudaStreamSynchronize(refill_);
         cache_.close();
-        if (d_x_) cudaFree(d_x_);
-        if (d_out_) cudaFree(d_out_);
-        if (d_meta_) cudaFree(d_meta_);
-        if (d_q8_) cudaFree(d_q8_);
-        if (d_scratch_) cudaFree(d_scratch_);
-        if (h_x_) cudaFreeHost(h_x_);
-        if (h_out_) cudaFreeHost(h_out_);
-        if (h_meta_) cudaFreeHost(h_meta_);
-        if (go_) cudaFreeHost(go_);
+        if (idle) {
+            for (void* p : {(void*) d_x_, (void*) d_out_, (void*) d_meta_, (void*) d_q8_, (void*) d_scratch_, (void*) scratch_base_,
+                            (void*) d_fplan_})
+                if (p) cudaFree(p);
+            for (void* p : {(void*) h_x_, (void*) h_out_, (void*) h_meta_, (void*) go_, (void*) h_fplan_})
+                if (p) cudaFreeHost(p);
+        } else {
+            basalt::log::error("basalt", "peer experts: GPU %d keeps its buffers, which it may still use: %s", device_, why.c_str());
+        }
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
         for (cudaEvent_t e : marks_) cudaEventDestroy(e);
-        if (fetch_) cudaStreamSynchronize(fetch_);
-        if (scratch_base_) cudaFree(scratch_base_);
-        if (d_fplan_) cudaFree(d_fplan_);
-        if (h_fplan_) cudaFreeHost(h_fplan_);
         if (fetch_ev_) cudaEventDestroy(fetch_ev_);
         if (fetch_) cudaStreamDestroy(fetch_);
     }

@@ -117,6 +117,9 @@ public:
     bool run_fetched(std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
+    /// Waits until nothing queued on the card, here or by a prompt share, uses any memory any more; an armed share is raised
+    /// first. False: the card could not be waited for, and what its copies read and write has to stay.
+    bool drain(std::string& err);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
