@@ -571,8 +571,12 @@ private:
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
-    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset or slot-strided place).
+    /// Pointer to expert `e`'s pinned RAM bytes in `layer` (compact offset, tiered slot offset, or uniform stride).
     uint8_t* ram_ptr(int layer, int e) const;
+    /// Pointer to RAM slot `slot` in `layer` (tiered slot offset or uniform stride).
+    uint8_t* ram_slot_ptr(int layer, int32_t slot) const;
+    /// Allocated byte span of `layer`'s RAM tier (compact, tiered, or uniform cover_ + 1).
+    uint64_t ram_layer_span(int layer) const;
     /// v8: the CPU share of a per-expert layer, in jobs grouped by their format (the uniform path above stays untouched).
     /// `start` null: one entry per expert, token 0, output row i; else entries [start[i], start[i + 1)).
     void cpu_start_grouped(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
@@ -616,6 +620,13 @@ private:
     uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
     /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Plans a multi-class RAM slot split for `N` slots of a v8 mixed-rate layer when experts spill to file.
+    void plan_ram_classes(int layer, int64_t N, int main_homes, int peer_homes, int copies,
+                          std::vector<core::policy::RamSlotClass>& out) const;
+    /// Total RAM bytes across all layers for `per_layer` tiered RAM slots (uniform layers use (per_layer + 1) * blob).
+    uint64_t tiered_ram_bytes(int64_t per_layer, int main_homes, int peer_homes, int copies) const;
+    /// Maximum tiered RAM slots per layer (<= cap) whose total bytes fit in `room`.
+    int64_t fit_tiered_ram_slots(uint64_t room, int main_homes, int peer_homes, int copies, int64_t cap) const;
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
@@ -720,10 +731,14 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
-    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
+    std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or compact / tiered bytes)
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint8_t> ram_tiered_;       ///< [layer] 1 when v8 tiered RAM slots are active for this layer (homes_.file > 0)
+    std::vector<uint64_t> ram_tiered_span_; ///< [layer] total byte span of tiered RAM slots in this layer
+    std::vector<std::vector<uint64_t>> ram_slot_off_; ///< [layer][slot] byte offset in ram_[layer] when ram_tiered_[layer]
+    std::vector<std::vector<uint64_t>> ram_slot_cap_; ///< [layer][slot] byte capacity of RAM slot when ram_tiered_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

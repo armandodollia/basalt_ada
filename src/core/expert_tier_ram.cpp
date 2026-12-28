@@ -125,7 +125,14 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_tiered_.assign((size_t) n_layers_, 0);
+    ram_tiered_span_.assign((size_t) n_layers_, 0);
+    ram_slot_off_.assign((size_t) n_layers_, {});
+    ram_slot_cap_.assign((size_t) n_layers_, {});
     if (cover_ > 0) {
+        std::vector<core::policy::RamSlotClass> rcls;
+        std::vector<std::pair<int, uint64_t>> init_exp;
+        std::vector<std::pair<int, int32_t>> assigned;
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
             // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
@@ -143,6 +150,37 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
+            } else if (has_per_expert(l) && homes_.file > 0) {
+                // Variable-size v8 experts spilling to file: size-classed RAM slots avoid padding every slot to the
+                // layer's largest expert. spare_[l] = -1 keeps any GPU/peer homes pinned safely while RAM slots run
+                // dynamic capacity-checked LRU for SSD misses.
+                init_exp.clear();
+                for (int e = 0; e < n_expert_; ++e)
+                    if (ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0)
+                        init_exp.emplace_back(e, blob_bytes_at(l, e));
+                plan_ram_classes(l, (int64_t) init_exp.size(), homes_.main, homes_.peer,
+                                 homes_.main > 0 ? 0 : (int) base_n(l), rcls);
+                uint64_t off = 0;
+                auto& offs = ram_slot_off_[(size_t) l];
+                auto& caps = ram_slot_cap_[(size_t) l];
+                offs.reserve(init_exp.size());
+                caps.reserve(init_exp.size());
+                for (const auto& sc : rcls) {
+                    for (int64_t i = 0; i < sc.count; ++i) {
+                        offs.push_back(off);
+                        caps.push_back(sc.cap);
+                        off += sc.cap;
+                    }
+                }
+                if (!core::policy::assign_ram_slots(caps, init_exp, assigned)) {
+                    err = s_.name + ": tiered RAM slot assignment failed in layer " + std::to_string(l);
+                    return false;
+                }
+                for (const auto& [e, slot] : assigned)
+                    ram_idx_[(size_t) l * n_expert_ + (size_t) e] = slot;
+                ram_tiered_[(size_t) l] = 1;
+                ram_tiered_span_[(size_t) l] = off;
+                spare_[(size_t) l] = -1;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
             }
@@ -150,22 +188,18 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+    // the layout: one span per layer, each with its swap spare (or exact compact / tiered bytes)
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
+        ram_total += core::ram_padded(ram_layer_span(l));
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_layer_span(l);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -512,6 +546,8 @@ bool ExpertTier::land_ram(std::string& err) {
     for (int l = 0; l < n_layers_; ++l)
         loaded_bytes += (!ram_compact_.empty() && ram_compact_[(size_t) l])
                             ? ram_compact_span_[(size_t) l]
+                        : (!ram_tiered_.empty() && ram_tiered_[(size_t) l])
+                            ? ram_tiered_span_[(size_t) l]
                             : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
@@ -695,6 +731,58 @@ int64_t ExpertTier::fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve,
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
         if (tiered_ext_bytes(mid) <= avail_b) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+void ExpertTier::plan_ram_classes(int layer, int64_t N, int main_homes, int peer_homes, int copies,
+                                  std::vector<core::policy::RamSlotClass>& out) const {
+    out.clear();
+    if (N <= 0) return;
+    const uint64_t max_b = (s_.layers[(size_t) layer].blob_bytes + 255ull) / 256ull * 256ull;
+    if (!has_per_expert(layer)) {
+        out.push_back({max_b, N});
+        return;
+    }
+    const core::policy::Homes h{main_homes, peer_homes, (int) N,
+                                std::max(0, n_expert_ - main_homes - peer_homes - (int) N)};
+    std::vector<uint64_t> init_sizes, all_sizes;
+    init_sizes.reserve((size_t) N);
+    all_sizes.reserve((size_t) std::max(0, n_expert_ - main_homes - peer_homes));
+    for (int r = 0; r < n_expert_; ++r) {
+        const core::policy::Place p = core::policy::place_of_rank(h, copies, r);
+        if (p == core::policy::Place::Ram || p == core::policy::Place::File) {
+            const uint64_t b = blob_bytes_at(layer, ranked(layer, r));
+            all_sizes.push_back(b);
+            if (p == core::policy::Place::Ram) init_sizes.push_back(b);
+        }
+    }
+    const int64_t min_top = std::max<int64_t>(s_.top_k, 8);
+    core::policy::plan_tiered_ram_classes(init_sizes, all_sizes, N, min_top, out);
+}
+
+uint64_t ExpertTier::tiered_ram_bytes(int64_t per_layer, int main_homes, int peer_homes, int copies) const {
+    if (per_layer <= 0) return 0;
+    std::vector<core::policy::RamSlotClass> cls;
+    uint64_t total = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!has_per_expert(l)) {
+            total += s_.layers[(size_t) l].blob_bytes * (uint64_t) (per_layer + 1);
+            continue;
+        }
+        plan_ram_classes(l, per_layer, main_homes, peer_homes, copies, cls);
+        for (const auto& sc : cls) total += (uint64_t) sc.count * sc.cap;
+    }
+    return total;
+}
+
+int64_t ExpertTier::fit_tiered_ram_slots(uint64_t room, int main_homes, int peer_homes, int copies, int64_t cap) const {
+    if (cap <= 0 || room == 0) return 0;
+    int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_);
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (tiered_ram_bytes(mid, main_homes, peer_homes, copies) <= room) lo = mid;
         else hi = mid - 1;
     }
     return lo;

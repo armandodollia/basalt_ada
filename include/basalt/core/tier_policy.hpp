@@ -613,4 +613,113 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
     return best;
 }
 
+/// Variable-size RAM slots: least recently used pinned expert not in `busy[0..n_busy)` whose RAM slot holds at least
+/// `need_bytes`; ties break to the tightest-fitting slot (`slot_cap`), then the lowest expert id.
+inline int pick_victim_sized(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                             const uint64_t* slot_cap, uint64_t need_bytes) {
+    int best = -1;
+    uint64_t best_cap = ~0ull;
+    for (int e = 0; e < n_expert; ++e) {
+        const int32_t s = idx[e];
+        if (s < 0) continue;
+        const uint64_t cap = slot_cap[(size_t) s];
+        if (cap < need_bytes) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || stamp[e] < stamp[best] || (stamp[e] == stamp[best] && cap < best_cap)) {
+            best = e;
+            best_cap = cap;
+        }
+    }
+    return best;
+}
+
+/// One capacity class of a v8 variable-size RAM tier (256B-aligned `cap`, `count` slots).
+struct RamSlotClass {
+    uint64_t cap = 0;
+    int64_t count = 0;
+};
+
+/// Plans a multi-class RAM slot split for `N` slots over a v8 mixed-rate layer when experts spill to file.
+/// `init_sizes` holds the exact blob bytes of the `N` initially RAM-resident experts; `all_sizes` holds the exact blob
+/// bytes of all non-homed experts (RAM + file) in the layer. Walks largest-to-smallest capacity classes so Hall's
+/// condition holds for both `init_sizes` and the proportional global distribution, with a floor of `min_top_slots`
+/// (capped by the layer's actual count in the largest class) so wide decode windows of max-size misses do not thrash.
+inline void plan_tiered_ram_classes(const std::vector<uint64_t>& init_sizes, const std::vector<uint64_t>& all_sizes,
+                                    int64_t N, int64_t min_top_slots, std::vector<RamSlotClass>& out) {
+    out.clear();
+    if (N <= 0 || all_sizes.empty()) return;
+    auto align256 = [](uint64_t b) { return (b + 255ull) / 256ull * 256ull; };
+    std::vector<uint64_t> szs;
+    for (uint64_t b : all_sizes) {
+        const uint64_t a = align256(b);
+        if (a > 0 && std::find(szs.begin(), szs.end(), a) == szs.end()) szs.push_back(a);
+    }
+    std::sort(szs.begin(), szs.end());
+    if (szs.empty()) return;
+    if (szs.size() == 1) {
+        out.push_back({szs[0], N});
+        return;
+    }
+    const size_t M = szs.size();
+    const int64_t avail = (int64_t) all_sizes.size();
+    std::vector<int64_t> cnt(M, 0);
+    int64_t cum_used = 0;
+    for (size_t i = M - 1; i >= 1; --i) {
+        const uint64_t prev_cap = szs[i - 1];
+        int64_t c_init = 0, c_all = 0;
+        for (uint64_t b : init_sizes)
+            if (align256(b) > prev_cap) ++c_init;
+        for (uint64_t b : all_sizes)
+            if (align256(b) > prev_cap) ++c_all;
+        const int64_t c_dom = (c_all * N + avail - 1) / avail;
+        int64_t need_cum = std::max(c_init, c_dom);
+        if (i == M - 1 && N < avail) {
+            const int64_t floor_top = std::min<int64_t>(c_all, std::max<int64_t>(min_top_slots, need_cum + 1));
+            need_cum = std::max(need_cum, floor_top);
+        }
+        need_cum = std::min<int64_t>(N, std::min<int64_t>(c_all, need_cum));
+        const int64_t take = std::max<int64_t>(0, need_cum - cum_used);
+        cnt[i] = take;
+        cum_used += take;
+    }
+    cnt[0] = std::max<int64_t>(0, N - cum_used);
+    for (size_t i = 0; i < M; ++i)
+        if (cnt[i] > 0) out.push_back({szs[i], cnt[i]});
+}
+
+/// Assigns each initial RAM expert `(expert_id, blob_bytes)` to the tightest-fitting free slot in `slot_cap`
+/// (descending by expert size so Hall's condition guarantees a complete matching). Returns false if any expert cannot
+/// fit into a free slot.
+inline bool assign_ram_slots(const std::vector<uint64_t>& slot_cap,
+                             const std::vector<std::pair<int, uint64_t>>& experts,
+                             std::vector<std::pair<int, int32_t>>& assigned) {
+    assigned.clear();
+    assigned.reserve(experts.size());
+    if (experts.size() > slot_cap.size()) return false;
+    std::vector<size_t> order(experts.size());
+    for (size_t i = 0; i < experts.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return experts[a].second > experts[b].second;
+    });
+    std::vector<uint8_t> used(slot_cap.size(), 0);
+    for (size_t idx : order) {
+        const uint64_t need = experts[idx].second;
+        int32_t pick = -1;
+        uint64_t best_cap = ~0ull;
+        for (size_t s = 0; s < slot_cap.size(); ++s) {
+            if (used[s]) continue;
+            if (slot_cap[s] >= need && slot_cap[s] < best_cap) {
+                best_cap = slot_cap[s];
+                pick = (int32_t) s;
+            }
+        }
+        if (pick < 0) return false;
+        used[(size_t) pick] = 1;
+        assigned.emplace_back(experts[idx].first, pick);
+    }
+    return true;
+}
+
 }  // namespace basalt::core::policy
