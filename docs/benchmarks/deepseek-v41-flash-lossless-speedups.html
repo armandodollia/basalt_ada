@@ -1,0 +1,641 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek-V4.1-Flash Lossless Speedup Campaign — RTX 4090 Results</title>
+<style>
+  :root {
+    --background: #ffffff;
+    --foreground: #0f172a;
+    --muted: #f1f5f9;
+    --muted-foreground: #64748b;
+    --card: #ffffff;
+    --secondary: #f8fafc;
+    --border: #e2e8f0;
+    --primary: #2563eb;
+    --primary-foreground: #ffffff;
+    --accent-surface: #eff6ff;
+    --success: #16a34a;
+    --warning: #d97706;
+    --destructive: #dc2626;
+    --code-background: #f1f5f9;
+    --chart-1: #2563eb;
+    --chart-2: #0ea5e9;
+    --chart-3: #f59e0b;
+    --chart-4: #8b5cf6;
+    --chart-5: #ec4899;
+    --radius: 8px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --background: #0b0d12;
+      --foreground: #f1f5f9;
+      --muted: #1e293b;
+      --muted-foreground: #94a3b8;
+      --card: #11151d;
+      --secondary: #171c26;
+      --border: #262e3d;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --accent-surface: #172554;
+      --success: #22c55e;
+      --warning: #f59e0b;
+      --destructive: #ef4444;
+      --code-background: #1e2430;
+      --chart-1: #3b82f6;
+      --chart-2: #2dd4bf;
+      --chart-3: #facc15;
+      --chart-4: #a78bfa;
+      --chart-5: #f472b6;
+    }
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 100%;
+    max-width: 820px;
+    margin: 0 auto;
+    padding: 18px 16px 24px;
+  }
+  .meta-line {
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    align-items: center;
+  }
+  .meta-line code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    background: var(--code-background, var(--secondary));
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-size: 11px;
+    color: var(--muted-foreground);
+    font-weight: 500;
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    color: var(--foreground);
+  }
+  .kpi-delta {
+    margin-top: 3px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--success);
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .panel-title {
+    font-size: 13.5px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    margin: 0;
+  }
+  .panel-sub {
+    font-size: 11px;
+    color: var(--muted-foreground);
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 12px;
+  }
+  .tab {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--secondary);
+    color: var(--muted-foreground);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 550;
+    padding: 4px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+  }
+  .tab:hover { color: var(--foreground); }
+  .tab.active {
+    background: var(--primary);
+    color: var(--primary-foreground);
+    border-color: var(--primary);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+    margin-bottom: 8px;
+  }
+  .leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .chart-box {
+    width: 100%;
+    overflow-x: auto;
+  }
+  svg text {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  }
+  .mono {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-row { cursor: pointer; }
+  .bar-row:hover .row-bg { opacity: 0.45; }
+  .bar-row.selected .row-bg { opacity: 0.7; }
+  .detail-strip {
+    margin-top: 10px;
+    padding: 10px 12px;
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-size: 11.5px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .detail-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 600;
+  }
+  .detail-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+    color: var(--muted-foreground);
+    font-size: 11px;
+  }
+  .detail-grid strong { color: var(--foreground); font-weight: 600; }
+  .mech-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 600px) {
+    .mech-grid { grid-template-columns: 1fr; }
+  }
+  .sub-card {
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px;
+  }
+  .sub-card-title {
+    font-size: 11.5px;
+    font-weight: 650;
+    margin: 0 0 8px 0;
+  }
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  th, td {
+    padding: 6px 8px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  th {
+    color: var(--muted-foreground);
+    font-weight: 600;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  td.num, th.num { text-align: right; }
+  tr.row-stack { background: var(--accent-surface, var(--secondary)); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 99px;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .b-stack { background: var(--primary); color: var(--primary-foreground); }
+  .b-win { background: var(--accent-surface, var(--secondary)); color: var(--success); border: 1px solid var(--success); }
+  .b-excl { background: var(--secondary); color: var(--muted-foreground); border: 1px solid var(--border); }
+  .pos { color: var(--success); font-weight: 600; }
+  .neg { color: var(--destructive); font-weight: 600; }
+  .neu { color: var(--muted-foreground); }
+  .cal-box {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: var(--secondary);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--muted-foreground);
+  }
+  .cal-box strong { color: var(--foreground); }
+  .foot {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="meta-line">
+    <span><strong>DeepSeek-V4.1-Flash</strong> (EXL3 2.280 bpw)</span>
+    <span>Single RTX 4090 · 450 W · +700 MHz mem</span>
+    <span>RAM 132 / VRAM 24 (SSD spill)</span>
+    <span>Base <code>761c8817c</code> → Stack <code>af900a4c1</code></span>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">Standard Decode</div>
+      <div class="kpi-val">63.81 <span style="font-size:12px;font-weight:500;color:var(--muted-foreground)">tok/s</span></div>
+      <div class="kpi-delta">+31.98% vs 48.35</div>
+      <div class="kpi-sub">ms/window −20.67%</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Structured Decode</div>
+      <div class="kpi-val">98.60 <span style="font-size:12px;font-weight:500;color:var(--muted-foreground)">tok/s</span></div>
+      <div class="kpi-delta">+38.69% vs 71.09</div>
+      <div class="kpi-sub">0.12% run spread</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">28.9K Coding Decode</div>
+      <div class="kpi-val">28.81 <span style="font-size:12px;font-weight:500;color:var(--muted-foreground)">tok/s</span></div>
+      <div class="kpi-delta">+29.38% vs 22.26</div>
+      <div class="kpi-sub">ms/window −12.26%</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Cold 28-tok TTFT</div>
+      <div class="kpi-val">3.16 <span style="font-size:12px;font-weight:500;color:var(--muted-foreground)">s</span></div>
+      <div class="kpi-delta">−9.92% vs 3.50 s</div>
+      <div class="kpi-sub">Both ABBA pairs faster</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">Paired 450 W ABBA Speedup: All 9 Solo Items + Measured Combined Stack</h2>
+      <span class="panel-sub">Click any row for ABBA legs &amp; quality</span>
+    </div>
+    <div class="tabs" id="metric-tabs"></div>
+    <div class="legend">
+      <span class="leg-item"><span class="swatch" style="background:var(--chart-1)"></span>Measured Combined Stack (3+2+1)</span>
+      <span class="leg-item"><span class="swatch" style="background:var(--success)"></span>Integrated Winner (Solo)</span>
+      <span class="leg-item"><span class="swatch" style="background:var(--muted-foreground)"></span>Excluded (Neutral/Small)</span>
+      <span class="leg-item"><span class="swatch" style="background:var(--destructive)"></span>Regression</span>
+    </div>
+    <div class="chart-box" id="main-chart"></div>
+    <div class="detail-strip" id="detail-strip"></div>
+    <div class="foot">Each bar is an independent paired ABBA run against baseline 761c8817c. Item 5's v5 and v8 builds are plotted separately. No extrapolation or summed percentages.</div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">Why the Stack Compounds: Matched A/B Diagnostic Profile</h2>
+      <span class="panel-sub">Standard mix profile (baseline vs solo winners vs combined stack)</span>
+    </div>
+    <div class="mech-grid">
+      <div class="sub-card">
+        <div class="sub-card-title">CPU Join vs SSD Wait (seconds, lower is better)</div>
+        <div id="mech-time-chart"></div>
+      </div>
+      <div class="sub-card">
+        <div class="sub-card-title">SSD Reads (GB) &amp; Duplicate RAM Slots / Layer</div>
+        <div id="mech-io-chart"></div>
+      </div>
+    </div>
+    <div class="foot">Solo Item 1 cut CPU join 37.5% via 26.60 GB/s PCIe fetches, exposing SSD wait (25.4s → 31.4s). Solo Item 2 cut duplicate RAM slots 93.9% and SSD reads 22.5% (SSD wait 25.2s → 17.3s). Together with Item 3's AVX-512 VNNI kernels, the combined stack cut CPU join 44.0% (118.7s → 66.5s), kept SSD wait flat at 26.1s, cut SSD reads 22.5% (218.2 → 169.2 GB), and fetched 1.37 TB at 26.55 GB/s.</div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <h2 class="panel-title">All 11 Verified RTX 4090 Runs &amp; Quality Calibration</h2>
+      <span class="panel-sub">Paired ABBA means · Item 10 (lossy) skipped</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Run</th>
+            <th>Status</th>
+            <th>Commit</th>
+            <th class="num">Std tok/s</th>
+            <th class="num">Struct</th>
+            <th class="num">Coding</th>
+            <th class="num">Std ms/win</th>
+            <th class="num">TTFT28</th>
+          </tr>
+        </thead>
+        <tbody id="summary-tbody"></tbody>
+      </table>
+    </div>
+    <div class="cal-box">
+      <strong>Quality &amp; Calibration (Stack <code>af900a4c1</code>):</strong>
+      CPU CTest <strong>159/159</strong> (0 skips), GPU tests <strong>6/6 passed twice</strong> (including bitwise fetched-GPU vs permanent-VRAM parity and all 10 CUDA error-handling wrappers).
+      Frozen parity: <strong>411 / 411</strong> full-vocab rows bitwise equal (0/0 nats KL).
+      Active teacher-forced KL vs baseline: routing-off <strong>128/128</strong> top-1, mean KL <strong>0.00351</strong> nats (5,873 fetches); live preset <strong>124/128</strong> top-1, mean KL <strong>0.00651</strong> nats (2,788 fetches).
+      <strong>Baseline calibration (same baseline binary, VRAM 24 vs 16, 0 fetches):</strong> mean KL <strong>0.00646</strong> nats (greedy split at token 46), confirming the tiny active delta comes from shifting RAM experts from int16/int32 CPU EXL3 to higher-precision fp16/fp32 GPU EXL3.
+      <strong>Flagged outlier:</strong> one stack coding prefill leg took 23.94 s vs 21.43 s (baseline 21.42 / 21.34 s) during a coincident storage drop.
+    </div>
+  </div>
+</div>
+
+<script>
+const RECORDS = [{"key": "stack", "order": 0, "name": "Combined Stack (3+2+1)", "status": "stack", "head": "af900a4c1", "note": "Measured combined stack: AVX-512 VNNI + RAM duplicate reclaim + concurrent RAM-to-GPU fetch", "quality": "Frozen 411 x 129280 bitwise equal. Teacher-forced top-1, KL(A||B) mean/peak in nats and B fetches. off 128/128, 0.003511191/0.03251358, 5873 fetches, greedy split at 101. live 124/128, 0.006512151/0.2198139, 2788 fetches, greedy split at 93. baseline 24 vs 16 64/64, 0.006460125/0.05236767, 0 fetches, greedy split at 46.", "std": {"a_tps": 48.34568669787032, "b_tps": 63.808731444329766, "d_tps": 31.984331597343107, "a_mpw": 75.00963816712886, "b_mpw": 59.5035038828907, "d_mpw": -20.672189152131317, "spread_b": 5.05064612473038}, "wls": {"conv": {"a_tps": 21.79928947024348, "b_tps": 28.55822412886699, "d_tps": 31.005297983907255, "a_mpw": 85.01063062822803, "b_mpw": 66.84995632871689, "d_mpw": -21.362827407941655, "spread_b": 13.263026991634181, "legs": [[847, 38813.2, 431, 417], [789, 27871.7, 391, 398], [953, 33080.9, 530, 423], [909, 41743, 522, 388]]}, "struct": {"a_tps": 71.09449156393119, "b_tps": 98.60031432926222, "d_tps": 38.68910538673256, "a_mpw": 83.954475236473, "b_mpw": 60.47733740668432, "d_mpw": -27.964129087414413, "spread_b": 0.03254017292704817, "legs": [[6461, 91317.8, 1084, 5378], [6461, 65486.3, 1083, 5378], [6461, 65568.1, 1084, 5377], [6461, 90444.5, 1081, 5380]]}, "prose": {"a_tps": 26.393392143460424, "b_tps": 31.793145291296113, "d_tps": 20.458731179704024, "a_mpw": 57.07605881203841, "b_mpw": 53.55213788032209, "d_mpw": -6.174078948445294, "spread_b": 8.663000546441351, "legs": [[1200, 44888.5, 776, 425], [1200, 37378.2, 669, 531], [1200, 38117, 744, 457], [1200, 46058.4, 818, 382]]}, "coding": {"a_tps": 22.264042494466935, "b_tps": 28.8058429986543, "d_tps": 29.382806405499508, "a_mpw": 89.43213906581741, "b_mpw": 78.46589729582082, "d_mpw": -12.262081489436373, "spread_b": 1.2239279143045096, "legs": [[1200, 53422.4, 579, 622], [1200, 41288.8, 523, 677], [1200, 42034.3, 539, 663], [1200, 54383.3, 628, 572]]}}, "ttft": {"a": 3504.22315, "b": 3156.6953000000003, "d": -9.917400665536935, "legs": [3485.2603, 3146.2808, 3167.1098, 3523.186]}, "cpref": {"a": 21383.5, "b": 22684.0, "d": 6.081792035915545, "legs": [21424, 23941, 21427, 21343]}, "profile": {"ssd_wait_s": [26.068092589, 26.072494109], "join_s": [118.737287528, 66.539891079], "fetch_GBs": [null, 26.547638319780635], "fetch_bytes": [0, 1372280461824], "tier_passes": [2449, 2320], "duplicate_slots": [23.424816251531237, 1.025668103448276], "reads_per_window": [9.08381030253475, 7.430297798877859], "reads_GB": [218.196834816, 169.169731584]}}, {"key": "1", "order": 1, "name": "Item 1 \u00b7 Concurrent RAM fetch", "status": "winner", "head": "8d1178bac", "note": "PCIe fetch (26.60 GB/s) beside SSD reads; CPU join -37.5%, exposed SSD wait +23.4%", "quality": "Frozen 411x129280 bitwise equal. Active 128 matched rows per preset, KL(A||B) mean/peak in nats. off 0.003058495/0.02829489, 1 top-1 flip, 5771 B fetches, greedy differs at token 101. live 0.008226706/0.240305, 4 top-1 flips, 2623 B fetches, greedy differs at token 75. Spill test failed 3/3.", "std": {"a_tps": 48.643578556751464, "b_tps": 58.52902648735855, "d_tps": 20.32220536380549, "a_mpw": 75.49668497923737, "b_mpw": 63.34582948906566, "d_mpw": -16.094555003989075, "spread_b": 1.1104498744231892}, "wls": {"conv": {"a_tps": 22.06260423411785, "b_tps": 24.716893556259414, "d_tps": 12.030716292489817, "a_mpw": 83.45563792637752, "b_mpw": 75.53579795952353, "d_mpw": -9.489880089156678, "spread_b": 3.0947302290451586, "legs": [[806, 35976.9, 418, 389], [1038, 41573.9, 542, 496], [766, 31308.5, 421, 345], [871, 40097.7, 496, 376]]}, "struct": {"a_tps": 70.37723739042804, "b_tps": 94.98991072804459, "d_tps": 34.9724914620819, "a_mpw": 84.89077747721097, "b_mpw": 62.747054776159416, "d_mpw": -26.084956881206633, "spread_b": 0.18288462146711856, "legs": [[6461, 92445.1, 1082, 5379], [6461, 68018.3, 1085, 5377], [6461, 68017.2, 1083, 5378], [6461, 91174.2, 1081, 5380]]}, "prose": {"a_tps": 26.754540821596056, "b_tps": 28.67260211066505, "d_tps": 7.169105617842453, "a_mpw": 57.80215166381403, "b_mpw": 56.25053697367376, "d_mpw": -2.6843545533818403, "spread_b": 2.453373372466256, "legs": [[1200, 46050.7, 776, 425], [1200, 40670.3, 732, 470], [1200, 43104, 757, 444], [1200, 43714.5, 777, 424]]}, "coding": {"a_tps": 23.231615423171366, "b_tps": 25.482407564820427, "d_tps": 9.688487436840521, "a_mpw": 87.78082162162161, "b_mpw": 82.25231071241902, "d_mpw": -6.298085170623247, "spread_b": 11.638134916744843, "legs": [[1200, 53136.5, 625, 576], [1200, 48219.4, 554, 646], [1200, 46014.8, 594, 607], [1200, 50251.5, 555, 647]]}}, "ttft": {"a": 3367.4279500000002, "b": 3794.8440499999997, "d": 12.692657611278646, "legs": [3004.9911, 3735.7253, 3853.9628, 3729.8648]}, "cpref": {"a": 21290.0, "b": 21262.5, "d": -0.12916862376702865, "legs": [21280, 21162, 21363, 21300]}, "profile": {"ssd_wait_s": [25.442611205, 31.384659929], "join_s": [118.549562663, 74.128763132], "fetch_GBs": [null, 26.602784511010487], "fetch_bytes": [0, 1462613614080], "tier_passes": [2448, 2235]}}, {"key": "3", "order": 2, "name": "Item 3 \u00b7 AVX-512 VNNI EXL3", "status": "winner", "head": "68b2431aa", "note": "Zen 4 vpdpbusd/vpdpwssd EXL3 mul1; CPU join/pass -5.6% (-6.9% identical route)", "quality": "Frozen greedy 128/128 per mode, 411 finite rows x 129280 bitwise identical. Unfrozen greedy and teacher each 128/128 top-1, mean/peak KL(A||B) 0/0 nats, bitwise identical.", "std": {"a_tps": 48.84986040122486, "b_tps": 51.70891021326645, "d_tps": 5.852728725443601, "a_mpw": 74.59711416543274, "b_mpw": 72.39317669252974, "d_mpw": -2.9544540664339536, "spread_b": 2.6148516749774373}, "wls": {"conv": {"a_tps": 22.725381465920268, "b_tps": 23.040802593031522, "d_tps": 1.3879684597781994, "a_mpw": 79.74588058805881, "b_mpw": 83.54053000425593, "d_mpw": 4.758426878247213, "spread_b": 12.501725062554456, "legs": [[913, 39567.3, 495, 418], [758, 32930.9, 371, 388], [858, 37201.3, 475, 383], [899, 40176.7, 505, 394]]}, "struct": {"a_tps": 71.02743252275293, "b_tps": 75.1068882066397, "d_tps": 5.743493096952301, "a_mpw": 84.14888991674377, "b_mpw": 79.4680303736284, "d_mpw": -5.562592147973167, "spread_b": 0.21583246767574002, "legs": [[6461, 91058.6, 1081, 5380], [6461, 86077.2, 1082, 5380], [6461, 85971, 1083, 5378], [6461, 90871.3, 1081, 5381]]}, "prose": {"a_tps": 26.95383297447975, "b_tps": 28.0961412098062, "d_tps": 4.238017785477877, "a_mpw": 57.84718517118479, "b_mpw": 56.35366150011141, "d_mpw": -2.581843293936703, "spread_b": 1.2334307982598691, "legs": [[1200, 45455.2, 788, 413], [1200, 42412.5, 748, 452], [1200, 43012.7, 768, 432], [1200, 43623.6, 752, 448]]}, "coding": {"a_tps": 22.637460079849618, "b_tps": 23.875753327491594, "d_tps": 5.470106819732057, "a_mpw": 91.24913099386096, "b_mpw": 90.83865594289347, "d_mpw": -0.4498399562787192, "spread_b": 8.259477789023355, "legs": [[1200, 53167.7, 588, 614], [1200, 49204.3, 565, 635], [1200, 51362.4, 543, 658], [1200, 52852.2, 574, 626]]}}, "ttft": {"a": 3445.32635, "b": 3638.25, "d": 5.599575494495612, "legs": [3202.1402, 3516.9797, 3759.5203, 3688.5125]}, "cpref": {"a": 22232.0, "b": 21009.0, "d": -5.5010795250090005, "legs": [23429, 21055, 20963, 21035]}, "profile": {"ssd_wait_s": [25.789227713, 24.006340531], "join_s": [121.135019308, 106.398631467], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2424, 2256]}}, {"key": "2", "order": 3, "name": "Item 2 \u00b7 Reclaim duplicate RAM", "status": "winner", "head": "561c6e75b", "note": "Duplicate RAM slots -93.9% (23.5\u21921.4/layer), SSD reads -22.5%, feeds Item 1", "quality": "Frozen serial, short and coding chunked greedy identical (128 each, 411 logit rows). Live greedy and teacher 256/256 top-1. All finite and bitwise equal, mean/peak KL(A||B) 0/0 nats.", "std": {"a_tps": 48.75772200200032, "b_tps": 49.84034658450872, "d_tps": 2.2204166602861175, "a_mpw": 74.18276289841168, "b_mpw": 74.10113839776577, "d_mpw": -0.11003162656221255, "spread_b": 0.2941519019975485}, "wls": {"conv": {"a_tps": 22.702631933023778, "b_tps": 24.00538823409962, "d_tps": 5.738349213955329, "a_mpw": 81.3891577512612, "b_mpw": 85.32110351372395, "d_mpw": 4.831043680878766, "spread_b": 2.0627186331364276, "legs": [[917, 40731.3, 493, 425], [976, 40255.9, 467, 510], [883, 37154.1, 440, 443], [923, 40320, 503, 420]]}, "struct": {"a_tps": 71.12749856198113, "b_tps": 71.86062525116016, "d_tps": 1.030721878318519, "a_mpw": 83.99407160481584, "b_mpw": 83.09699630314233, "d_mpw": -1.0680221645810506, "spread_b": 0.5944770909438797, "legs": [[6461, 90365.6, 1082, 5379], [6461, 90178.2, 1082, 5379], [6461, 89643.7, 1082, 5379], [6461, 91313.1, 1081, 5381]]}, "prose": {"a_tps": 26.89544957174091, "b_tps": 27.280849144161564, "d_tps": 1.43295456501904, "a_mpw": 56.28045898041461, "b_mpw": 55.26356647241998, "d_mpw": -1.8068305170512167, "spread_b": 1.2972534197462664, "legs": [[1200, 43748.8, 785, 415], [1172, 44033.9, 802, 371], [1200, 42940.2, 772, 430], [1200, 45520.8, 801, 399]]}, "coding": {"a_tps": 22.786569142839735, "b_tps": 24.487774965958387, "d_tps": 7.465826963482236, "a_mpw": 84.87446898034877, "b_mpw": 82.77539406471138, "d_mpw": -2.473152339985063, "spread_b": 10.995630721122556, "legs": [[1200, 52501, 623, 578], [1200, 49601.3, 568, 632], [1200, 48421, 619, 582], [1200, 52825.2, 618, 582]]}}, "ttft": {"a": 3242.0552, "b": 3183.96605, "d": -1.791738462688719, "legs": [3225.9037, 3266.0738, 3101.8583, 3258.2067]}, "cpref": {"a": 21337.5, "b": 21272.0, "d": -0.30697129466901174, "legs": [21353, 21310, 21234, 21322]}, "profile": {"ssd_wait_s": [25.241202169, 17.26770227], "join_s": [117.870571462, 117.722405264], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2478, 2261], "duplicate_slots": [23.512338579499595, 1.4280406899601945], "reads_per_window": [8.803232323232324, 7.482285208148804], "reads_GB": [213.815887872, 165.961536]}}, {"key": "5v5", "order": 4, "name": "Item 5 (v5) \u00b7 Uniform direct SSD", "status": "excluded", "head": "82f79f0f2", "note": "0.00% staging (was 89.2%), but flat/negative live ABBA (+0.33% std, -3.8% prose)", "quality": "Frozen serial, short and coding chunked greedy identical (128 tokens each, 411 rows). Live greedy and teacher 256/256 top-1. All 667 rows finite and bitwise equal, mean/peak KL(A||B) 0/0 nats.", "std": {"a_tps": 49.1119348168447, "b_tps": 49.27658848460806, "d_tps": 0.33526202618041623, "a_mpw": 72.49315119619723, "b_mpw": 73.93494638229899, "d_mpw": 1.9888708965066781, "spread_b": 3.7539482133036333}, "wls": {"conv": {"a_tps": 22.453532048424783, "b_tps": 22.20803192656581, "d_tps": -1.0933697261059527, "a_mpw": 76.12476916188007, "b_mpw": 81.34423423826682, "d_mpw": 6.85646095725756, "spread_b": 12.713158750828283, "legs": [[852, 38639.8, 504, 349], [878, 39364.3, 455, 424], [827, 37401.2, 491, 336], [888, 38849.8, 514, 374]]}, "struct": {"a_tps": 70.40799228001119, "b_tps": 71.08888901969839, "d_tps": 0.9670730802538552, "a_mpw": 84.7833640267485, "b_mpw": 84.00176301311241, "d_mpw": -0.9218801619967576, "spread_b": 1.172403517996359, "legs": [[6461, 90635.8, 1081, 5380], [6461, 91507.2, 1083, 5378], [6461, 90273.6, 1081, 5381], [6461, 92923.0, 1084, 5377]]}, "prose": {"a_tps": 27.79138783329622, "b_tps": 26.733083351759277, "d_tps": -3.8080303433749796, "a_mpw": 53.68147391422434, "b_mpw": 55.11740158501067, "d_mpw": 2.6749035860690773, "spread_b": 3.8640842202165793, "legs": [[1200, 42072.0, 808, 392], [1200, 44103.1, 785, 415], [1046, 39836.7, 737, 310], [1200, 44345.5, 802, 398]]}, "coding": {"a_tps": 22.37687374059118, "b_tps": 23.705938647410143, "d_tps": 5.939457505219181, "a_mpw": 94.6806553634662, "b_mpw": 94.14209634758322, "d_mpw": -0.5688163160843418, "spread_b": 12.984867206345992, "legs": [[1200, 53296.8, 547, 654], [1200, 52553.9, 597, 604], [1200, 48823.8, 487, 713], [1200, 53960.9, 587, 613]]}}, "ttft": {"a": 3228.0050499999998, "b": 3251.802, "d": 0.7372029978701677, "legs": [3232.6302, 3248.2332, 3255.3708, 3223.3799]}, "cpref": {"a": 22662.5, "b": 21156.0, "d": -6.647545504688357, "legs": [21440, 21061, 21251, 23885]}, "profile": {"ssd_wait_s": [23.127796712, 23.902142233], "join_s": [118.757229366, 116.029327902], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2331, 2357], "staged_pct": [89.19418743257035, 0], "logical_payload_GB": [208.237413888, 208.71132672], "requested_span_GB": [208.237413888, 208.78706688], "padding_GB": [0, 0.07574016], "staged_GB": [185.735669248, 0], "direct_GB": [22.50174464, 208.78706688]}}, {"key": "8", "order": 5, "name": "Item 8 \u00b7 Spec window traffic price", "status": "excluded", "head": "f60787056", "note": "Conv +5.5%, coding +3.5%, but structured -1.31% in both pairs, SSD wait rose", "quality": "Frozen greedy 128/128 identical, T1/3/6 full-vocab KL 0. Adaptive unfrozen greedy 67/68 top-1, mean KL 0.000449134 nats on matched histories.", "std": {"a_tps": 48.620403518139895, "b_tps": 48.87943049938494, "d_tps": 0.5327536641040131, "a_mpw": 73.9792268547917, "b_mpw": 76.47892860593089, "d_mpw": 3.3789238647298436, "spread_b": 1.4978146426502525}, "wls": {"conv": {"a_tps": 22.40016324220293, "b_tps": 23.63497198424098, "d_tps": 5.512498854078052, "a_mpw": 79.32173374295954, "b_mpw": 87.21592600135776, "d_mpw": 9.952117642787783, "spread_b": 0.7263367594215783, "legs": [[963, 43571, 558, 406], [1016, 42667.5, 491, 525], [924, 39389.7, 450, 475], [960, 42293.6, 525, 436]]}, "struct": {"a_tps": 71.13846596662412, "b_tps": 70.20517185162606, "d_tps": -1.3119401751450988, "a_mpw": 83.97874024701575, "b_mpw": 84.93819805753458, "d_mpw": 1.1425008373508128, "spread_b": 0.29388267091485004, "legs": [[6461, 90740.4, 1082, 5380], [6461, 92208.3, 1084, 5378], [6461, 91852.9, 1083, 5378], [6461, 90905.5, 1081, 5380]]}, "prose": {"a_tps": 27.53833189935861, "b_tps": 27.600261377016647, "d_tps": 0.22488463674692483, "a_mpw": 56.39942294534835, "b_mpw": 57.646049058272055, "d_mpw": 2.2103526025996745, "spread_b": 6.785129933728114, "legs": [[1200, 44696.6, 750, 450], [1200, 42213.3, 758, 442], [1200, 44820.5, 752, 448], [1200, 42509.5, 799, 401]]}, "coding": {"a_tps": 22.68713125060202, "b_tps": 23.47537901346312, "d_tps": 3.474426775929107, "a_mpw": 90.38252721888338, "b_mpw": 100.39303041971506, "d_mpw": 11.075706233118265, "spread_b": 8.252118071177321, "legs": [[1200, 51731.9, 534, 667], [1200, 51012.9, 530, 671], [1200, 51222.3, 490, 712], [1200, 54108.3, 645, 556]]}}, "ttft": {"a": 3216.5618, "b": 3226.3832, "d": 0.305338451759285, "legs": [3234.6347, 3229.0574, 3223.709, 3198.4889]}, "cpref": {"a": 21230.5, "b": 21300.0, "d": 0.3273592237582612, "legs": [21191, 21485, 21115, 21270]}, "profile": {"ssd_wait_s": [22.898807317, 23.742318486], "join_s": [115.497059343, 116.59767627], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2326, 2265]}}, {"key": "5v8", "order": 6, "name": "Item 5 (v8) \u00b7 Direct SSD (v8 only)", "status": "excluded", "head": "d0e687e45", "note": "v8-only staging bypass: +0.41% std, -1.92% coding, +4.29% coding ms/win", "quality": "Frozen greedy 128/128 identical per mode, 155 serial and 128 chunked finite rows bitwise equal across 129280 logits each.", "std": {"a_tps": 48.617917644650404, "b_tps": 48.82262184396801, "d_tps": 0.42104682642680746, "a_mpw": 74.8211065022852, "b_mpw": 73.8757949416783, "d_mpw": -1.2634290039242324, "spread_b": 0.07904277409726199}, "wls": {"conv": {"a_tps": 22.562797749677728, "b_tps": 22.202019907246886, "d_tps": -1.5989942667282708, "a_mpw": 80.57514857582755, "b_mpw": 79.49031439357887, "d_mpw": -1.3463632415493088, "spread_b": 0.26651349597236096, "legs": [[841, 37333.1, 433, 409], [832, 37628.2, 474, 358], [944, 42345.2, 532, 412], [889, 39338.6, 525, 365]]}, "struct": {"a_tps": 70.13664314377964, "b_tps": 70.74114111562221, "d_tps": 0.8618860908460535, "a_mpw": 85.1001316344173, "b_mpw": 84.48940795559668, "d_mpw": -0.7176530365948564, "spread_b": 0.16083991501433326, "legs": [[6461, 92396.3, 1083, 5378], [6461, 91259.6, 1081, 5380], [6461, 91406.5, 1081, 5381], [6461, 91845.7, 1082, 5379]]}, "prose": {"a_tps": 26.721890148395026, "b_tps": 27.395062964413214, "d_tps": 2.5191811368127315, "a_mpw": 57.426694589735206, "b_mpw": 55.695604078491726, "d_mpw": -3.0144352267018726, "spread_b": 0.6324917553450807, "legs": [[1200, 45295.1, 805, 395], [1200, 43691.7, 782, 419], [1200, 43915.9, 791, 409], [1200, 44525.5, 760, 440]]}, "coding": {"a_tps": 23.442401756822743, "b_tps": 22.987941542694642, "d_tps": -1.938624799806754, "a_mpw": 88.31774143677289, "b_mpw": 92.87043409020373, "d_mpw": 5.154901585306204, "spread_b": 19.46092461274196, "legs": [[1200, 52123.7, 573, 628], [1200, 52686, 517, 684], [1200, 51725.4, 617, 583], [1200, 50287.8, 587, 613]]}}, "ttft": null, "cpref": {"a": 20948.0, "b": 21104.0, "d": 0.7447011647889967, "legs": [20930, 21199, 21009, 20966]}, "profile": {"ssd_wait_s": [24.783575571, 24.208099075], "join_s": [121.167797014, 117.869085721], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "ssd_post_admission_payload_GBs": [1.1541, 1.17313], "staged_pct": [89.0521, 89.1434], "tier_passes": [2386, 2446]}}, {"key": "6", "order": 7, "name": "Item 6 \u00b7 Cold expert prediction", "status": "excluded", "head": "6eaa300a8", "note": "0 speculative reads started/used across 12 engines (max live precision 67.3% < 75%)", "quality": "Frozen serial, short and coding chunked greedy identical (128 each, 411 logit rows). Live greedy and teacher 256/256 top-1. All finite and bitwise equal, mean/peak KL(A||B) 0/0 nats.", "std": {"a_tps": 48.47980495897049, "b_tps": 48.39234941444612, "d_tps": -0.1803958258462135, "a_mpw": 75.08074693931644, "b_mpw": 74.69619392960186, "d_mpw": -0.5121859136875573, "spread_b": 0.6085131957700994}, "wls": {"conv": {"a_tps": 22.69758206455669, "b_tps": 21.371235225040877, "d_tps": -5.843560057381469, "a_mpw": 82.17665669291338, "b_mpw": 78.57074878742935, "d_mpw": -4.387995387740073, "spread_b": 0.35219245227270574, "legs": [[941, 41455.2, 500, 442], [809, 38745.6, 494, 315], [869, 39748.1, 505, 365], [939, 41373, 508, 431]]}, "struct": {"a_tps": 71.36656605203879, "b_tps": 70.62840765572074, "d_tps": -1.0343196221320294, "a_mpw": 83.75004625346901, "b_mpw": 84.43039531607226, "d_mpw": 0.8123566410270122, "spread_b": 0.8685259076326927, "legs": [[6461, 90864.9, 1081, 5381], [6461, 91125.1, 1084, 5378], [6461, 91835.2, 1083, 5378], [6461, 90202.7, 1081, 5380]]}, "prose": {"a_tps": 26.395508863806967, "b_tps": 26.712865753791196, "d_tps": 1.2023139679621098, "a_mpw": 58.459204875380685, "b_mpw": 58.45453629578457, "d_mpw": -0.007986047032393362, "spread_b": 0.26589340722734234, "legs": [[1200, 45044, 789, 411], [1200, 44833.4, 768, 432], [1200, 45011.3, 769, 431], [1200, 45888.4, 767, 434]]}, "coding": {"a_tps": 22.84067818212749, "b_tps": 22.5071358037946, "d_tps": -1.46029980227943, "a_mpw": 91.83064198178845, "b_mpw": 93.81516173048837, "d_mpw": 2.1610648753751294, "spread_b": 3.707050189353689, "legs": [[1200, 53131.3, 598, 602], [1200, 54274.7, 568, 634], [1200, 52391.4, 569, 631], [1200, 51957.5, 548, 654]]}}, "ttft": {"a": 3174.69515, "b": 3105.94115, "d": -2.1656882551384427, "legs": [3111.1369, 3116.1089, 3095.7734, 3238.2534]}, "cpref": {"a": 21388.0, "b": 21265.5, "d": -0.572751075369371, "legs": [21251, 21252, 21279, 21525]}, "profile": {"ssd_wait_s": [23.85558277, 24.224522574], "join_s": [117.154233347, 115.408617472], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2391, 2395], "read_ahead_started": [0, 0], "read_ahead_used": [0, 0], "read_ahead_landed": [0, 0]}}, {"key": "7", "order": 8, "name": "Item 7 \u00b7 EXL3 gate/up/down pipe", "status": "excluded", "head": "c3beecc8f", "note": "Fused completion ran at 2/2.5 bpw, but standard -0.42%, CPU join only -0.95%", "quality": "Frozen serial, short and coding chunked greedy identical (128 each, 411 logit rows). Live greedy and teacher 256/256 top-1. All finite and bitwise equal, mean/peak KL(A||B) 0/0 nats.", "std": {"a_tps": 49.43192607736764, "b_tps": 49.23394378040983, "d_tps": -0.40051503687705825, "a_mpw": 72.96365573072006, "b_mpw": 72.92800642717262, "d_mpw": -0.048858987656830166, "spread_b": 1.7058342470573202}, "wls": {"conv": {"a_tps": 22.05930026329495, "b_tps": 22.295870696156882, "d_tps": 1.0724294516973654, "a_mpw": 77.57681240826977, "b_mpw": 75.7417976673428, "d_mpw": -2.365416525842412, "spread_b": 1.0015544363197417, "legs": [[813, 37428.1, 482, 332], [953, 42203, 560, 393], [826, 37527.7, 493, 333], [795, 35495.9, 458, 337]]}, "struct": {"a_tps": 71.22372598326045, "b_tps": 70.70508319529799, "d_tps": -0.7281882277323737, "a_mpw": 83.76500461680517, "b_mpw": 84.41547071865261, "d_mpw": 0.7765368184758037, "spread_b": 0.00465484747026899, "legs": [[6461, 90166.5, 1083, 5378], [6461, 91251, 1081, 5381], [6461, 91508.5, 1084, 5377], [6461, 91268.5, 1083, 5379]]}, "prose": {"a_tps": 27.232144167072818, "b_tps": 27.434676178502215, "d_tps": 0.7437240717691473, "a_mpw": 55.50850399497376, "b_mpw": 54.41704745478806, "d_mpw": -1.9662870760929319, "spread_b": 2.586897058679967, "legs": [[1200, 43899.8, 782, 418], [1200, 42755.7, 796, 406], [1046, 39025.6, 708, 339], [1200, 44232.6, 806, 395]]}, "coding": {"a_tps": 22.402310420959147, "b_tps": 23.153472596003365, "d_tps": 3.3530567201740302, "a_mpw": 88.61934192962492, "b_mpw": 93.83562317736812, "d_mpw": 5.886165631748419, "spread_b": 16.510286407152673, "legs": [[1200, 52782.7, 584, 616], [1200, 50964.9, 592, 608], [1200, 52721, 519, 681], [1200, 54372.7, 626, 574]]}}, "ttft": {"a": 3194.5782499999996, "b": 3074.249, "d": -3.7666709212710536, "legs": [3141.8531, 3067.598, 3080.9, 3247.3034]}, "cpref": {"a": 21236.5, "b": 21273.5, "d": 0.17422833329410192, "legs": [21171, 21296, 21251, 21302]}, "profile": {"ssd_wait_s": [24.53476856, 24.949941433], "join_s": [119.216302483, 116.629492401], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "tier_passes": [2402, 2412]}}, {"key": "4", "order": 9, "name": "Item 4 \u00b7 SSD-cost RAM admission", "status": "excluded", "head": "30202b7b3", "note": "Coding +3.85%, but standard decode -1.58% and SSD reads/win +5.73%", "quality": "Frozen greedy 384/384 and 411 x 129280 finite logits bitwise identical. Unfrozen greedy and teacher each 128/128 matched-prefix top-1, mean KL(A||B) 0 nats. Logit capture forces single-row windows.", "std": {"a_tps": 48.89803031122651, "b_tps": 48.15950777683497, "d_tps": -1.510331867543513, "a_mpw": 73.56328376778535, "b_mpw": 75.31859905468664, "d_mpw": 2.3861295975343255, "spread_b": 4.245966600097084}, "wls": {"conv": {"a_tps": 22.63315776943373, "b_tps": 22.629071390857703, "d_tps": -0.018054831842972963, "a_mpw": 76.839394424098, "b_mpw": 79.26922041750652, "d_mpw": 3.1622138769048957, "spread_b": 4.942019920770786, "legs": [[895, 39639.7, 519, 377], [824, 36181.3, 468, 356], [999, 44431.7, 547, 453], [919, 40506.1, 524, 396]]}, "struct": {"a_tps": 70.62488288563026, "b_tps": 70.41436714610276, "d_tps": -0.2980758776880421, "a_mpw": 84.43364939708954, "b_mpw": 84.80318435701699, "d_mpw": 0.4376631385308638, "spread_b": 0.3430868627981572, "legs": [[6461, 91289.5, 1084, 5378], [6461, 91684.3, 1083, 5379], [6461, 91829.5, 1081, 5380], [6461, 91678, 1083, 5379]]}, "prose": {"a_tps": 27.49981401768879, "b_tps": 26.080153831918803, "d_tps": -5.162435589043679, "a_mpw": 56.19435072252419, "b_mpw": 59.48924953039447, "d_mpw": 5.8633986610856725, "spread_b": 10.01506729501103, "legs": [[1200, 44828, 794, 406], [1200, 44417.1, 786, 414], [1200, 47725.7, 764, 437], [1200, 42507, 760, 440]]}, "coding": {"a_tps": 22.50322788901524, "b_tps": 23.367122027331433, "d_tps": 3.8389787570782152, "a_mpw": 96.7147908224135, "b_mpw": 93.14286381486768, "d_mpw": -3.693258267088173, "spread_b": 2.2064198623028632, "legs": [[1200, 52712.5, 531, 671], [1200, 51768.8, 562, 639], [1200, 50946.2, 541, 661], [1200, 53953.3, 573, 627]]}}, "ttft": {"a": 3494.74735, "b": 3737.6606, "d": 6.950810049258638, "legs": [3219.2035, 3597.0357, 3878.2855, 3770.2912]}, "cpref": {"a": 20939.0, "b": 20873.0, "d": -0.3152012990114139, "legs": [20933, 21004, 20742, 20945]}, "profile": {"ssd_wait_s": [22.450165702, 25.815197557], "join_s": [113.461053202, 120.035536886], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "ssd_post_admission_payload_GBs": [1.17774, 1.25258], "tier_passes": [2219, 2385], "reads": [21231, 24130], "windows": [2216, 2382], "tokens": [8359, 8630], "reads_per_window": [9.580776, 10.130143], "reads_per_token": [2.539897, 2.79606], "generation_reads_per_window": [9.212996, 9.800168], "generation_reads_per_token": [2.442397, 2.704983], "reads_GB": [208.495932, 236.715433], "unused_GB": [5.158833, 17.734819], "once_GB": [51.490724, 86.437833], "lru116_GB": [100.672538, 112.041348], "lru132_GB": [77.870269, 85.4572], "lru148_GB": [61.41915, 67.872519]}}, {"key": "9", "order": 10, "name": "Item 9 \u00b7 Extend prefill pipeline", "status": "excluded", "head": "a0821d066", "note": "Coding prefill +3.7%, but standard decode regressed -2.68% (violates decode-first)", "quality": "Frozen greedy 128/128 identical per mode, 155 serial, 128 short chunked and 128 long chunked finite rows bitwise equal across 129280 logits each.", "std": {"a_tps": 49.87409811736222, "b_tps": 48.53765039749465, "d_tps": -2.6796428814064632, "a_mpw": 74.57693099931339, "b_mpw": 74.49453065619116, "d_mpw": -0.1104903916239075, "spread_b": 2.1242206870749345}, "wls": {"conv": {"a_tps": 22.659369768333, "b_tps": 22.239322417180695, "d_tps": -1.8537468404762558, "a_mpw": 80.34505048017729, "b_mpw": 81.73488998366346, "d_mpw": 1.7298383598988165, "spread_b": 7.8625009156255015, "legs": [[765, 33863.7, 403, 362], [878, 40095.5, 472, 407], [883, 39103.8, 498, 385], [913, 40170.4, 524, 389]]}, "struct": {"a_tps": 71.11550228888399, "b_tps": 70.43726928152853, "d_tps": -0.9537062743371405, "a_mpw": 83.9306072848236, "b_mpw": 84.73633003244564, "d_mpw": 0.9599867958631325, "spread_b": 0.10734417023700998, "legs": [[6461, 91368.2, 1083, 5379], [6461, 91635.5, 1082, 5380], [6461, 91818.7, 1083, 5379], [6461, 90342, 1082, 5380]]}, "prose": {"a_tps": 27.14620764253207, "b_tps": 26.875009754542162, "d_tps": -0.9990267943173037, "a_mpw": 56.998683218440334, "b_mpw": 56.168285128380404, "d_mpw": -1.4568724103283803, "spread_b": 1.564748420091953, "legs": [[1200, 44625.3, 792, 408], [1200, 44663.5, 789, 411], [1200, 44638.8, 801, 399], [1000, 36493.9, 633, 368]]}, "coding": {"a_tps": 22.93467892297965, "b_tps": 23.36449930149986, "d_tps": 1.8741068055221133, "a_mpw": 87.669986743187, "b_mpw": 82.18455414012739, "d_mpw": -6.256910496779433, "spread_b": 2.349458167593145, "legs": [[1200, 51451.8, 624, 577], [1200, 51005.6, 628, 572], [1200, 51719.3, 622, 578], [1200, 53223.2, 573, 629]]}}, "ttft": {"a": 3403.91425, "b": 3405.6123500000003, "d": 0.04988668560028664, "legs": [3011.888, 3215.5758, 3595.6489, 3795.9405]}, "cpref": {"a": 20985.5, "b": 20213.5, "d": -3.6787305520478375, "legs": [21016, 20038, 20389, 20955]}, "profile": {"ssd_wait_s": [23.510673412, 23.308859584], "join_s": [119.481803705, 115.722825346], "fetch_GBs": [0, 0], "fetch_bytes": [0, 0], "ssd_post_admission_payload_GBs": [1.19731, 1.16094], "staged_pct": [89.022, 89.2596], "tier_passes": [2325, 2325]}}];
+
+const METRICS = [
+  { id: 'std_tps',   label: 'Standard Mix (tok/s)',   higherBetter: true,  get: r => ({ d: r.std.d_tps, a: r.std.a_tps, b: r.std.b_tps, unit: 'tok/s', dec: 2 }) },
+  { id: 'struct',    label: 'Structured (tok/s)',     higherBetter: true,  get: r => ({ d: r.wls.struct.d_tps, a: r.wls.struct.a_tps, b: r.wls.struct.b_tps, unit: 'tok/s', dec: 2 }) },
+  { id: 'coding',    label: '28.9K Coding (tok/s)',   higherBetter: true,  get: r => ({ d: r.wls.coding.d_tps, a: r.wls.coding.a_tps, b: r.wls.coding.b_tps, unit: 'tok/s', dec: 2 }) },
+  { id: 'conv',      label: 'Conversation (tok/s)',   higherBetter: true,  get: r => ({ d: r.wls.conv.d_tps, a: r.wls.conv.a_tps, b: r.wls.conv.b_tps, unit: 'tok/s', dec: 2 }) },
+  { id: 'prose',     label: 'Prose (tok/s)',          higherBetter: true,  get: r => ({ d: r.wls.prose.d_tps, a: r.wls.prose.a_tps, b: r.wls.prose.b_tps, unit: 'tok/s', dec: 2 }) },
+  { id: 'std_mpw',   label: 'Std ms/window',          higherBetter: false, get: r => ({ d: r.std.d_mpw, a: r.std.a_mpw, b: r.std.b_mpw, unit: 'ms/win', dec: 1 }) },
+  { id: 'ttft',      label: 'Cold TTFT (28 tok)',     higherBetter: false, get: r => r.ttft ? ({ d: r.ttft.d, a: r.ttft.a/1000, b: r.ttft.b/1000, unit: 's', dec: 2 }) : null },
+];
+
+let activeMetric = 'std_tps';
+let selectedKey = 'stack';
+
+function fmtPct(v) {
+  const s = v >= 0 ? '+' : '−';
+  return s + Math.abs(v).toFixed(2) + '%';
+}
+
+function barColor(r, d, higherBetter) {
+  const good = higherBetter ? d >= 0 : d <= 0;
+  const bad = higherBetter ? d < -0.5 : d > 0.5;
+  if (r.status === 'stack') return 'var(--chart-1)';
+  if (r.status === 'winner') return good ? 'var(--success)' : 'var(--warning)';
+  if (bad) return 'var(--destructive)';
+  return 'var(--muted-foreground)';
+}
+
+function renderTabs() {
+  const el = document.getElementById('metric-tabs');
+  el.innerHTML = METRICS.map(m =>
+    `<button class="tab ${m.id === activeMetric ? 'active' : ''}" data-id="${m.id}">${m.label}</button>`
+  ).join('');
+  el.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeMetric = btn.dataset.id;
+      renderTabs();
+      renderMainChart();
+      renderDetail();
+    });
+  });
+}
+
+function renderMainChart() {
+  const m = METRICS.find(x => x.id === activeMetric);
+  const vals = RECORDS.map(r => m.get(r));
+  const rawDs = vals.filter(Boolean).map(v => v.d);
+  const minD = Math.min(-5, Math.floor(Math.min(...rawDs) / 5) * 5);
+  const maxD = Math.max(10, Math.ceil(Math.max(...rawDs) / 5) * 5);
+  const W = 696;
+  const labelW = 212;
+  const rightPad = 68;
+  const plotW = W - labelW - rightPad;
+  const rowH = 27;
+  const topPad = 20;
+  const botPad = 14;
+  const H = topPad + RECORDS.length * rowH + botPad;
+  const xOf = v => labelW + ((v - minD) / (maxD - minD)) * plotW;
+  const x0 = xOf(0);
+
+  const span = maxD - minD;
+  const step = span > 45 ? 10 : span > 20 ? 5 : 2;
+  const ticks = [];
+  for (let t = Math.ceil(minD / step) * step; t <= maxD; t += step) ticks.push(t);
+
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="min-width:520px;display:block">`;
+  ticks.forEach(t => {
+    const x = xOf(t);
+    const isZero = t === 0;
+    svg += `<line x1="${x.toFixed(1)}" y1="${topPad - 4}" x2="${x.toFixed(1)}" y2="${H - botPad}" stroke="var(--border)" stroke-width="${isZero ? 1.4 : 0.8}" stroke-dasharray="${isZero ? '' : '2,3'}" />`;
+    svg += `<text x="${x.toFixed(1)}" y="12" text-anchor="middle" font-size="10" fill="var(--muted-foreground)" class="mono">${t > 0 ? '+' + t : t}%</text>`;
+  });
+
+  RECORDS.forEach((r, idx) => {
+    const v = vals[idx];
+    const y = topPad + idx * rowH;
+    const isSel = r.key === selectedKey;
+    const isStack = r.status === 'stack';
+    svg += `<g class="bar-row ${isSel ? 'selected' : ''}" data-key="${r.key}">`;
+    svg += `<rect class="row-bg" x="0" y="${y}" width="${W}" height="${rowH - 2}" rx="4" fill="var(--secondary)" opacity="${isSel ? 0.7 : (isStack ? 0.35 : 0)}" />`;
+    svg += `<text x="${labelW - 8}" y="${y + 16.5}" text-anchor="end" font-size="11.5" font-weight="${isStack ? 700 : (r.status === 'winner' ? 600 : 450)}" fill="${isStack ? 'var(--foreground)' : (r.status === 'winner' ? 'var(--foreground)' : 'var(--muted-foreground)')}">${r.name}</text>`;
+    if (v) {
+      const xVal = xOf(v.d);
+      const bx = Math.min(x0, xVal);
+      const bw = Math.max(2, Math.abs(xVal - x0));
+      const col = barColor(r, v.d, m.higherBetter);
+      svg += `<rect x="${bx.toFixed(1)}" y="${y + 5}" width="${bw.toFixed(1)}" height="15" rx="3" fill="${col}" />`;
+      svg += `<text x="${(W - 6).toFixed(1)}" y="${y + 16}" text-anchor="end" font-size="11" font-weight="${isStack || r.status === 'winner' ? 650 : 500}" fill="${col === 'var(--muted-foreground)' ? 'var(--foreground)' : col}" class="mono">${fmtPct(v.d)}</text>`;
+    } else {
+      svg += `<text x="${(W - 6).toFixed(1)}" y="${y + 16}" text-anchor="end" font-size="10.5" fill="var(--muted-foreground)" class="mono">n/a</text>`;
+    }
+    svg += `</g>`;
+  });
+  svg += `</svg>`;
+  const box = document.getElementById('main-chart');
+  box.innerHTML = svg;
+  box.querySelectorAll('.bar-row').forEach(row => {
+    row.addEventListener('click', () => {
+      selectedKey = row.dataset.key;
+      renderMainChart();
+      renderDetail();
+    });
+  });
+}
+
+function renderDetail() {
+  const r = RECORDS.find(x => x.key === selectedKey) || RECORDS[0];
+  const m = METRICS.find(x => x.id === activeMetric);
+  const v = m.get(r);
+  const badge = r.status === 'stack' ? '<span class="badge b-stack">Combined Stack</span>'
+              : r.status === 'winner' ? '<span class="badge b-win">Winner</span>'
+              : '<span class="badge b-excl">Excluded</span>';
+  const prof = r.profile || {};
+  const joinStr = prof.join_s ? `${prof.join_s[0].toFixed(1)}s → ${prof.join_s[1].toFixed(1)}s` : 'n/a';
+  const ssdStr = prof.ssd_wait_s ? `${prof.ssd_wait_s[0].toFixed(1)}s → ${prof.ssd_wait_s[1].toFixed(1)}s` : 'n/a';
+  const fetchStr = prof.fetch_GBs && prof.fetch_GBs[1] ? `${prof.fetch_GBs[1].toFixed(2)} GB/s (${(prof.fetch_bytes[1]/1e12).toFixed(2)} TB)` : '0';
+  document.getElementById('detail-strip').innerHTML = `
+    <div class="detail-top">
+      <span>${r.name} ${badge} <code class="mono" style="font-size:10.5px;color:var(--muted-foreground)">${r.head}</code></span>
+      <span class="mono">${v ? `${v.a.toFixed(v.dec)} → ${v.b.toFixed(v.dec)} ${v.unit} (${fmtPct(v.d)})` : 'n/a'}</span>
+    </div>
+    <div style="color:var(--foreground)">${r.note}</div>
+    <div class="detail-grid">
+      <span>Std: <strong class="mono">${fmtPct(r.std.d_tps)}</strong> (ms/win ${fmtPct(r.std.d_mpw)})</span>
+      <span>Struct: <strong class="mono">${fmtPct(r.wls.struct.d_tps)}</strong></span>
+      <span>Coding: <strong class="mono">${fmtPct(r.wls.coding.d_tps)}</strong></span>
+      <span>CPU join: <strong class="mono">${joinStr}</strong></span>
+      <span>SSD wait: <strong class="mono">${ssdStr}</strong></span>
+      <span>PCIe fetch: <strong class="mono">${fetchStr}</strong></span>
+    </div>
+    <div style="font-size:10.5px;color:var(--muted-foreground)"><strong>Quality:</strong> ${r.quality}</div>
+  `;
+}
+
+function renderMechanismCharts() {
+  const byKey = Object.fromEntries(RECORDS.map(r => [r.key, r]));
+  const stack = byKey['stack'].profile;
+  const i1 = byKey['1'].profile;
+  const i2 = byKey['2'].profile;
+  const i3 = byKey['3'].profile;
+
+  const series = [
+    { label: 'Baseline',     join: stack.join_s[0], ssd: stack.ssd_wait_s[0] },
+    { label: 'Item 3 (CPU)', join: i3.join_s[1],    ssd: i3.ssd_wait_s[1] },
+    { label: 'Item 2 (RAM)', join: i2.join_s[1],    ssd: i2.ssd_wait_s[1] },
+    { label: 'Item 1 (Bus)', join: i1.join_s[1],    ssd: i1.ssd_wait_s[1] },
+    { label: 'Stack 3+2+1',  join: stack.join_s[1], ssd: stack.ssd_wait_s[1] },
+  ];
+
+  const W = 320, lw = 82, rp = 44, pw = W - lw - rp, rowH = 34, H = 20 + series.length * rowH;
+  const maxT = 130;
+  let s1 = `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="display:block">`;
+  s1 += `<text x="${lw}" y="11" font-size="10" fill="var(--chart-2)" font-weight="600">■ CPU join (s)</text>`;
+  s1 += `<text x="${lw + 86}" y="11" font-size="10" fill="var(--chart-4)" font-weight="600">■ SSD wait (s)</text>`;
+  series.forEach((d, i) => {
+    const y = 20 + i * rowH;
+    const isStack = i === series.length - 1;
+    const wJ = (d.join / maxT) * pw;
+    const wS = (d.ssd / maxT) * pw;
+    s1 += `<text x="${lw - 6}" y="${y + 15}" text-anchor="end" font-size="10.5" font-weight="${isStack ? 700 : 500}" fill="var(--foreground)">${d.label}</text>`;
+    s1 += `<rect x="${lw}" y="${y + 2}" width="${wJ.toFixed(1)}" height="11" rx="2" fill="var(--chart-2)" />`;
+    s1 += `<text x="${(lw + wJ + 4).toFixed(1)}" y="${y + 11}" font-size="9.5" fill="var(--foreground)" class="mono">${d.join.toFixed(1)}s</text>`;
+    s1 += `<rect x="${lw}" y="${y + 15}" width="${wS.toFixed(1)}" height="9" rx="2" fill="var(--chart-4)" />`;
+    s1 += `<text x="${(lw + wS + 4).toFixed(1)}" y="${y + 23}" font-size="9.5" fill="var(--muted-foreground)" class="mono">${d.ssd.toFixed(1)}s</text>`;
+  });
+  s1 += `</svg>`;
+  document.getElementById('mech-time-chart').innerHTML = s1;
+
+  const ioRows = [
+    { label: 'Baseline',     reads: stack.reads_GB[0], dups: stack.duplicate_slots[0] },
+    { label: 'Item 2 (RAM)', reads: i2.reads_GB[1],    dups: i2.duplicate_slots[1] },
+    { label: 'Stack 3+2+1',  reads: stack.reads_GB[1], dups: stack.duplicate_slots[1] },
+  ];
+  const H2 = H;
+  let s2 = `<svg viewBox="0 0 ${W} ${H2}" width="100%" height="${H2}" style="display:block">`;
+  s2 += `<text x="${lw}" y="11" font-size="10" fill="var(--chart-3)" font-weight="600">■ SSD reads (GB)</text>`;
+  s2 += `<text x="${lw + 98}" y="11" font-size="10" fill="var(--chart-5)" font-weight="600">■ Dup RAM/layer</text>`;
+  ioRows.forEach((d, i) => {
+    const y = 24 + i * 44;
+    const isStack = i === ioRows.length - 1;
+    const wR = (d.reads / 250) * pw;
+    const wD = (d.dups / 28) * pw;
+    s2 += `<text x="${lw - 6}" y="${y + 16}" text-anchor="end" font-size="10.5" font-weight="${isStack ? 700 : 500}" fill="var(--foreground)">${d.label}</text>`;
+    s2 += `<rect x="${lw}" y="${y + 2}" width="${wR.toFixed(1)}" height="12" rx="2" fill="var(--chart-3)" />`;
+    s2 += `<text x="${(lw + wR + 4).toFixed(1)}" y="${y + 11.5}" font-size="9.5" fill="var(--foreground)" class="mono">${d.reads.toFixed(1)} GB</text>`;
+    s2 += `<rect x="${lw}" y="${y + 17}" width="${Math.max(3, wD).toFixed(1)}" height="10" rx="2" fill="var(--chart-5)" />`;
+    s2 += `<text x="${(lw + Math.max(3, wD) + 4).toFixed(1)}" y="${y + 25.5}" font-size="9.5" fill="var(--muted-foreground)" class="mono">${d.dups.toFixed(2)}/lyr</text>`;
+  });
+  s2 += `<text x="${lw}" y="${H2 - 12}" font-size="10" fill="var(--success)" font-weight="600" class="mono">Stack PCIe fetch: 1.37 TB @ 26.55 GB/s</text>`;
+  s2 += `</svg>`;
+  document.getElementById('mech-io-chart').innerHTML = s2;
+}
+
+function renderTable() {
+  const cls = (v, higherBetter=true) => {
+    if (Math.abs(v) < 0.5) return 'neu';
+    return (higherBetter ? v > 0 : v < 0) ? 'pos' : 'neg';
+  };
+  const tb = document.getElementById('summary-tbody');
+  tb.innerHTML = RECORDS.map(r => {
+    const b = r.status === 'stack' ? '<span class="badge b-stack">Stack</span>'
+            : r.status === 'winner' ? '<span class="badge b-win">Winner</span>'
+            : '<span class="badge b-excl">Excluded</span>';
+    const ttftCell = r.ttft ? `<span class="${cls(r.ttft.d, false)}">${fmtPct(r.ttft.d)}</span>` : '<span class="neu">n/a</span>';
+    return `<tr class="${r.status === 'stack' ? 'row-stack' : ''}">
+      <td>${r.name}</td>
+      <td>${b}</td>
+      <td class="mono" style="color:var(--muted-foreground)">${r.head}</td>
+      <td class="num mono ${cls(r.std.d_tps, true)}">${fmtPct(r.std.d_tps)}</td>
+      <td class="num mono ${cls(r.wls.struct.d_tps, true)}">${fmtPct(r.wls.struct.d_tps)}</td>
+      <td class="num mono ${cls(r.wls.coding.d_tps, true)}">${fmtPct(r.wls.coding.d_tps)}</td>
+      <td class="num mono ${cls(r.std.d_mpw, false)}">${fmtPct(r.std.d_mpw)}</td>
+      <td class="num mono">${ttftCell}</td>
+    </tr>`;
+  }).join('');
+}
+
+renderTabs();
+renderMainChart();
+renderDetail();
+renderMechanismCharts();
+renderTable();
+</script>
+</body>
+</html>
