@@ -54,6 +54,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
 ExpertTier::~ExpertTier() {
     const OnDevice here(device_);
+    (void) cuda_took(here.status);   // each wait below makes its own card current, or says that it cannot
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -66,7 +67,7 @@ ExpertTier::~ExpertTier() {
     bool idle = true;
     std::string why;
     for (const auto& p : peers_) idle = p->drain(why) && idle;
-    if (device_ >= 0) idle = device_idle(why) && idle;
+    if (device_ >= 0) idle = device_idle(device_, why) && idle;
     ext_.close();
     cache_.close();
     platform::free_aligned(act_);

@@ -18,10 +18,10 @@ namespace basalt::core {
 
 namespace {
 
-/// Whether the arena's memory may go: nothing on the device uses it any more.
-bool arena_unused() {
+/// Whether the arena's memory may go: nothing on its device uses it any more.
+bool arena_unused(int device) {
     std::string err;
-    if (device_idle(err)) return true;
+    if (device_idle(device, err)) return true;
     basalt::log::error("basalt", "the expert cache keeps its VRAM, which the device may still use: %s", err.c_str());
     return false;
 }
@@ -242,7 +242,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (base_ == nullptr || arena_unused()) {
+    if (base_ == nullptr || arena_unused(device_)) {
         for (size_t i = 0; i < segs_.size(); ++i)
             if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
         if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
@@ -305,7 +305,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
-    if (std::string why; !device_idle(why)) {
+    if (std::string why; !device_idle(device_, why)) {
         err = "the device failed before the cache shrank: " + why;
         return false;
     }
@@ -368,6 +368,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     if (n_layers <= 0 || n_expert <= 0 || blob_bytes <= 0) {
         err = "ExpertCache: n_layers, n_expert and blob_bytes must all be positive";
+        return false;
+    }
+    if (const cudaError_t e = cudaGetDevice(&device_); !cuda_took(e)) {
+        err = std::string("ExpertCache: cudaGetDevice failed: ") + cudaGetErrorString(e);
         return false;
     }
 
@@ -468,7 +472,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        if (arena_unused()) cudaFree(base_);
+        if (arena_unused(device_)) cudaFree(base_);
         base_ = nullptr;
     }
     residency_.clear();

@@ -65,7 +65,7 @@ bool ExpertTier::bulk_place(int layer, int e, uint64_t stamp) {
 
 bool ExpertTier::base_ready() {
     if (base_zero_pending_) {
-        (void) landed(cudaDeviceSynchronize(), "base zero");
+        (void) landed(synchronize_card(), "base zero");
         base_zero_pending_ = false;
     }
     return !tier_failed_;
@@ -290,7 +290,7 @@ bool ExpertTier::restore(bool ranked_too) {
 
 bool ExpertTier::ready_to_leave() {
     settle();
-    if ((reclaim_ || fetch_scratch_) && !tier_failed_) (void) landed(cudaDeviceSynchronize(), "readers");
+    if ((reclaim_ || fetch_scratch_) && !tier_failed_) (void) landed(synchronize_card(), "readers");
     return !tier_failed_;
 }
 

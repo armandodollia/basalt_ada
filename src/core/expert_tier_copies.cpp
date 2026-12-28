@@ -3,6 +3,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "expert_tier_internal.hpp"
 
@@ -22,10 +23,15 @@ bool ExpertTier::took(cudaError_t e, const char* what) const {
     return false;
 }
 
+cudaError_t ExpertTier::synchronize_card() const {
+    const OnDevice on(device_);
+    return on.status != cudaSuccess ? on.status : cudaDeviceSynchronize();
+}
+
 bool ExpertTier::landed(cudaError_t synced, const char* what) {
     if (took(synced, what)) return true;
     distrust_unlanded();
-    if (!took(cudaDeviceSynchronize(), what)) tier_failed_ = true;
+    if (!took(synchronize_card(), what)) tier_failed_ = true;
     return false;
 }
 
@@ -37,7 +43,7 @@ void ExpertTier::distrust_unlanded() {
         if (q.off > 0) q.p.in_ok = false;
         if (q.off > 0 || q.home_off > 0) q.p.out_ok = false;
     }
-    if (!bulk_pending_.empty() || !d2d_pending_.empty()) bulk_submit_failed_ = true;
+    if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_) bulk_submit_failed_ = true;
     fetch_lost_ = true;
     std::fill(held_pub_.begin(), held_pub_.end(), kUnpublished);
     for (const bool staged : stage_in_flight_) tier_failed_ = tier_failed_ || staged;   // published as they were queued

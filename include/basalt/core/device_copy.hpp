@@ -5,6 +5,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
 #include <cstddef>
@@ -64,13 +65,33 @@ inline bool cuda_took(cudaError_t e) {
     return false;
 }
 
-/// Waits until nothing on the current device uses any memory any more; `err` when it cannot, asked twice.
-inline bool device_idle(std::string& err) {
-    if (cuda_took(cudaDeviceSynchronize())) return true;
-    const cudaError_t e = cudaDeviceSynchronize();
+/// Whether `wait` succeeds, asked twice: the first answer can be an earlier call's error. `err` when it does not.
+template <class Wait>
+inline bool waited(Wait&& wait, std::string& err) {
+    if (cuda_took(wait())) return true;
+    const cudaError_t e = wait();
     if (cuda_took(e)) return true;
     err = cudaGetErrorString(e);
     return false;
+}
+
+/// Whether `on` made `device` current; `err` when it did not.
+inline bool selected(const OnDevice& on, int device, std::string& err) {
+    if (cuda_took(on.status)) return true;
+    err = "cannot make GPU " + std::to_string(device) + " current: " + cudaGetErrorString(on.status);
+    return false;
+}
+
+/// Waits until nothing queued on `stream` uses any memory any more; `err` when it cannot.
+inline bool stream_idle(cudaStream_t stream, std::string& err) {
+    return waited([stream] { return cudaStreamSynchronize(stream); }, err);
+}
+
+/// Waits until nothing on `device` uses any memory any more; `err` when it cannot. A device that cannot be made current is
+/// not idle: the wait would be another device's.
+inline bool device_idle(int device, std::string& err) {
+    const OnDevice on(device);
+    return selected(on, device, err) && waited([] { return cudaDeviceSynchronize(); }, err);
 }
 
 /// A checkpoint: the whole device synchronized, then the latch drained.  An error that surfaced since the last
