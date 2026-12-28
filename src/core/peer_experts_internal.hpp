@@ -1,6 +1,8 @@
 // src/core/peer_experts_internal.hpp - helpers and plan block shared by the peer experts translation units.
 #pragma once
 
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -45,13 +47,6 @@ struct Meta {
 };
 constexpr size_t kMetaBytes = Meta::stq_words(kMetaMax) * sizeof(uint32_t);
 
-/// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
-struct On {
-    int prev = 0;
-    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
-    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
-};
-
 inline bool ck(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     // The code and the device are named, not just the string: a refused stream here is often a failure deferred
@@ -60,6 +55,13 @@ inline bool ck(cudaError_t e, const char* what, std::string& err) {
     if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // unknown if the query itself failed on a poisoned context
     err = std::string("peer experts: ") + what + ": " + cudaGetErrorString(e) + " (code " +
           std::to_string((int) e) + "), device " + std::to_string(at);
+    return false;
+}
+
+/// Whether `on` made the card current, for the calls that mean the current device.
+inline bool on_card(const OnDevice& on, int device, std::string& err) {
+    if (selected(on, device, err)) return true;
+    err = "peer experts: " + err;
     return false;
 }
 

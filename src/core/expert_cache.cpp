@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -14,6 +15,18 @@
 #include <cstring>
 
 namespace basalt::core {
+
+namespace {
+
+/// Whether the arena's memory may go: nothing on its device uses it any more.
+bool arena_unused(int device) {
+    std::string err;
+    if (device_idle(device, err)) return true;
+    basalt::log::error("basalt", "the expert cache keeps its VRAM, which the device may still use: %s", err.c_str());
+    return false;
+}
+
+}  // namespace
 
 bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
@@ -229,10 +242,11 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 }
 
 void ExpertCache::release_segmented() {
-    if (base_ != nullptr) cudaDeviceSynchronize();
-    for (size_t i = 0; i < segs_.size(); ++i)
-        if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
-    if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
+    if (base_ == nullptr || arena_unused(device_)) {
+        for (size_t i = 0; i < segs_.size(); ++i)
+            if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
+        if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
+    }
     segs_.clear();
     layout_ = Segments{};
     mapped_segs_ = 0;
@@ -291,8 +305,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
     while (keep < (int64_t) segs_.size() && layout_.off[(size_t) keep] < keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
+    if (std::string why; !device_idle(device_, why)) {
+        err = "the device failed before the cache shrank: " + why;
         return false;
     }
     // The residency table follows the mapped prefix: a slot the shrink took holds no address any more, so it
@@ -356,6 +370,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = "ExpertCache: n_layers, n_expert and blob_bytes must all be positive";
         return false;
     }
+    if (const cudaError_t e = cudaGetDevice(&device_); !cuda_took(e)) {
+        err = std::string("ExpertCache: cudaGetDevice failed: ") + cudaGetErrorString(e);
+        return false;
+    }
 
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
 
@@ -394,8 +412,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
     const cudaError_t me = zero_stream ? cudaMemsetAsync(base_, 0, (size_t) want, (cudaStream_t) zero_stream)
                                        : cudaMemset(base_, 0, (size_t) want);
-    if (me != cudaSuccess) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+    if (!cuda_took(me)) {
+        err = std::string("ExpertCache: cudaMemset of the slot arena failed: ") + cudaGetErrorString(me);
         close();
         return false;
     }
@@ -454,7 +472,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        if (arena_unused(device_)) cudaFree(base_);
         base_ = nullptr;
     }
     residency_.clear();
@@ -540,7 +558,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
     }
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
                                           (cudaStream_t) stream);
-    if (e != cudaSuccess) {
+    if (!cuda_took(e)) {
         err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
         return false;
     }
@@ -577,7 +595,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
         return false;
     }
     const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e != cudaSuccess) {
+    if (!cuda_took(e)) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;
     }
@@ -587,7 +605,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 
 bool ExpertCache::sync_queued(std::string& err) {
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
-    if (e != cudaSuccess) {
+    if (!cuda_took(e)) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;
     }

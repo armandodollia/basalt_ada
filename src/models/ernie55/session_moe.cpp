@@ -230,19 +230,10 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
                     for (int j = 0; j < u.nt; ++j) cpu_rows.push_back(u.row[j]);
                 }
             }
-            struct CpuJoin {
-                core::ExpertTier* t = nullptr;
-                void join() {
-                    if (t) {
-                        t->finish_cpu();
-                        t = nullptr;
-                    }
-                }
-                ~CpuJoin() { join(); }
-            } cpu_join;
+            core::CpuJoin cpu_join;
             if (any_cpu) {
                 tier->start_cpu_window(moe_l, st.h_x, lk, uses.data() + offset, st.h_rows, false);
-                cpu_join.t = tier;
+                cpu_join.tier = tier;
             }
 
             int n_gpu_grp = 0, n_gpu_ent = 0;
@@ -276,7 +267,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             }
             if (peer && !peer->run_fetched(err)) return false;
 
-            cpu_join.join();
+            cpu_join.now();
             if (peer) {
                 if (!peer->finish(st.h_rows, err)) return false;
                 cudaSetDevice(dev_);

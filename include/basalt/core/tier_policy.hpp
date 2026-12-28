@@ -635,6 +635,28 @@ inline int pick_victim_sized(const int32_t* idx, const uint64_t* stamp, int n_ex
     return best;
 }
 
+/// The pinned expert whose RAM place costs least to give up because the main card also holds it (`on_card(e)`: its copy has
+/// landed), not in `busy[0..n_busy)`; -1 when none qualifies. The tightest place of at least `need_bytes` first (`slot_cap`
+/// null: every place fits), then the copy that leaves the card last by `yields_before` (`looks` null: by last use alone).
+template <class OnCard>
+inline int pick_card_copy(const int32_t* idx, OnCard&& on_card, const uint16_t* looks, const uint64_t* stamp, int n_expert,
+                          const int* busy, int n_busy, const uint64_t* slot_cap, uint64_t need_bytes) {
+    int best = -1;
+    uint64_t best_cap = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0 || !on_card(e)) continue;
+        const uint64_t cap = slot_cap ? slot_cap[(size_t) idx[e]] : 0;
+        if (slot_cap && cap < need_bytes) continue;
+        if (std::find(busy, busy + n_busy, e) != busy + n_busy) continue;
+        const auto look = [&](int x) { return looks ? looks[x] : (uint16_t) 0; };
+        if (best < 0 || cap < best_cap || (cap == best_cap && yields_before(look(best), stamp[best], look(e), stamp[e]))) {
+            best = e;
+            best_cap = cap;
+        }
+    }
+    return best;
+}
+
 /// One capacity class of a v8 variable-size RAM tier (256B-aligned `cap`, `count` slots).
 struct RamSlotClass {
     uint64_t cap = 0;

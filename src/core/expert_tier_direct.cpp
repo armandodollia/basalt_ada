@@ -51,7 +51,7 @@ bool ExpertTier::open_direct_staging(uint64_t max_blob) {
 void ExpertTier::close_direct_staging() {
     for (int i = 0; i < kStageSlots; ++i) {
         if (stage_ev_[i]) {
-            if (stage_in_flight_[i]) cudaEventSynchronize(stage_ev_[i]);
+            if (stage_in_flight_[i]) (void) landed(cudaEventSynchronize(stage_ev_[i]), "stage close");
             cudaEventDestroy(stage_ev_[i]);
             stage_ev_[i] = nullptr;
         }
@@ -70,11 +70,16 @@ void ExpertTier::close_direct_staging() {
     direct_pending_.clear();
 }
 
+// The slot's copy was published when it was queued, so one that did not land cannot be taken back.
+void ExpertTier::wait_stage(int i) {
+    if (!landed(cudaEventSynchronize(stage_ev_[i]), "stage")) tier_failed_ = true;
+    stage_in_flight_[i] = false;
+}
+
 void ExpertTier::wait_stage_all() {
     for (int i = 0; i < kStageSlots; ++i) {
         if (stage_ev_[i] && stage_in_flight_[i]) {
-            cudaEventSynchronize(stage_ev_[i]);
-            stage_in_flight_[i] = false;
+            wait_stage(i);
         }
     }
 }
@@ -170,9 +175,8 @@ void ExpertTier::seed_direct_ext() {
             basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed read failed: %s", rerr.c_str());
             break;
         }
-        const cudaError_t ce = core::copy_spans_sm(spans, (int) n, copy_stream_);
-        if (ce != cudaSuccess || cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
-            (void) cudaGetLastError();
+        const bool queued = took(core::copy_spans_sm(spans, (int) n, copy_stream_), "direct seed copy");
+        if (!landed(cudaStreamSynchronize(copy_stream_), "direct seed") || !queued) {
             basalt::log::warn(s_.area.c_str(), "VRAM direct file tier seed copy failed");
             break;
         }
@@ -241,8 +245,8 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         const int ss = stage_head_;
         stage_head_ = (stage_head_ + 1) % kStageSlots;
         if (stage_in_flight_[ss]) {
-            cudaEventSynchronize(stage_ev_[ss]);
-            stage_in_flight_[ss] = false;
+            wait_stage(ss);
+            if (tier_failed_) break;
         }
         const int32_t old_e = owner_[(size_t) vslot];
         uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
@@ -289,15 +293,15 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
         spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), stage_dev_ + (size_t) p.stage_slot * stage_stride_,
                     p.bytes};
     }
-    if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); ce != cudaSuccess) {
+    if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); !took(ce, "direct copy")) {
         err = std::string("direct VRAM copy failed: ") + cudaGetErrorString(ce);
         drain_direct_pending();
         return false;
     }
     for (const DirectPending& p : direct_pending_) {
-        if (const cudaError_t ce = cudaEventRecord(stage_ev_[p.stage_slot], main); ce != cudaSuccess) {
+        if (const cudaError_t ce = cudaEventRecord(stage_ev_[p.stage_slot], main); !took(ce, "direct copy event")) {
             // The copy can still be reading any of the ring slots that have no fence.
-            if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+            (void) landed(cudaStreamSynchronize(main), "direct copy");
             err = std::string("recording direct VRAM copy completion: ") + cudaGetErrorString(ce);
             drain_direct_pending();
             return false;

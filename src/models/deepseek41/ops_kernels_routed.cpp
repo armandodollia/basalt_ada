@@ -80,7 +80,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         on_peer = on_peer || lk.peer[i];
     }
     core::JoinWord jw;
-    CpuJoin join;
+    core::CpuJoin join;
     if (cpu) {
         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
         join.tier = tier_.get();
@@ -394,7 +394,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         on_peer = on_peer || lk.peer[k];
     }
     core::JoinWord jw;
-    CpuJoin join;
+    core::CpuJoin join;
     if (cpu) {
         tier_->start_cpu(tl, h_x_, lk, h_rows_);
         join.tier = tier_.get();

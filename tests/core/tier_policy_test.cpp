@@ -189,6 +189,26 @@ int main() {
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
 
+    // RAM places of experts the card also holds: only landed copies, not a busy id's, the tightest place that fits, then the
+    // copy that leaves the card last (most lookups, then newest use; by use alone without counts)
+    {
+        const int32_t at[6] = {0, 1, 2, -1, 4, 5};
+        const uint64_t used[6] = {50, 10, 40, 60, 40, 99};
+        const uint16_t looks[6] = {1, 3, 3, 9, 1, 9};
+        const uint64_t caps[6] = {100, 200, 200, 0, 300, 100};
+        const auto on_card = [](int e) { return e != 5; };
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, nullptr, 0, nullptr, 100) == 2);
+        CHECK(pick_card_copy(at, on_card, nullptr, used, 6, nullptr, 0, nullptr, 100) == 0);
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, nullptr, 0, caps, 100) == 0);
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, nullptr, 0, caps, 101) == 2);
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, nullptr, 0, caps, 201) == 4);
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, nullptr, 0, caps, 301) == -1);
+        const int in_use[2] = {2, 1};
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, in_use, 1, caps, 101) == 1);
+        CHECK(pick_card_copy(at, on_card, looks, used, 6, in_use, 2, caps, 101) == 4);
+        CHECK(pick_card_copy(at, [](int) { return false; }, looks, used, 6, nullptr, 0, nullptr, 100) == -1);
+    }
+
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time
     const int n = 8, cover = 5;

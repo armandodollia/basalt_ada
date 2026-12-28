@@ -73,13 +73,13 @@ public:
     /// memory); `read_wait` waits for those queued.
     void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
     /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
-    /// `in + off` into the slot.
-    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
-    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
-    /// The copies queued from now on start after `ev` (an event of any card).
-    void copies_after(cudaEvent_t ev);
+    /// `in + off` into the slot. False: it was refused.
+    bool slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    bool slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    /// The copies queued from now on start after `ev` (an event of any card). False: it could not be waited for.
+    bool copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
-    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
+    /// A mark behind the pieces queued so far, or -1; `read_until` waits until they landed (-1: every piece queued).
     int64_t mark_in();
     bool read_until(int64_t mark, std::string& err);
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
@@ -117,6 +117,9 @@ public:
     bool run_fetched(std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
+    /// Waits until nothing queued on the card, here or by a prompt share, uses any memory any more; an armed share is raised
+    /// first. False: the card could not be waited for, and what its copies read and write has to stay.
+    bool drain(std::string& err);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.
@@ -304,6 +307,7 @@ private:
     std::vector<int64_t> scratch_;                    ///< [scratch slot] the expert fetched into it, or -1
     std::vector<const uint8_t*> scratch_ptr_;         ///< [scratch slot] the flat-packed destination of its copy
     int scratch_used_ = 0;
+    bool fetch_lost_ = false;                         ///< a copy fetched for the armed share may not have landed
     cudaStream_t fetch_ = nullptr;                    ///< the scratch slots' copies
     cudaEvent_t fetch_ev_ = nullptr;                  ///< behind the last of them
     void* h_fplan_ = nullptr;                         ///< the fetched entries' plan: staging (mapped), as this card

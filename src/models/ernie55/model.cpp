@@ -75,7 +75,7 @@ ErnieModel::~ErnieModel() {
     }
     for (size_t c = 0; c < shared_tier_.size(); ++c) {
         core::OnDevice here(card_device((int) c));   // a card's tier backs its slots on its own device
-        shared_tier_[c].tier.reset();
+        if (!core::close_tier(shared_tier_[c].tier)) continue;   // the card may still use the rows
         if (shared_tier_[c].h_x) cudaFreeHost(shared_tier_[c].h_x);
         if (shared_tier_[c].h_rows) cudaFreeHost(shared_tier_[c].h_rows);
     }

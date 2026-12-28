@@ -232,9 +232,9 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
 
 Gemma4Model::~Gemma4Model() {
     experts_.reset();   // its thread first, then the tier it reads
-    tier_.reset();
+    const bool rows_idle = core::close_tier(tier_);
     if (clear_stream_) cudaStreamDestroy(clear_stream_);
-    if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (rows_idle && tier_rows_) cudaFreeHost(tier_rows_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);

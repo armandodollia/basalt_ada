@@ -189,7 +189,11 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
             reading = reading || lk.reading[i];
         }
         // The pool's share goes first: it takes the longest, and its workers run while the card's share launches.
-        if (cpu) tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
+        core::CpuJoin join;
+        if (cpu) {
+            tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows());
+            join.tier = tier;
+        }
         // Where every row of the block will come from: the card's own experts, the pool's pinned rows (mapped, so one
         // launch reads both), or nothing at all for a pick the router dropped.
         RowPtrs rp{};
@@ -254,7 +258,7 @@ bool GlmForward::mlp(int layer, const float* normed, int T, std::string& err) {
                            session_.stream());
         // The pool's rows have landed by the time the sum runs, and a place still being read from the pack joins the
         // pool's share once its read does.
-        if (cpu) tier->finish_cpu();
+        join.now();
         if (reading) {
             if (!tier->await_reads(err)) return false;
             tier->start_cpu_window(tlayer, h_x_ + (size_t) t0 * E, lk, use, model_.host_rows(),

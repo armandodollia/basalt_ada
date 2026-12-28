@@ -8,6 +8,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/route_report.hpp"
@@ -51,7 +52,16 @@ bool reads_bypass_file_cache(const std::string& path) {
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
-ExpertTier::~ExpertTier() {
+ExpertTier::~ExpertTier() { close(); }
+
+bool ExpertTier::close() {
+    if (!closed_) closed_ = tear_down();
+    return *closed_;
+}
+
+bool ExpertTier::tear_down() {
+    const OnDevice here(device_);
+    (void) cuda_took(here.status);   // each wait below makes its own card current, or says that it cannot
     drain_direct_pending();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
@@ -59,13 +69,23 @@ ExpertTier::~ExpertTier() {
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
-    if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
-        std::string e;
-        for (const auto& p : peers_) p->read_wait(e);
+    // Every card is waited for, whatever the tier still lists: a failed landing has dropped copies that may be in flight.
+    bool idle = true;
+    std::string why;
+    for (const auto& sh : shares_) idle = sh->drain(why) && idle;   // first: their threads queue copies out of the RAM tier
+    for (const auto& p : peers_) idle = p->drain(why) && idle;
+    if (device_ >= 0) idle = device_idle(device_, why) && idle;
+    ext_.close();
+    cache_.close();
+    platform::free_aligned(act_);
+    if (!idle) {
+        basalt::log::error(s_.area.c_str(), "the expert tier keeps its RAM and buffers, which a card may still use: %s", why.c_str());
+        // never freed
+        (void) new std::vector<core::RamAllocation>(std::move(ram_allocations_));
+        for (auto& sh : shares_) (void) sh.release();
+        return false;
     }
-    if (copy_stream_) cudaStreamSynchronize(copy_stream_);
-    if (out_stream_) cudaStreamSynchronize(out_stream_);
-    if (fetch_stream_) cudaStreamSynchronize(fetch_stream_);
+    shares_.clear();
     for (cudaEvent_t e : events_) cudaEventDestroy(e);
     for (cudaEvent_t e : out_events_) cudaEventDestroy(e);
     if (fetch_ev_) cudaEventDestroy(fetch_ev_);
@@ -80,15 +100,12 @@ ExpertTier::~ExpertTier() {
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
     ram_allocations_.clear();
-    platform::free_aligned(act_);
-    if (held_ev_) {
-        cudaEventSynchronize(held_ev_);
-        cudaEventDestroy(held_ev_);
-    }
+    if (held_ev_) cudaEventDestroy(held_ev_);
     cudaFree(held_dev_);
     cudaFreeHost(held_pin_);
     cudaFree(route_counts_);
     cudaFree(zero_row_);
+    return true;
 }
 
 uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reserve) {
@@ -708,6 +725,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
         if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+        reclaim_ = s_.reclaim_copies && !direct_vram_ssd_;
     }
     if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
@@ -885,6 +903,18 @@ void ExpertTier::release_peer_reduce() {
         if (sh) sh->release_reduce();
 }
 
+prefill::PeerShare::Dims ExpertTier::share_dims(const ExpertTierSpec& spec) {
+    prefill::PeerShare::Dims d;
+    d.n_embd = spec.n_embd;
+    d.n_ff = spec.n_ff;
+    d.group_bytes = (size_t) spec.share_stride * (size_t) d.launch_experts;
+    d.act_bytes = prefill::mmq::q8_bytes(spec.share_max_tokens, spec.n_embd);
+    d.max_tokens = spec.share_max_tokens;
+    d.max_rows = (int64_t) spec.share_max_tokens * spec.top_k;
+    d.n_expert = spec.n_expert;
+    return d;
+}
+
 // Second card `card`'s prompt share takes its buffers before the card's slots are sized, and the prices of its layers.
 bool ExpertTier::open_share(size_t card, std::string& err) {
     // A model that states no prompt chunk has no prompt share: the peer holds and computes experts, and the model's own
@@ -909,20 +939,12 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
                 if (is_exl3_or_stq(t)) return true;
         }
     }
-    prefill::PeerShare::Dims d;
-    d.n_embd = s_.n_embd;
-    d.n_ff = s_.n_ff;
-    d.group_bytes = (size_t) s_.share_stride * (size_t) d.launch_experts;
-    d.act_bytes = prefill::mmq::q8_bytes(s_.share_max_tokens, s_.n_embd);
-    d.max_tokens = s_.share_max_tokens;
-    d.max_rows = (int64_t) s_.share_max_tokens * s_.top_k;
-    d.n_expert = n_expert_;
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
     const int dev = peers_[card]->device();
     auto share = std::make_unique<prefill::PeerShare>();
-    if (!share->open(main_dev, dev, d, err)) return false;
+    if (!share->open(main_dev, dev, share_dims(s_), err)) return false;
     shares_.push_back(std::move(share));
     return true;
 }
