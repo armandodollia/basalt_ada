@@ -304,6 +304,7 @@ bool ExpertTier::restore(bool ranked_too) {
 }
 
 void ExpertTier::shrink() {
+    if (spill_fetch()) close_fetch_scratch();   // grow_finish opens it again in what the slots leave
     if (ext_per_layer_ == 0) return;
     settle();
     const int64_t nb = base_slots();
@@ -929,7 +930,11 @@ void ExpertTier::grow_start() {
     else seed_copies_enqueue(n, /*base_shares=*/false);
 }
 
-bool ExpertTier::grow_finish() { return finish_bulk(); }
+bool ExpertTier::grow_finish() {
+    if (!finish_bulk()) return false;
+    if (spill_fetch()) open_fetch_scratch(/*after_reclaim=*/token_ > 0);
+    return true;
+}
 
 void ExpertTier::grow() {
     grow_start();
