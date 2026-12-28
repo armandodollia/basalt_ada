@@ -5,6 +5,7 @@
 // experts for every text row but the one at position 0 stops that (--short-text-guard). The cause and the table: SGLang PR #58929.
 #pragma once
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace basalt::models::deepseek41 {
@@ -13,6 +14,14 @@ namespace basalt::models::deepseek41 {
 inline constexpr int64_t kShortText = 128;
 /// The checkpoint the table belongs to, as its packs' general.name spells it.
 inline constexpr const char* kFirstTokenCheckpoint = "V4.1-Flash-1214";
+/// Accepts both stock ("V4.1-Flash-1214") and short-named 1214 derivatives (e.g. "dsv41-1214-piecrust").
+inline constexpr bool is_first_token_checkpoint(std::string_view name) {
+    return name.find(kFirstTokenCheckpoint) != std::string_view::npos ||
+           name.find("dsv41-1214") != std::string_view::npos;
+}
+static_assert(is_first_token_checkpoint("DeepSeek-V4.1-Flash-1214"));
+static_assert(is_first_token_checkpoint("dsv41-1214-piecrust"));
+static_assert(!is_first_token_checkpoint("DeepSeek-V4.1-Flash-1017"));
 /// (layer, expert).
 inline constexpr std::pair<int, int> kFirstTokenExperts[] = {
     {15, 355}, {16, 3}, {18, 147}, {20, 180}, {21, 320}, {22, 121}, {23, 268}, {24, 339}, {25, 244}, {26, 170}, {27, 223},
