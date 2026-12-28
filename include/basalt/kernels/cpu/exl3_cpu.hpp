@@ -1,5 +1,5 @@
 // include/basalt/kernels/cpu/exl3_cpu.hpp - EXL3 routed experts (ExLlamaV3's trellis format, mul1 codebook) on the
-// CPU: the scalar reference decoder and the decode-and-dot kernels, on AVX2 or plain C++.
+// CPU: the scalar reference decoder and the decode-and-dot kernels, on AVX-512, AVX2, NEON or plain C++.
 //
 // A matrix of n_in inputs and n_out outputs is W = diag(suh) H inner H diag(svh): suh / svh fp16 vectors, H the
 // normalized Hadamard matrix per block of 128 inputs, inner a trellis (tools/convert/exl3.py has it in numpy). So
