@@ -6,9 +6,9 @@
 // pinned ones (FileReads), and the CPU computes them from there; with ExpertTierSpec::reclaim_copies the places of experts
 // the main card also holds go first, and a copy without a RAM place goes back to RAM as it leaves the card. The main card's
 // other slots (shared core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU,
-// and a home that loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
-// hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
-// computed are copied into the main card's LRU on a side stream so the next token finds them there.
+// and a home that loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs
+// compute the experts they hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the
+// pinned experts it computed are copied into the main card's LRU on a side stream so the next token finds them there.
 #pragma once
 #include <algorithm>
 #include <vector>

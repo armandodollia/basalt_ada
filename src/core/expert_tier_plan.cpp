@@ -314,43 +314,6 @@ bool ExpertTier::restore(bool ranked_too) {
     return finish_bulk();
 }
 
-void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
-    if (!reclaim_) return;
-    const size_t base = (size_t) layer * n_expert_;
-    std::erase_if(slots, [&](int32_t s) {
-        const int32_t o = owner_[(size_t) s];
-        return o < 0 || busy_[(size_t) s] || res_[base + o] != s || pinned(layer, o);
-    });
-    std::stable_sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
-        return stamp_[base + owner_[(size_t) a]] > stamp_[base + owner_[(size_t) b]];
-    });
-    // a prompt's last copies out of the RAM tier are done before its places are written
-    if (saves_.empty() && !slots.empty()) cudaDeviceSynchronize();
-    for (int32_t s : slots) {
-        const int32_t o = owner_[(size_t) s];
-        const uint64_t bytes = blob_bytes_at(layer, o);
-        const int32_t place = take_ram_place(layer, bytes, nullptr, 0, stamp_[base + o], /*copies=*/false);
-        if (place < 0) continue;
-        const cudaError_t ce =
-            cudaMemcpyAsync(ram_slot_ptr(layer, place), slot_ptr(s), bytes, cudaMemcpyDeviceToHost, copy_stream_);
-        if (ce != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save copy: %s", cudaGetErrorString(ce));
-        saves_.push_back({layer, o, place, ce == cudaSuccess});
-    }
-}
-
-void ExpertTier::land_saves(cudaError_t synced) {
-    if (synced != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save sync: %s", cudaGetErrorString(synced));
-    for (const Save& s : saves_) {
-        if (synced != cudaSuccess || !s.ok) {   // the file still has the expert
-            vacate_ram(s.layer, s.place);
-            continue;
-        }
-        ram_idx_[(size_t) s.layer * n_expert_ + s.expert] = s.place;
-        ++saved_;
-    }
-    saves_.clear();
-}
-
 void ExpertTier::shrink() {
     if (ext_per_layer_ == 0) return;
     settle();

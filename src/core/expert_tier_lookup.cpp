@@ -453,49 +453,6 @@ void ExpertTier::finish_cpu() {
     }
 }
 
-void ExpertTier::vacate_ram(int layer, int32_t place) {
-    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
-    vacant_ram_[(size_t) layer].push_back(place);
-}
-
-int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies) {
-    const size_t base = (size_t) layer * n_expert_;
-    const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
-    const uint64_t* caps = tiered ? ram_slot_cap_[(size_t) layer].data() : nullptr;
-    if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
-        auto& vac = vacant_ram_[(size_t) layer];
-        size_t best_i = tiered ? vac.size() : vac.size() - 1;
-        for (size_t i = 0; tiered && i < vac.size(); ++i) {
-            const uint64_t c = caps[(size_t) vac[i]];
-            if (c >= need && (best_i == vac.size() || c < caps[(size_t) vac[best_i]])) best_i = i;
-        }
-        if (best_i < vac.size()) {
-            const int32_t place = vac[best_i];
-            vac[best_i] = vac.back();
-            vac.pop_back();
-            return place;
-        }
-    }
-    int v = -1;
-    if (copies) {
-        const auto on_card = [&](int e) {
-            const int32_t s = res_[base + e];
-            return s >= 0 && !busy_[(size_t) s];
-        };
-        v = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks_.empty() ? nullptr : &looks_[base], &stamp_[base],
-                                         n_expert_, keep, n_keep, caps, need);
-        reclaimed_ += v >= 0;
-    }
-    if (v < 0) {
-        v = tiered ? core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep, caps, need)
-                   : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep);
-        if (v < 0 || stamp_[base + v] >= before) return -1;
-    }
-    const int32_t place = ram_idx_[base + v];
-    ram_idx_[base + v] = -1;
-    return place;
-}
-
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
     const size_t base = (size_t) layer * n_expert_;

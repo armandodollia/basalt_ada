@@ -1,5 +1,5 @@
-// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
-// the seeding of the base slots.
+// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies, the places file reads and copies leaving the card
+// take there, the route tables, the slot classes of a layer and the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
@@ -838,6 +838,86 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
 bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     seed_copies_enqueue(n_each, base_shares);
     return finish_bulk();
+}
+
+void ExpertTier::vacate_ram(int layer, int32_t place) {
+    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+    vacant_ram_[(size_t) layer].push_back(place);
+}
+
+int32_t ExpertTier::take_ram_place(int layer, uint64_t need, const int32_t* keep, int n_keep, uint64_t before, bool copies) {
+    const size_t base = (size_t) layer * n_expert_;
+    const bool tiered = !ram_tiered_.empty() && ram_tiered_[(size_t) layer];
+    const uint64_t* caps = tiered ? ram_slot_cap_[(size_t) layer].data() : nullptr;
+    if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+        auto& vac = vacant_ram_[(size_t) layer];
+        size_t best_i = tiered ? vac.size() : vac.size() - 1;
+        for (size_t i = 0; tiered && i < vac.size(); ++i) {
+            const uint64_t c = caps[(size_t) vac[i]];
+            if (c >= need && (best_i == vac.size() || c < caps[(size_t) vac[best_i]])) best_i = i;
+        }
+        if (best_i < vac.size()) {
+            const int32_t place = vac[best_i];
+            vac[best_i] = vac.back();
+            vac.pop_back();
+            return place;
+        }
+    }
+    int v = -1;
+    if (copies) {
+        const auto on_card = [&](int e) {
+            const int32_t s = res_[base + e];
+            return s >= 0 && !busy_[(size_t) s];
+        };
+        v = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks_.empty() ? nullptr : &looks_[base], &stamp_[base],
+                                         n_expert_, keep, n_keep, caps, need);
+        reclaimed_ += v >= 0;
+    }
+    if (v < 0) {
+        v = tiered ? core::policy::pick_victim_sized(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep, caps, need)
+                   : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, keep, n_keep);
+        if (v < 0 || stamp_[base + v] >= before) return -1;
+    }
+    const int32_t place = ram_idx_[base + v];
+    ram_idx_[base + v] = -1;
+    return place;
+}
+
+void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
+    if (!reclaim_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    std::erase_if(slots, [&](int32_t s) {
+        const int32_t o = owner_[(size_t) s];
+        return o < 0 || busy_[(size_t) s] || res_[base + o] != s || pinned(layer, o);
+    });
+    std::stable_sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        return stamp_[base + owner_[(size_t) a]] > stamp_[base + owner_[(size_t) b]];
+    });
+    // a prompt's last copies out of the RAM tier are done before its places are written
+    if (saves_.empty() && !slots.empty()) cudaDeviceSynchronize();
+    for (int32_t s : slots) {
+        const int32_t o = owner_[(size_t) s];
+        const uint64_t bytes = blob_bytes_at(layer, o);
+        const int32_t place = take_ram_place(layer, bytes, nullptr, 0, stamp_[base + o], /*copies=*/false);
+        if (place < 0) continue;
+        const cudaError_t ce =
+            cudaMemcpyAsync(ram_slot_ptr(layer, place), slot_ptr(s), bytes, cudaMemcpyDeviceToHost, copy_stream_);
+        if (ce != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save copy: %s", cudaGetErrorString(ce));
+        saves_.push_back({layer, o, place, ce == cudaSuccess});
+    }
+}
+
+void ExpertTier::land_saves(cudaError_t synced) {
+    if (synced != cudaSuccess) basalt::log::error(s_.area.c_str(), "tier save sync: %s", cudaGetErrorString(synced));
+    for (const Save& s : saves_) {
+        if (synced != cudaSuccess || !s.ok) {   // the file still has the expert
+            vacate_ram(s.layer, s.place);
+            continue;
+        }
+        ram_idx_[(size_t) s.layer * n_expert_ + s.expert] = s.place;
+        ++saved_;
+    }
+    saves_.clear();
 }
 
 }  // namespace basalt::core
