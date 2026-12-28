@@ -474,6 +474,12 @@ public:
     const float* zero_row() const { return zero_row_; }
 
     void report(const char* tag) const;
+    /// The main card's landed copies (its homes left out): those RAM holds too, and those it does not.
+    struct CopyCount {
+        int64_t in_ram = 0, card_only = 0;
+        uint64_t in_ram_bytes = 0, card_only_bytes = 0;
+    };
+    CopyCount copy_count() const;
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
     int64_t lookups() const { return hits_ + cpu_; }
@@ -560,6 +566,7 @@ private:
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// A lead tier's expert only RAM homes (no second card holds it): a lend and a take-back favour its copy.
     bool ram_homed(int layer, int e) const { return !ram_home_.empty() && ram_home_[(size_t) layer * n_expert_ + e] != 0; }
+    bool home_slot(int32_t slot) const { return homes_.main > 0 && slot < base_slots(); }
     bool cuda_pinned(int layer) const {
         return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
     }

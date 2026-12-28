@@ -68,6 +68,18 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
            " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill);
 }
 
+ExpertTier::CopyCount ExpertTier::copy_count() const {
+    CopyCount c;
+    for (int l = 0; l < n_layers_; ++l)
+        for (int e = 0; e < n_expert_; ++e) {
+            const int32_t s = res_[(size_t) l * n_expert_ + e];
+            if (s < 0 || home_slot(s)) continue;
+            (pinned(l, e) ? c.in_ram : c.card_only) += 1;
+            (pinned(l, e) ? c.in_ram_bytes : c.card_only_bytes) += blob_bytes_at(l, e);
+        }
+    return c;
+}
+
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
@@ -85,6 +97,12 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (reads_.is_open() && cover_ > 0) {
+        const CopyCount c = copy_count();
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld main card copies also in RAM (%.2f GiB), %lld without a RAM place (%.2f GiB)", tag,
+                          (long long) c.in_ram, (double) c.in_ram_bytes / 1073741824.0, (long long) c.card_only,
+                          (double) c.card_only_bytes / 1073741824.0);
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
