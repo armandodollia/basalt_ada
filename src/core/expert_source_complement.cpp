@@ -164,8 +164,10 @@ bool FileExpertSource::plan_cache_complement(
     // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
     // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
     // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
-    // total RAM there, under the page-lock ceiling.  A native Linux driver pins whatever RAM is free and charges no
-    // other limit, so there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
+    // total RAM there, under the page-lock ceiling.  With one card under a driver that reports its budget
+    // (host_pin_one_card), what the allocation will pin is that bound: the 45% share was met by a second card's
+    // streams created after the pin.  A native Linux driver pins whatever RAM is free and charges no other limit, so
+    // there the pin is bounded by the free RAM above the reserve, as any RAM copy is.
     const bool wddm_pin = platform::kBoundHostRegistration || platform::gpu_memory_pages();
     if (wddm_pin && budget_bytes == 0 && pin && rank != nullptr && !rank->empty()) {
         basalt::platform::HostMemory hm;
@@ -173,43 +175,50 @@ bool FileExpertSource::plan_cache_complement(
         if (read_host_memory(hm, physical, pin)) {
             uint64_t room = ram_tier_room(hm, ram_res, pin, extra_headroom);
             const uint64_t total = basalt::platform::total_physical_memory();
-            room = detail::pinned_arena_roof(room, total);
-            uint64_t vmm_limit = 0;
-            std::string vmm_why;
-            bool vmm_bounded = false;
-            if constexpr (platform::kBoundHostRegistration) {
-                const uint64_t card_slots = (uint64_t) cache.mapped_bytes();
-                if (host_vmm_available_budget(vmm_limit, vmm_why, complement_all_devices_, nullptr, card_slots)) {
-                    uint64_t min_eligible = std::numeric_limits<uint64_t>::max();
-                    for (const auto& pr : *rank) {
-                        if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
-                        const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
-                        if (offsets[i] == kNoComplement) continue;
-                        min_eligible = std::min(min_eligible, size_at(pr.first, pr.second));
+            uint64_t driver_room = 0;
+            if (host_pin_one_card() && host_vmm_pin_room(driver_room)) {
+                room = std::min(room, driver_room);
+                basalt::log::info("basalt", "FileExpertSource: one card: the page-locked complement is bounded by the "
+                                     "driver's pin budget, %.2f GiB", (double) room / 1073741824.0);
+            } else {
+                room = detail::pinned_arena_roof(room, total);
+                uint64_t vmm_limit = 0;
+                std::string vmm_why;
+                bool vmm_bounded = false;
+                if constexpr (platform::kBoundHostRegistration) {
+                    const uint64_t card_slots = (uint64_t) cache.mapped_bytes();
+                    if (host_vmm_available_budget(vmm_limit, vmm_why, complement_all_devices_, nullptr, card_slots)) {
+                        uint64_t min_eligible = std::numeric_limits<uint64_t>::max();
+                        for (const auto& pr : *rank) {
+                            if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                            const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                            if (offsets[i] == kNoComplement) continue;
+                            min_eligible = std::min(min_eligible, size_at(pr.first, pr.second));
+                        }
+                        if (min_eligible == std::numeric_limits<uint64_t>::max()) min_eligible = 0;
+                        const uint64_t bounded = pinned_arena_vmm_bound(room, vmm_limit, vmm::host_granularity(),
+                                                                        min_eligible, spare_bytes, max_spare_blob);
+                        vmm_bounded = bounded < room;
+                        room = bounded;
                     }
-                    if (min_eligible == std::numeric_limits<uint64_t>::max()) min_eligible = 0;
-                    const uint64_t bounded = pinned_arena_vmm_bound(room, vmm_limit, vmm::host_granularity(),
-                                                                    min_eligible, spare_bytes, max_spare_blob);
-                    vmm_bounded = bounded < room;
-                    room = bounded;
                 }
+                char vmm_note[64] = "";
+                if (vmm_bounded)
+                    std::snprintf(vmm_note, sizeof vmm_note, ", host VMM limit %.2f GiB",
+                                  (double) vmm_limit / 1073741824.0);
+                if (total > 0)
+                    basalt::log::info("basalt",
+                                      "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
+                                      "%.2f GiB total RAM, %.2f GiB pinnable%s",
+                                      (double) room / 1073741824.0,
+                                      (unsigned long long) detail::kPinnedArenaRoofPercent,
+                                      (double) total / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
+                else
+                    basalt::log::info("basalt",
+                                      "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
+                                      "(no total RAM reading, no roof)%s",
+                                      (double) room / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             }
-            char vmm_note[64] = "";
-            if (vmm_bounded)
-                std::snprintf(vmm_note, sizeof vmm_note, ", host VMM limit %.2f GiB",
-                              (double) vmm_limit / 1073741824.0);
-            if (total > 0)
-                basalt::log::info("basalt",
-                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
-                                  "%.2f GiB total RAM, %.2f GiB pinnable%s",
-                                  (double) room / 1073741824.0,
-                                  (unsigned long long) detail::kPinnedArenaRoofPercent,
-                                  (double) total / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
-            else
-                basalt::log::info("basalt",
-                                  "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
-                                  "(no total RAM reading, no roof)%s",
-                                  (double) room / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             budget_bytes = room;
             synthesized_budget = true;
             budget_hm = hm;
