@@ -307,6 +307,15 @@ public:
     std::vector<uint8_t*> retain_prompt(int layer, const std::vector<int>& rows, uint8_t* ring, size_t bytes, int max_group);
     bool finish_retained(cudaStream_t stream, bool success);
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
+    /// Free and vacant RAM place indices for `layer` (with `ram_table()`, partitions `0..N-1` when settled).
+    std::vector<int32_t> ram_idle_places(int layer) const {
+        std::vector<int32_t> out;
+        if ((size_t) layer < free_places_.size())
+            out.insert(out.end(), free_places_[(size_t) layer].begin(), free_places_[(size_t) layer].end());
+        if ((size_t) layer < vacant_ram_.size())
+            out.insert(out.end(), vacant_ram_[(size_t) layer].begin(), vacant_ram_[(size_t) layer].end());
+        return out;
+    }
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
     /// A prompt may borrow the settled reader between windows. Drain it before returning to decode.
