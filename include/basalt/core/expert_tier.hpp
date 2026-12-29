@@ -131,6 +131,8 @@ public:
     bool attach(std::string& err);
     /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
     bool sparse_down() const { return sparse_down_; }
+    /// Whether any experts stay in the pack file rather than in VRAM or RAM.
+    bool on_file() const { return homes_.file > 0; }
 
     /// Before allocating prompt workspaces, release extension slots. grow restores the planned slots,
     /// most recent displaced experts first, then profile order. Capacity shortfalls leave the extension closed.

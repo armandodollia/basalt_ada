@@ -479,6 +479,12 @@ int main() {
         CHECK(!attn_batch_cacheable(kMaxChunk));
     }
 
+    // With experts in the file, prompts past one short chunk take larger chunks and lend the VRAM tier sooner.
+    CHECK(short_prompt_limit(false) == kShortPrompt);
+    CHECK(short_prompt_limit(true) == kFileLongPrompt);
+    CHECK(lend_tier_from(false) == kLendTierTokens);
+    CHECK(lend_tier_from(true) == kFileLongPrompt);
+
     // One split card can still have a peer. A single STQ layer rules out the whole mixed pack.
     CHECK(adaptive_cpu_allowed(1, false, false, false, 0));
     CHECK(adaptive_cpu_allowed(1, false, false, false, 2));
