@@ -534,20 +534,34 @@ private:
     int32_t take_home_place(int layer, int incoming_e, uint64_t need_bytes);
     /// Whether RAM-copy reclamation is active for the tier (or for `layer`, which also requires CUDA-pinned RAM).
     bool reclaim_copies_active() const {
-        return s_.reclaim_copies && cover_ > 0 && reads_.is_open() && !direct_vram_ssd_ && !shared_held_ &&
-               !s_.diag_tier_frozen && peers_.empty();
+        return s_.reclaim_copies && cover_ > 0 && reads_.is_open() && !visit_reads_ && !direct_vram_ssd_ &&
+               !shared_held_ && !s_.diag_tier_frozen && peers_.empty();
     }
     bool reclaim_copies_layer(int layer) const { return reclaim_copies_active() && cuda_pinned(layer); }
+    bool reclaim_copies_any_layer() const {
+        if (!reclaim_copies_active()) return false;
+        for (int l = 0; l < n_layers_; ++l)
+            if (cuda_pinned(l)) return true;
+        return false;
+    }
     bool home_slot(int32_t slot) const { return homes_.main > 0 && slot < base_slots(); }
+    /// Pop a fitting RAM place from `places` (tightest fit when `tiered`, else back). Return -1 if none fits.
+    int32_t take_from_places(int layer, std::vector<int32_t>& places, uint64_t need_bytes, bool tiered) const;
+    /// Reclaim a duplicate RAM place from a landed, non-leaving card copy outside `busy[0..n_busy)`. Return -1 if none qualifies.
+    int32_t reclaim_card_copy(int layer, uint64_t need_bytes, const int* busy, int n_busy,
+                              const uint8_t* leaving = nullptr);
     /// Return a reserved RAM place on error or duplicate suppression: `free_places_` for home swaps, `vacant_ram_` for copies.
     void return_place(int layer, int32_t place, bool home);
-    /// Reserve a RAM place for a card-only copy `copy_e` leaving VRAM: vacant, extra free (> swap spare), or a strictly
-    /// colder evictable RAM expert. Return -1 if none fits or RAM holds only hotter experts.
-    int32_t take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes);
+    /// Release a promotion's slot, event, stage, and reserved RAM place on CUDA error without publishing it.
+    void abort_pending(const Pending& p);
+    /// Reserve a RAM place for a card-only copy `copy_e` leaving VRAM: vacant, extra free (> swap spare), a non-leaving
+    /// card duplicate, or a strictly colder evictable RAM-only expert. Return -1 if none fits or RAM holds only hotter experts.
+    int32_t take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes,
+                            const uint8_t* leaving = nullptr);
     /// Queue D2H copies back to RAM for card-only copy slots of `layer` before a prompt drops or overwrites them.
     void save_copies(int layer, std::vector<int32_t> slots);
     /// Publish queued `saves_` after `copy_stream_` finishes, or return their RAM places to `vacant_ram_` on error.
-    void land_saves(cudaError_t sync_ce);
+    bool land_saves(cudaError_t sync_ce);
     /// Uniform layers need a spare RAM place when homes move or the tier reads from the file.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
