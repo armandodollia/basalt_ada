@@ -844,6 +844,29 @@ int main() {
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
+    // pick_card_copy: reclaims RAM places of experts landed on the main card, tightest fit first, then hottest (leaves card last)
+    {
+        const int32_t idx[6] = {0, 1, 2, 3, -1, 4};
+        const uint64_t stamp[6] = {10, 50, 40, 90, 100, 30};
+        const uint16_t looks[6] = {2, 8, 8, 12, 15, 4};
+        const bool card[6] = {true, true, true, false, true, true};
+        const auto on_card = [&](int e) { return card[e]; };
+        const auto uniform_cap = [](int32_t) { return uint64_t{0}; };
+        // uniform: skips e=3 (not on card) and e=4 (no RAM place); picks hottest on-card expert (e=1: looks=8, stamp=50 > e=2: stamp=40)
+        CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 0, uniform_cap) == 1);
+        // busy protection skips e=1 -> next hottest on-card is e=2
+        const int busy[] = {1};
+        CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, busy, 1, 100, 10, 0, uniform_cap) == 2);
+        // variable-size classes: tightest fitting place wins even when a wider place holds a hotter expert
+        const uint64_t caps[5] = {4096, 8192, 4096, 4096, 2048};
+        const auto sized_cap = [&](int32_t p) { return caps[(size_t) p]; };
+        // need=3000: e=0 (cap 4096, looks 2) and e=2 (cap 4096, looks 8) beat e=1 (cap 8192, looks 8); hottest 4096 is e=2
+        CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 3000, sized_cap) == 2);
+        // need=6000: only e=1 (cap 8192) fits
+        CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 6000, sized_cap) == 1);
+        // need=9000: nothing fits -> -1
+        CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 9000, sized_cap) == -1);
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

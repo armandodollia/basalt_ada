@@ -62,9 +62,16 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
             res_[base + e] = dst;
             owner_[(size_t) src] = -1;
         };
+        const auto save_cold = [&] {   // before a move writes over their slots: copy_stream_ keeps the order
+            std::vector<int32_t> cold;
+            for (int32_t s : held)
+                if (!hot[(size_t) owner_[(size_t) s]]) cold.push_back(s);
+            save_copies(l, std::move(cold));
+        };
         if (ext_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
+            save_cold();
             int64_t d = xlo;
             for (size_t i = 0; i < nh; ++i) {
                 const int32_t src = held[i];
@@ -100,6 +107,7 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
                 hot[(size_t) e] = 1;
                 if (src < xlo || src >= xlo + kept) outside_hot.push_back(src);
             }
+            save_cold();
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
                 return blob_bytes_at(l, owner_[(size_t) a]) > blob_bytes_at(l, owner_[(size_t) b]);
             });
@@ -146,6 +154,8 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
                     move_slot(src, (int32_t) (xlo + cur_i));
                 }
             }
+        } else {
+            save_cold();
         }
         if (recall_.empty()) recall_.resize((size_t) n_layers_);
         std::vector<int32_t>& r = recall_[(size_t) l];
@@ -158,9 +168,11 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
             owner_[(size_t) s] = -1;
         }
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
+    const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
+    if (ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier ext keep sync: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
     }
+    if (!saves_.empty()) land_saves(ce);
 }
 }  // namespace basalt::core

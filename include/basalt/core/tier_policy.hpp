@@ -641,6 +641,31 @@ inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const u
                                       [](int32_t) { return uint64_t{0}; });
 }
 
+/// The pinned expert whose RAM place costs least to give up because the main card also holds a landed copy (`on_card(e)`),
+/// not in `busy[0..n_busy)`; -1 when none qualifies. Picks the tightest fitting place (`cap_of(idx[e]) >= need_bytes`),
+/// breaking ties by the copy that leaves the card last (`yields_before` on `look_score` / `stamp`).
+template <class OnCard, class CapFn>
+inline int pick_card_copy(const int32_t* idx, OnCard&& on_card, const uint16_t* looks, const uint64_t* stamp,
+                          int n_expert, const int* busy, int n_busy, uint64_t now, uint64_t recent_span,
+                          uint64_t need_bytes, CapFn&& cap_of) {
+    int best = -1;
+    uint64_t best_cap = 0;
+    uint16_t best_score = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0 || !on_card(e)) continue;
+        const uint64_t cap = cap_of(idx[e]);
+        if (cap < need_bytes) continue;
+        if (n_busy > 0 && std::find(busy, busy + n_busy, e) != busy + n_busy) continue;
+        const uint16_t score = looks ? look_score(looks[e], stamp[e], now, recent_span) : 0;
+        if (best < 0 || cap < best_cap || (cap == best_cap && yields_before(best_score, stamp[best], score, stamp[e]))) {
+            best = e;
+            best_cap = cap;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
 /// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
 /// growing above `base_peer`. Candidates that stay at or below `base_peer` strictly free VRAM and never spend reserve.
 inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, uint64_t peer_reserve,
