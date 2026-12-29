@@ -131,6 +131,9 @@ public:
     bool sparse_down() const { return sparse_down_; }
     /// Whether any experts stay in the pack file rather than in VRAM or RAM.
     bool on_file() const { return homes_.file > 0; }
+    int64_t reclaimed_places() const { return reclaimed_; }
+    int64_t demoted_copies() const { return demoted_; }
+    int64_t saved_copies() const { return saved_; }
 
     /// Before allocating prompt workspaces, release extension slots. grow restores the planned slots,
     /// most recent displaced experts first, then profile order. Capacity shortfalls leave the extension closed.
@@ -419,6 +422,11 @@ private:
         int layer, expert, slot, event;
         int out = -1, place = -1;
         int stage = -1;
+        bool home = false;
+    };
+    struct SavedCopy {
+        int layer = 0, expert = 0;
+        int32_t place = -1;
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -522,6 +530,22 @@ private:
     uint64_t max_home_place_cap(int layer) const;
     /// Reserve a fitting free or vacant place, else an evictable expert's place. Return -1 if none fits.
     int32_t take_home_place(int layer, int incoming_e, uint64_t need_bytes);
+    /// Whether RAM-copy reclamation is active for the tier (or for `layer`, which also requires CUDA-pinned RAM).
+    bool reclaim_copies_active() const {
+        return s_.reclaim_copies && cover_ > 0 && reads_.is_open() && !direct_vram_ssd_ && !shared_held_ &&
+               !s_.diag_tier_frozen && peers_.empty();
+    }
+    bool reclaim_copies_layer(int layer) const { return reclaim_copies_active() && cuda_pinned(layer); }
+    bool home_slot(int32_t slot) const { return homes_.main > 0 && slot < base_slots(); }
+    /// Return a reserved RAM place on error or duplicate suppression: `free_places_` for home swaps, `vacant_ram_` for copies.
+    void return_place(int layer, int32_t place, bool home);
+    /// Reserve a RAM place for a card-only copy `copy_e` leaving VRAM: vacant, extra free (> swap spare), or a strictly
+    /// colder evictable RAM expert. Return -1 if none fits or RAM holds only hotter experts.
+    int32_t take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes);
+    /// Queue D2H copies back to RAM for card-only copy slots of `layer` before a prompt drops or overwrites them.
+    void save_copies(int layer, std::vector<int32_t> slots);
+    /// Publish queued `saves_` after `copy_stream_` finishes, or return their RAM places to `vacant_ram_` on error.
+    void land_saves(cudaError_t sync_ce);
     /// Uniform layers need a spare RAM place when homes move or the tier reads from the file.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
     /// The bytes of `layer`'s RAM places: the ones that hold experts, or with the free ones.
@@ -669,6 +693,9 @@ private:
     bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
+    std::vector<SavedCopy> saves_;          ///< card-only copies queued on copy_stream_ back to RAM before prompts
+    bool saves_synced_ = false;             ///< device drained once before the first save_copies D2H in the current batch
+    int64_t reclaimed_ = 0, demoted_ = 0, saved_ = 0;
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
