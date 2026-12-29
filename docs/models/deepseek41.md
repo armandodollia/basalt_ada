@@ -104,8 +104,10 @@ slots beside them adapt. The engine logs which at the start; no flag.
   (hugetlb / transparent huge pages via `MADV_HUGEPAGE`, reading unbuffered where supported) and locks it in RAM once the
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
-- **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
+- **Experts in the file:** The pinned RAM tier caches file experts. On a single card with pinned RAM, demand reads and
+  home swaps first reclaim duplicate RAM places of experts that already have a landed copy on the main card before evicting
+  RAM-only experts, and card-only copies are copied back to RAM behind promotions and before prompt shrinks or lends when a
+  colder or free RAM place fits. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
   STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
   while preserving delayed VRAM promotions. The CPU handles its share and waits for the read before computing each file miss.
   The final TIER report gives the share of GPU bus copies and the count of experts read into RAM.

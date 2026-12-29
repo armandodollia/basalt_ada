@@ -76,6 +76,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
             save_cold();
+            if (tier_failed_) break;
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
             for (size_t i = 0; i < nh; ++i) {
@@ -118,6 +119,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                 if (src < lo || src >= lo + kept) outside_hot.push_back(src);
             }
             save_cold();
+            if (tier_failed_) break;
             // Step 2: place outside hot experts (largest first) via tightest free kept slot or exact BFS augmenting
             // chain executed backwards on copy_stream_ (guaranteed feasible by Berge's Lemma).
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
@@ -180,6 +182,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             }
         } else {
             save_cold();
+            if (tier_failed_) break;
         }
         // Record every expert not retained in the kept prefix (both displaced kept-prefix owners and dropped tails).
         if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -205,7 +208,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
     }
-    if (!saves_.empty()) land_saves(ce);
+    (void) land_saves(ce);
 }
 
 const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {
@@ -654,7 +657,13 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
             const int64_t could = tiered_copies
                 ? fit_tiered_slots(avail, reclaim_room, free_floor_, planned_per_layer_)
                 : core::policy::reclaim_slots(avail, reclaim_room, free_floor_, one_each_, planned_per_layer_);
-            if (could > per_layer_) lend_all();
+            if (could > per_layer_) {
+                lend_all();
+                if (tier_failed_) {
+                    err = s_.name + ": the VRAM expert tier could not be restored safely";
+                    return false;
+                }
+            }
         }
     }
     if (lent_per_layer_ == 0) {
