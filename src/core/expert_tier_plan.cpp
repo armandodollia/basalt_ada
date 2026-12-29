@@ -30,6 +30,14 @@ std::vector<int32_t> slot_run(int64_t lo, int64_t n) {
 void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
     if (!reclaim_copies_layer(layer) || tier_failed_) return;
     const size_t base = (size_t) layer * n_expert_;
+    // Mark every leaving expert (including already-pinned ones) before filtering so take_copy_place never steals a
+    // leaving expert's RAM place for another leaving copy.
+    std::vector<uint8_t> leaving((size_t) n_expert_, 0);
+    for (int32_t s : slots) {
+        if (s < 0 || (size_t) s >= owner_.size() || home_slot(s) || busy_[(size_t) s]) continue;
+        const int32_t o = owner_[(size_t) s];
+        if (o >= 0 && res_[base + o] == s) leaving[(size_t) o] = 1;
+    }
     std::erase_if(slots, [&](int32_t s) {
         if (s < 0 || (size_t) s >= owner_.size() || home_slot(s) || busy_[(size_t) s]) return true;
         const int32_t o = owner_[(size_t) s];
@@ -47,7 +55,7 @@ void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
     for (int32_t s : slots) {
         const int32_t o = owner_[(size_t) s];
         const uint64_t bytes = blob_bytes_at(layer, o);
-        const int32_t place = take_copy_place(layer, /*incoming_e=*/-1, o, bytes);
+        const int32_t place = take_copy_place(layer, /*incoming_e=*/-1, o, bytes, leaving.data());
         if (place < 0) continue;
         // Drain any prior stream reading evicted RAM victims once before the first D2H overwrites a RAM place.
         if (!saves_synced_) {
@@ -64,6 +72,7 @@ void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
         if (ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier save copy: %s", cudaGetErrorString(ce));
             return_place(layer, place, /*home=*/false);
+            saves_synced_ = false;
             tier_failed_ = true;
             return;
         }
@@ -71,23 +80,24 @@ void ExpertTier::save_copies(int layer, std::vector<int32_t> slots) {
     }
 }
 
-void ExpertTier::land_saves(cudaError_t sync_ce) {
+bool ExpertTier::land_saves(cudaError_t sync_ce) {
     saves_synced_ = false;
-    if (saves_.empty()) return;
-    if (sync_ce != cudaSuccess || tier_failed_) {
-        if (sync_ce != cudaSuccess) {
-            basalt::log::error(s_.area.c_str(), "tier save land: %s", cudaGetErrorString(sync_ce));
-            tier_failed_ = true;
-        }
+    if (sync_ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier save land: %s", cudaGetErrorString(sync_ce));
+        tier_failed_ = true;
+    }
+    if (saves_.empty()) return !tier_failed_;
+    if (tier_failed_) {
         for (const SavedCopy& sc : saves_) return_place(sc.layer, sc.place, /*home=*/false);
         saves_.clear();
-        return;
+        return false;
     }
     for (const SavedCopy& sc : saves_) {
         ram_idx_[(size_t) sc.layer * n_expert_ + sc.expert] = sc.place;
         ++saved_;
     }
     saves_.clear();
+    return true;
 }
 
 void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
@@ -320,8 +330,9 @@ void ExpertTier::shrink_ext(int64_t keep_bytes) {
     if (has_deferred_restore()) finish_deferred_restore(/*cancel_queued=*/true);
     settle();
     const int64_t nb = base_slots();
-    for (int l = 0; l < n_layers_; ++l) save_copies(l, slot_run(nb + ext_lo(l), ext_live_n(l)));
-    if (!saves_.empty()) land_saves(cudaStreamSynchronize(copy_stream_));
+    for (int l = 0; l < n_layers_ && !tier_failed_; ++l) save_copies(l, slot_run(nb + ext_lo(l), ext_live_n(l)));
+    if (!saves_.empty()) (void) land_saves(cudaStreamSynchronize(copy_stream_));
+    if (tier_failed_) return;
     for (int l = 0; l < n_layers_; ++l) recall(l, nb + ext_lo(l), ext_live_n(l));
     int64_t kept = 0;
     if (keep_bytes > 0 && !tier_failed_) {
@@ -363,11 +374,12 @@ void ExpertTier::lend_all() {
         return;
     }
     shrink();
-    if (lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
+    if (tier_failed_ || lent_per_layer_ > 0 || !cache_.valid() || homes_.main > 0) return;
     if (has_deferred_restore()) finish_deferred_restore(/*cancel_queued=*/true);
     settle();
-    for (int l = 0; l < n_layers_; ++l) save_copies(l, slot_run(base_lo_[(size_t) l], live_n(l)));
-    if (!saves_.empty()) land_saves(cudaStreamSynchronize(copy_stream_));
+    for (int l = 0; l < n_layers_ && !tier_failed_; ++l) save_copies(l, slot_run(base_lo_[(size_t) l], live_n(l)));
+    if (!saves_.empty()) (void) land_saves(cudaStreamSynchronize(copy_stream_));
+    if (tier_failed_) return;
     for (int l = 0; l < n_layers_; ++l) recall(l, base_lo_[(size_t) l], live_n(l));
     std::fill(res_.begin(), res_.end(), -1);
     owner_.clear();
@@ -505,8 +517,12 @@ bool ExpertTier::rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::s
     // Moving slots to smaller experts can free room for a larger extension. Rebalance once more if it
     // would overfill a layer, then cap it. Only the final layout needs its experts copied back.
     settle();
-    for (int l = 0; l < n_layers_; ++l) save_copies(l, slot_run(base_lo_[(size_t) l], live_n(l)));
-    if (!saves_.empty()) land_saves(cudaStreamSynchronize(copy_stream_));
+    for (int l = 0; l < n_layers_ && !tier_failed_; ++l) save_copies(l, slot_run(base_lo_[(size_t) l], live_n(l)));
+    if (!saves_.empty()) (void) land_saves(cudaStreamSynchronize(copy_stream_));
+    if (tier_failed_) {
+        err = s_.name + ": failed to save VRAM copies before rebalancing";
+        return false;
+    }
     std::fill(res_.begin(), res_.end(), -1);
     for (int pass = 0; pass < 2; ++pass) {
         base_layer_cap_ = std::max<int64_t>(per_layer_, n_expert_ - ext_n_);
@@ -584,6 +600,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (ext_lent_bytes_ > 0) { err = s_.name + ": cannot replan while an ext_ scratch loan is active"; return false; }
     set_free_floor(mib);
     lend_all();
+    if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
