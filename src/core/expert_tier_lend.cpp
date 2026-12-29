@@ -66,9 +66,16 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
             res_[base + e] = dst;
             owner_[(size_t) src] = -1;
         };
+        const auto save_cold = [&] {   // before a move writes over their slots: copy_stream_ keeps the order
+            std::vector<int32_t> cold;
+            for (int32_t s : held)
+                if (!hot[(size_t) owner_[(size_t) s]]) cold.push_back(s);
+            save_copies(l, std::move(cold));
+        };
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
+            save_cold();
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
             for (size_t i = 0; i < nh; ++i) {
@@ -110,6 +117,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                 hot[(size_t) e] = 1;
                 if (src < lo || src >= lo + kept) outside_hot.push_back(src);
             }
+            save_cold();
             // Step 2: place outside hot experts (largest first) via tightest free kept slot or exact BFS augmenting
             // chain executed backwards on copy_stream_ (guaranteed feasible by Berge's Lemma).
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
@@ -170,6 +178,8 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
                     move_slot(src, (int32_t) (lo + cur));
                 }
             }
+        } else {
+            save_cold();
         }
         // Record every expert not retained in the kept prefix (both displaced kept-prefix owners and dropped tails).
         if (recall_.empty()) recall_.resize((size_t) n_layers_);
@@ -190,10 +200,12 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* s
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
         for (int64_t s = nb + ext_lo(l); s < nb + ext_lo(l) + ext_live_n(l); ++s) drop(s);
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
+    const cudaError_t ce = cudaStreamSynchronize(copy_stream_);
+    if (ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
     }
+    if (!saves_.empty()) land_saves(ce);
 }
 
 const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {

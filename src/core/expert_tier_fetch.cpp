@@ -99,22 +99,28 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     }
     const int32_t slot = oldest_slot(layer, homes_too, best, bytes, recent_span);
     if (slot < 0 || best == tick_) return -1;   // every fitting slot is in use by this very lookup
-    const bool home = homes_.main > 0 && slot < base_slots();
+    const bool home = home_slot(slot);
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
-    const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
-    if (home && place < 0) return -1;   // nowhere for the home to go: it stays
+    const bool copy_out = !home && o >= 0 && reclaim_copies_layer(layer) && !pinned(layer, o);
+    const int32_t place = home ? (o >= 0 ? take_home_place(layer, e, home_bytes) : -1)
+                               : (copy_out ? take_copy_place(layer, e, o, home_bytes) : -1);
+    if (home && o >= 0 && place < 0) return -1;   // nowhere for the home to go: it stays
+    const bool save_out = (home && o >= 0) || (copy_out && place >= 0);
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    uint8_t* const home_to = home ? place_ptr(layer, place) : nullptr;
-    const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) {
+    uint8_t* const home_to = save_out ? place_ptr(layer, place) : nullptr;
+    const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, cudaMemcpyKind kind) -> cudaError_t {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
-        for (uint64_t off = 0; off < len; off += piece)
-            cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
+        for (uint64_t off = 0; off < len; off += piece) {
+            const cudaError_t ce = cudaMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
+            if (ce != cudaSuccess) return ce;
+        }
+        return cudaSuccess;
     };
     int stage = -1;
     const uint8_t* dma_src = src;
@@ -127,18 +133,34 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     }
     const int ev = free_events_.back();
     free_events_.pop_back();
-    ++promoted_;
-    if (home) ++promoted_home_;
-    ++claims_;
+    const Pending p{layer, e, slot, ev, save_out ? o : -1, save_out ? place : -1, stage, home};
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place, stage}, dst, dma_src, home_to, bytes, home_bytes};
+        ++promoted_;
+        if (home) ++promoted_home_;
+        ++claims_;
+        Queued q{p, dst, dma_src, home_to, bytes, home_bytes};
         queue_.push_back(q);
         return slot;
     }
-    if (home) pieces(home_to, dst, home_bytes, cudaMemcpyDeviceToHost);   // first: the stream keeps the order
-    pieces(dst, dma_src, bytes, cudaMemcpyHostToDevice);
-    cudaEventRecord(events_[(size_t) ev], stream);
-    pending_.push_back({layer, e, slot, ev, home ? o : -1, place, stage});
+    cudaError_t ce = cudaSuccess;
+    if (save_out) ce = pieces(home_to, dst, home_bytes, cudaMemcpyDeviceToHost);   // first: the stream keeps the order
+    if (ce == cudaSuccess) ce = pieces(dst, dma_src, bytes, cudaMemcpyHostToDevice);
+    if (ce == cudaSuccess) ce = cudaEventRecord(events_[(size_t) ev], stream);
+    if (ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier claim copy: %s", cudaGetErrorString(ce));
+        tier_failed_ = true;
+        (void) cudaStreamSynchronize(stream);
+        owner_[(size_t) slot] = -1;
+        busy_[(size_t) slot] = 0;
+        free_events_.push_back(ev);
+        if (stage >= 0) free_stage_.push_back(stage);
+        if (save_out) return_place(layer, place, home);
+        return -1;
+    }
+    ++promoted_;
+    if (home) ++promoted_home_;
+    ++claims_;
+    pending_.push_back(p);
     return slot;
 }
 
