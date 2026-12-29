@@ -19,6 +19,7 @@
 #include <optional>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -37,6 +38,19 @@
 #include "expert_tier_internal.hpp"
 
 namespace basalt::core {
+
+namespace {
+
+/// Whether the tier's refills of `path` go around the OS file cache (matching `refill_cache` for an automatic tier).
+bool reads_bypass_file_cache(const std::string& path, bool several_cards) {
+    platform::DirectFile probe;
+    std::string ignored;
+    const platform::FileCache mode =
+        several_cards ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+    return probe.open(path, ignored, /*workers=*/1, mode) && probe.bypasses_cache();
+}
+
+}  // namespace
 
 ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {}
 
@@ -401,9 +415,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             const int dev_h = std::min(n_expert_, p.main_homes + p.peer_slots);
             const uint64_t want_bytes = p.any_per_expert ? (dev_h > 0 ? cold_ram_bytes(dev_h) : p.compact_ram_total)
                                                          : (uint64_t) (homes.ram + homes.file + 1) * p.one_each_ram;
-            const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true, want_bytes, cache),
-                hm.available - hm.pinnable);
+            uint64_t keep = core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true,
+                                                  want_bytes, cache);
+            if (!ram_given && reads_bypass_file_cache(s_.path, split_stage() || !peers_.empty()))
+                keep = core::direct_read_keep(keep);
+            keep = core::pinned_cache_keep(keep, hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(p, p.main_homes);
