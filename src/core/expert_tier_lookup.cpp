@@ -73,6 +73,14 @@ void ExpertTier::apply(const PeerMove& m) {
     }
 }
 
+void ExpertTier::abort_pending(const Pending& p) {
+    owner_[(size_t) p.slot] = -1;
+    busy_[(size_t) p.slot] = 0;
+    free_events_.push_back(p.event);
+    if (p.stage >= 0) free_stage_.push_back(p.stage);
+    if (p.out >= 0 && p.place >= 0) return_place(p.layer, p.place, p.home);
+}
+
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
@@ -90,11 +98,7 @@ void ExpertTier::land(int layer) {
         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
             tier_failed_ = true;
-            owner_[(size_t) p.slot] = -1;
-            busy_[(size_t) p.slot] = 0;
-            free_events_.push_back(p.event);
-            if (p.stage >= 0) free_stage_.push_back(p.stage);
-            if (p.out >= 0 && p.place >= 0) return_place(p.layer, p.place, p.home);
+            abort_pending(p);
             continue;
         }
         apply(p);
@@ -131,20 +135,8 @@ void ExpertTier::land_all() {
     if (sync_ok) {
         for (const Pending& p : pending_) apply(p);
     } else {
-        for (const Pending& p : pending_) {
-            owner_[(size_t) p.slot] = -1;
-            busy_[(size_t) p.slot] = 0;
-            free_events_.push_back(p.event);
-            if (p.stage >= 0) free_stage_.push_back(p.stage);
-            if (p.out >= 0 && p.place >= 0) return_place(p.layer, p.place, p.home);
-        }
-        for (const Queued& q : queue_) {
-            owner_[(size_t) q.p.slot] = -1;
-            busy_[(size_t) q.p.slot] = 0;
-            free_events_.push_back(q.p.event);
-            if (q.p.stage >= 0) free_stage_.push_back(q.p.stage);
-            if (q.p.out >= 0 && q.p.place >= 0) return_place(q.p.layer, q.p.place, q.p.home);
-        }
+        for (const Pending& p : pending_) abort_pending(p);
+        for (const Queued& q : queue_) abort_pending(q.p);
         queue_.clear();
     }
     pending_.clear();
@@ -520,41 +512,22 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
-    const bool reclaim = reclaim_copies_layer(layer);
-    const auto on_card = [&](int v) {
-        const int32_t s = res_[base + v];
-        return s >= 0 && !busy_[(size_t) s] && ram_evictable(layer, v);
-    };
     // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
     // leave to, from a duplicate RAM place of an expert landed on the card (when reclaim_copies is on), from a fitting
     // victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
     const auto class_place = [&](int e) -> int32_t {
         const uint64_t need = blob_bytes_at(layer, e);
         const auto cap_of = [&](int32_t s) { return place_cap(layer, s); };
-        const auto take = [&](std::vector<int32_t>& places) -> int32_t {
-            const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
-            if (i == places.size()) return -1;
-            const int32_t s = places[i];
-            places.erase(places.begin() + (ptrdiff_t) i);
-            return s;
-        };
         std::vector<int32_t>& free = free_places_[(size_t) layer];
-        int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
-        if (s < 0 && free.size() > 1) s = take(free);
+        int32_t s = (size_t) layer < vacant_ram_.size() ? take_from_places(layer, vacant_ram_[(size_t) layer], need, true) : -1;
+        if (s < 0 && free.size() > 1) s = take_from_places(layer, free, need, true);
         if (s >= 0) return s;
-        if (reclaim) {
-            const int dup = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks, &stamp_[base], n_expert_,
-                                                         ids, k, tick_, recent_span, need, cap_of);
-            if (dup >= 0) {
-                ++reclaimed_;
-                return std::exchange(ram_idx_[base + dup], -1);
-            }
-        }
+        if (const int32_t dup = reclaim_card_copy(layer, need, ids, k); dup >= 0) return dup;
         const int v = looks
             ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
                                                        tick_, recent_span, need, cap_of)
             : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
-        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
+        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take_from_places(layer, free, need, true);
     };
     read_layer_ = layer;
     blobs_.clear();
@@ -570,7 +543,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             }
             continue;
         }
-        int32_t slot;
+        int32_t slot = -1;
         const uint64_t align_mask = platform::DirectFile::alignment() - 1;
         const uint64_t want_align = blob_off_at(layer, e) & align_mask;
         const auto align_matches = [&](int32_t s) {
@@ -579,46 +552,43 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (tiered_ram(layer)) {
             slot = class_place(e);
             if (slot < 0) continue;
-        } else if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
-            auto& vac = vacant_ram_[(size_t) layer];
-            auto it = std::find_if(vac.rbegin(), vac.rend(), align_matches);
-            if (it != vac.rend()) {
-                slot = *it;
-                vac.erase(std::next(it).base());
-            } else {
-                slot = vac.back();
-                vac.pop_back();
-            }
         } else {
-            int v = -1;
-            if (reclaim) {
-                v = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks, &stamp_[base], n_expert_,
-                                                 ids, k, tick_, recent_span, 0, [](int32_t) { return uint64_t{0}; });
-                if (v >= 0) ++reclaimed_;
+            if ((size_t) layer < vacant_ram_.size() && !vacant_ram_[(size_t) layer].empty()) {
+                auto& vac = vacant_ram_[(size_t) layer];
+                auto it = std::find_if(vac.rbegin(), vac.rend(), align_matches);
+                if (it != vac.rend()) {
+                    slot = *it;
+                    vac.erase(std::next(it).base());
+                } else {
+                    slot = take_from_places(layer, vac, 0, false);
+                }
             }
-            // When blob sizes are not page-aligned, prefer a victim whose place shares the blob's
-            // page offset so middle O_DIRECT pieces land in place without staging copies.
-            if (v < 0 && !has_place_off(layer) && (s_.layers[(size_t) layer].blob_bytes & align_mask) != 0) {
-                const auto busy_free = [&](int cand) {
-                    for (int b = 0; b < k; ++b)
-                        if (ids[b] == cand) return false;
-                    return true;
-                };
-                const auto aligned_evictable = [&](int cand) {
-                    return busy_free(cand) && align_matches(ram_idx_[base + cand]);
-                };
-                v = core::policy::pick_fitting_victim_by_use(
-                    &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
-                    [](int32_t) { return uint64_t{0}; }, aligned_evictable);
+            if (slot < 0) slot = reclaim_card_copy(layer, 0, ids, k);
+            if (slot < 0) {
+                // When blob sizes are not page-aligned, prefer a victim whose place shares the blob's
+                // page offset so middle O_DIRECT pieces land in place without staging copies.
+                int v = -1;
+                if (!has_place_off(layer) && (s_.layers[(size_t) layer].blob_bytes & align_mask) != 0) {
+                    const auto busy_free = [&](int cand) {
+                        for (int b = 0; b < k; ++b)
+                            if (ids[b] == cand) return false;
+                        return true;
+                    };
+                    const auto aligned_evictable = [&](int cand) {
+                        return busy_free(cand) && align_matches(ram_idx_[base + cand]);
+                    };
+                    v = core::policy::pick_fitting_victim_by_use(
+                        &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
+                        [](int32_t) { return uint64_t{0}; }, aligned_evictable);
+                }
+                if (v < 0) {
+                    v = looks
+                        ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                        : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+                }
+                if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+                slot = std::exchange(ram_idx_[base + v], -1);
             }
-            if (v < 0) {
-                v = looks
-                    ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                    : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
-            }
-            if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
-            slot = ram_idx_[base + v];
-            ram_idx_[base + v] = -1;
         }
         ram_idx_[base + e] = slot;
         const auto read = (int) blobs_.size();

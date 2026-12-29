@@ -866,6 +866,12 @@ int main() {
         CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 6000, sized_cap) == 1);
         // need=9000: nothing fits -> -1
         CHECK(pick_card_copy(idx, on_card, looks, stamp, 6, nullptr, 0, 100, 10, 9000, sized_cap) == -1);
+        // looks == nullptr: breaks ties by stamp alone (hottest stamp among on-card experts is e=1 at stamp=50)
+        CHECK(pick_card_copy(idx, on_card, nullptr, stamp, 6, nullptr, 0, 100, 10, 0, uniform_cap) == 1);
+        // active recent_span boost: e=5 has lower looks (7) than e=1 (8), but stamp=95 within recent_span=10 lifts its score to 9 > 8
+        const uint16_t recent_looks[6] = {2, 8, 8, 12, 15, 7};
+        const uint64_t recent_stamp[6] = {10, 50, 40, 90, 100, 95};
+        CHECK(pick_card_copy(idx, on_card, recent_looks, recent_stamp, 6, nullptr, 0, 100, 10, 0, uniform_cap) == 5);
     }
 
     if (g_fail) return 1;

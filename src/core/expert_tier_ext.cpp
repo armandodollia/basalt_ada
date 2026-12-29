@@ -72,6 +72,7 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
             save_cold();
+            if (tier_failed_) break;
             int64_t d = xlo;
             for (size_t i = 0; i < nh; ++i) {
                 const int32_t src = held[i];
@@ -108,6 +109,7 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
                 if (src < xlo || src >= xlo + kept) outside_hot.push_back(src);
             }
             save_cold();
+            if (tier_failed_) break;
             std::stable_sort(outside_hot.begin(), outside_hot.end(), [&](int32_t a, int32_t b) {
                 return blob_bytes_at(l, owner_[(size_t) a]) > blob_bytes_at(l, owner_[(size_t) b]);
             });
@@ -156,6 +158,7 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
             }
         } else {
             save_cold();
+            if (tier_failed_) break;
         }
         if (recall_.empty()) recall_.resize((size_t) n_layers_);
         std::vector<int32_t>& r = recall_[(size_t) l];
@@ -173,6 +176,6 @@ void ExpertTier::keep_hottest_ext(const std::vector<int64_t>& keep_ext) {
         basalt::log::error(s_.area.c_str(), "tier ext keep sync: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
     }
-    if (!saves_.empty()) land_saves(ce);
+    (void) land_saves(ce);
 }
 }  // namespace basalt::core

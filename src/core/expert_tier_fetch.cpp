@@ -150,11 +150,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         basalt::log::error(s_.area.c_str(), "tier claim copy: %s", cudaGetErrorString(ce));
         tier_failed_ = true;
         (void) cudaStreamSynchronize(stream);
-        owner_[(size_t) slot] = -1;
-        busy_[(size_t) slot] = 0;
-        free_events_.push_back(ev);
-        if (stage >= 0) free_stage_.push_back(stage);
-        if (save_out) return_place(layer, place, home);
+        abort_pending(p);
         return -1;
     }
     ++promoted_;
