@@ -49,6 +49,11 @@ constexpr int kCpuShareRows = 12288;               // pre-allocated pinned CPU o
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
+constexpr int kLendTierTokens = 4096;              // a prompt this long reads without the VRAM tier, in larger chunks
+constexpr int kFileLongPrompt = kShortChunk;       // with experts in the file, prompts past one short chunk go to larger chunks
+
+inline constexpr int short_prompt_limit(bool on_file) { return on_file ? kFileLongPrompt : kShortPrompt; }
+inline constexpr int lend_tier_from(bool on_file) { return on_file ? kFileLongPrompt : kLendTierTokens; }
 
 /// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
 /// without reallocating (short prompts cap their reusable chunk at `kShortChunk` even for prompts up to `kShortPrompt`).
