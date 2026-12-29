@@ -96,12 +96,21 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         return;
     }
     const float* sc = scores + qi * max_blocks;
-    const int64_t nb = n_bid + 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    // The tail is always selected and its cells come last, so only the complete blocks are ranked: a tail test per key
+    // costs spilled registers.
+    const int64_t nb = n_bid, tail = n_kv - n_bid * R, want = width - tail;
+    if (t < tail) out[want + t] = (int32_t) (n_bid * R + t);
+    auto is_tail = [](int64_t) { return false; };
+#else
+    const int64_t nb = n_bid + 1, want = width;
+    auto is_tail = [&](int64_t b) { return b == n_bid; };
+#endif
     const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
-    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? block_order_key(sc[b0 + j], b0 + j == n_bid) : 0u;
+    for (int j = 0; j < PER; ++j) key[j] = (b0 + j < b1) ? block_order_key(sc[b0 + j], is_tail(b0 + j)) : 0u;
     auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
     uint32_t prefix = 0;
     int above = 0;
@@ -125,14 +134,14 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             hist[0][t] = s;
         }
         __syncthreads();
-        if (warp == 0) choose_topk_digit(hist[0], width, above, s_digit, s_above);
+        if (warp == 0) choose_topk_digit(hist[0], want, above, s_digit, s_above);
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
         __syncthreads();
     }
     const uint32_t thr = prefix;
-    const int64_t eq_budget = width - above;
+    const int64_t eq_budget = want - above;
     int gt = 0, eq = 0;
 #pragma unroll
     for (int j = 0; j < PER; ++j) {
