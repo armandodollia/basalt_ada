@@ -91,6 +91,11 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
                           direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+    if (reclaim_copies_active())
+        basalt::log::info(s_.area.c_str(),
+                          "TIER %s: %lld RAM places taken from experts the main card held, %lld copies back to RAM behind "
+                          "promotions and %lld before prompts",
+                          tag, (long long) reclaimed_, (long long) demoted_, (long long) saved_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
