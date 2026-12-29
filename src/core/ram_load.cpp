@@ -127,6 +127,13 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*host_vmm=*/false, /*current_only=*/false);
 }
 
+bool host_pin_one_card() {
+    if constexpr (!platform::kBoundHostRegistration || !platform::kPreferHostVmm) return false;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return count == 1;
+}
+
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices, const std::vector<int>* devices) {
     return query_host_pin_budget(limit, why, /*host_vmm=*/true, /*current_only=*/!all_devices, devices);
 }
@@ -517,6 +524,34 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
     return extra;
 }
 
+bool host_vmm_pin_room(uint64_t& room) {
+    room = 0;
+    if constexpr (!platform::kPreferHostVmm) return false;
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxTrackedDevices) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::string why;
+    if (!host_vmm_pin_budget(room, why)) return false;
+    const HostVmmTrack& track = g_host_vmm_dev[dev];
+    if (track.pinned > 0) {
+        if (track.budget_known)
+            room = std::min(room, track.initial_budget > track.pinned ? track.initial_budget - track.pinned : 0);
+        return true;
+    }
+    if (platform::kBoundHostRegistration && !host_pin_one_card()) {
+        size_t vf = 0, vt = 0, nf = 0;
+        if (cudaMemGetInfo(&vf, &vt) != cudaSuccess) { (void) cudaGetLastError(); room = 0; return true; }
+        MappedVram vram;
+        const bool nvml_ok = nvml_device_memory(nf, vt);
+        vram.add(dev, (uint64_t) vf, nvml_ok, (uint64_t) nf);
+        room = std::min(room, vram.pin_limit());
+    }
+    return true;
+}
+
 RamAllocation::~RamAllocation() { reset(); }
 
 RamAllocation::RamAllocation(RamAllocation&& other) noexcept { *this = std::move(other); }
@@ -571,7 +606,10 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                 if constexpr (platform::kBoundHostRegistration) {
                     MappedVram vram;
                     if (min_mapped_vram(vram)) {
-                        const uint64_t vram_cap = vram.pin_limit();
+                        // One card takes the driver's budget alone: the share of free VRAM was set for pages several
+                        // cards map, and it would leave experts in files beside free RAM. The check after the
+                        // allocation still rolls back a pin the card cannot hold.
+                        const uint64_t vram_cap = host_pin_one_card() ? ~uint64_t(0) : vram.pin_limit();
                         track.initial_vram_ok = true;
                         track.initial_has_nvml = vram.has_nvml;
                         track.initial_nvml_free = vram.nvml;
