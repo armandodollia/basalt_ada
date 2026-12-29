@@ -122,6 +122,13 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
+/// A driver that bounds page-locked memory itself (WDDM, pinned through host VMM) with one visible card: its reported
+/// budget bounds a pin there, not the shares of total RAM that were met with several cards.
+bool host_pin_one_card();
+/// What RamAllocation::allocate would still pin through host VMM for the current card now: its budget, with several
+/// cards the bound from the card's free VRAM, and what was pinned since the first piece.
+/// False where host VMM is not used or no budget is reported.
+bool host_vmm_pin_room(uint64_t& room);
 /// What a small buffer pinned once the RAM tier is in may take: the least that budget and the limits the tier's host VMM keeps to (the
 /// cards' free memory sets one) still leave; none once the driver refused it an allocation. Beside a tier in one card's host VMM the
 /// reserve's cushion for delayed usage updates counts as left. False when neither is known.
