@@ -105,7 +105,7 @@ class Caps(unittest.TestCase):
                              {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
                               "reasoning_effort_rejected": ["minimal", "max"]})
             self.assertEqual(props("/props?model=ds")[1]["chat_template_caps"],
-                             {**DeepSeek41.caps, "reasoning_effort_levels": ["low", "high", "max"],
+                             {**DeepSeek41.caps, "reasoning_effort_levels": ["low", "medium", "high", "max"],
                               "reasoning_effort_rejected": ["minimal", "xhigh"]})
             self.assertEqual(props("/props")[1]["chat_template_caps"],
                              {**Qwen.caps, "reasoning_effort_levels": ["low", "medium", "xhigh"],
