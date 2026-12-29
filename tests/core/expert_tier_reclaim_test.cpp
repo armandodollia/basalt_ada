@@ -139,15 +139,22 @@ void test_uniform_copies_only(float* h_rows) {
         return s;
     };
 
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    CHECK(core::device_memory(-1, free_b, total_b, why));
+
     // Guard check: reclaim_copies=false never reclaims or demotes.
     {
         auto tier = std::make_unique<core::ExpertTier>(make_spec(false));
         core::LoadPlan plan;
         core::ExpertTier::Reserve res;
+        res.homes = free_b;   // force copies-only (homes_.main == 0) with 6 VRAM copy slots
         std::string err;
         CHECK(tier->open(res, h_rows, plan, err));
         core::Loader loader;
         CHECK(loader.run(plan, err) && tier->attach(err));
+        CHECK(tier->main_card_homes() == 0);
+        CHECK(tier->slots() == (int64_t) kLayers * 6);
         std::vector<uint8_t> buf((size_t) blob);
         const int32_t misses[4] = {12, 13, 14, 15};
         tier->begin_token(1);
@@ -163,10 +170,13 @@ void test_uniform_copies_only(float* h_rows) {
         auto tier = std::make_unique<core::ExpertTier>(make_spec(true));
         core::LoadPlan plan;
         core::ExpertTier::Reserve res;
+        res.homes = free_b;   // force copies-only (homes_.main == 0) with 6 VRAM copy slots
         std::string err;
         CHECK(tier->open(res, h_rows, plan, err));
         core::Loader loader;
         CHECK(loader.run(plan, err) && tier->attach(err));
+        CHECK(tier->main_card_homes() == 0);
+        CHECK(tier->slots() == (int64_t) kLayers * 6);
         std::vector<uint8_t> buf((size_t) blob);
 
         // Warm RAM-only experts 6..11 slightly, then read 6 SSD experts 12..17.
@@ -264,12 +274,13 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
     CHECK(fd >= 0);
     if (fd < 0) return;
 
-    // Reserve enough VRAM during open() so base homes take ~4 slots/layer and attach() grows ext_ copy slots up to 12.
+    // Reserve enough VRAM during open() so base homes take ~4 slots/layer (< 4 MiB kVmmHeadroom) and attach() grows ext_ copy slots up to 12.
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     CHECK(core::device_memory(-1, free_b, total_b, why));
     const uint64_t a_xl = (l_xl.bytes + 255) / 256 * 256;
-    const uint64_t base_budget = (uint64_t) kLayers * 4ull * a_xl + (16ull << 20);
+    const uint64_t one_each = (uint64_t) kLayers * a_xl;
+    const uint64_t base_budget = 4ull * one_each + one_each / 2;
     core::ExpertTier::Reserve res;
     res.homes = free_b > base_budget ? free_b - base_budget : 0;
 
@@ -299,6 +310,7 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
     core::Loader loader;
     CHECK(loader.run(plan, err) && tier->attach(err));
     CHECK(tier->spill().experts > 0);
+    CHECK(tier->main_card_homes() > 0 && tier->main_card_homes() < 12);
     CHECK(tier->slots() == (int64_t) kLayers * 12);   // base homes + ext_ copies both open
 
     std::vector<uint8_t> buf((size_t) l_xl.bytes);
@@ -331,6 +343,7 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
     tier->settle();
     verify_all_bytes(*tier, layers, data, l_xl.bytes);
     CHECK(tier->reclaimed_places() > 0);
+    CHECK(tier->demoted_copies() > 0);
     CHECK(tier->saved_copies() > 0);
 
     platform::close_fd(fd);
