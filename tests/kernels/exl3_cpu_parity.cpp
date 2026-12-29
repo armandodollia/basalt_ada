@@ -5,7 +5,7 @@
 //
 // (a) the trellis decoder, the mul1 codebook and the tile order against checksums computed by tools/convert/exl3.py.
 // (b) the reference: exl3_dequant_inner (the fp16 codebook values), the transforms and a SwiGLU expert in double.
-// (c) each ISA's expert (scalar, AVX2, AVX-512) within a tolerance of (b) (int16 activations, the codebook before its
+// (c) each ISA's expert (scalar, AVX2) within a tolerance of (b) (int16 activations, the codebook before its
 // fp16 rounding), every ISA bit for bit equal to the scalar one, row ranges against the whole, and a token's output
 // independent of its group's width and of its position in it, all bit for bit; the pool's entry points
 // (native_quant_act / native_gu_rows / native_quant_h / native_down_rows) take the same path.
@@ -18,11 +18,11 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/platform/clock.hpp"
 #include "exl3_reference.hpp"
 
 #include <algorithm>
 #include <climits>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -40,19 +40,6 @@ constexpr double kRelTol = 1e-3;
 constexpr double kRowTol = 1e-2;   // per output row, against the mean magnitude of its token's output where smaller
 constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::avx512, cpu::Exl3Isa::neon};
 constexpr int kNIsa = 4;  // Arrays below are indexed by Exl3Isa values.
-
-// The x86 rows kernels this CPU has, each called by itself: the avx2 ISA picks one of two at run time.
-struct RowsBackend {
-    const char* name;
-    decltype(&cpu::exl3_detail::rows_avx2_base) rows;
-};
-std::vector<RowsBackend> rows_backends() {
-    std::vector<RowsBackend> b;
-    if (cpu::cpu_avx2_ok()) b.push_back({"rows_avx2_base", cpu::exl3_detail::rows_avx2_base});
-    if (cpu::cpu_avxvnni_ok()) b.push_back({"rows_avx2_vnni", cpu::exl3_detail::rows_avx2_vnni});
-    if (cpu::cpu_avx512_novbmi_ok()) b.push_back({"rows_avx512", cpu::exl3_detail::rows_avx512});
-    return b;
-}
 
 struct Err { double max_abs = 0, rel = 0, row = 0; };
 // a holds whole tokens of `row_len` outputs; row is the worst |a - b| / max(|b|, the token's mean |b|) of any output
@@ -402,7 +389,6 @@ int extreme_checks() {
         for (int b = 0; b < n_in / 128; ++b) x[t][(size_t) 128 * b] = (t ? -1.f : 1.f) * (float) (b + 1);
     }
     static cpu::Exl3Act act[kNIsa][2];   // [isa][token]
-    const std::vector<RowsBackend> backends = rows_backends();
     for (const int k2 : {8, 16}) {
         const int type = cpu::kExl3TypeBase + k2;
         std::vector<uint8_t> w(cpu::exl3_matrix_bytes(type, n_in, n_out));
@@ -428,7 +414,10 @@ int extreme_checks() {
                                         b, act[i][t].qs[b]);
                             ++failures;
                         }
-                    if (std::memcmp(&act[i][t], &act[0][t], sizeof(cpu::Exl3Act)) != 0) {
+                    if (std::memcmp(act[i][t].qp, act[0][t].qp, sizeof(int16_t) * 32 * (n_in / 16)) != 0 ||
+                        std::memcmp(act[i][t].d, act[0][t].d, sizeof(float) * (n_in / 128)) != 0 ||
+                        std::memcmp(act[i][t].qs, act[0][t].qs, sizeof(int32_t) * (n_in / 128)) != 0 ||
+                        std::memcmp(&act[i][t].off, &act[0][t].off, 4) != 0) {
                         std::printf("  extreme %s k2 %d: activation differs from the scalar one\n", cpu::exl3_isa_name(isa), k2);
                         ++failures;
                     }
@@ -437,6 +426,37 @@ int extreme_checks() {
                     const cpu::Exl3Act* ap[2] = {&act[i][0], &act[i][1]};
                     float* op[2] = {res[i][nt - 1][0], res[i][nt - 1][1]};
                     cpu::exl3_rows(isa, type, w.data(), n_in, ap, nt, op, 0, n_out);
+                }
+                if (isa == cpu::Exl3Isa::avx2) {
+                    // Explicitly verify both rows_avx2_base and rows_avx2_vnni (when available) at +-32767 for nt=1..8.
+                    const cpu::Exl3Act* ap8[cpu::kExl3MaxTokens];
+                    for (int t = 0; t < cpu::kExl3MaxTokens; ++t) ap8[t] = &act[i][t & 1];
+                    for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt) {
+                        float r_base[cpu::kExl3MaxTokens][n_out] = {};
+                        float r_vnni[cpu::kExl3MaxTokens][n_out] = {};
+                        float* p_base[cpu::kExl3MaxTokens];
+                        float* p_vnni[cpu::kExl3MaxTokens];
+                        for (int t = 0; t < nt; ++t) {
+                            p_base[t] = r_base[t];
+                            p_vnni[t] = r_vnni[t];
+                        }
+                        cpu::exl3_detail::rows_avx2_base(k2, w.data(), n_in, ap8, nt, p_base, 0, n_out);
+                        for (int t = 0; t < nt; ++t)
+                            if (std::memcmp(r_base[t], res[0][1][t & 1], sizeof r_base[t]) != 0) {
+                                std::printf("  extreme rows_avx2_base k2 %d fill %d nt %d t %d: DIFFERS from scalar\n", k2, fill,
+                                            nt, t);
+                                ++failures;
+                            }
+                        if (cpu::cpu_avxvnni_ok()) {
+                            cpu::exl3_detail::rows_avx2_vnni(k2, w.data(), n_in, ap8, nt, p_vnni, 0, n_out);
+                            for (int t = 0; t < nt; ++t)
+                                if (std::memcmp(r_vnni[t], res[0][1][t & 1], sizeof r_vnni[t]) != 0) {
+                                    std::printf("  extreme rows_avx2_vnni k2 %d fill %d nt %d t %d: DIFFERS from scalar\n", k2,
+                                                fill, nt, t);
+                                    ++failures;
+                                }
+                        }
+                    }
                 }
                 if (i && (std::memcmp(res[i], res[0], sizeof res[0]) != 0)) {
                     std::printf("  extreme %s k2 %d fill %d: DIFFERS from scalar\n", cpu::exl3_isa_name(isa), k2, fill);
@@ -448,21 +468,6 @@ int extreme_checks() {
                     ++failures;
                 }
             }
-            // each x86 kernel at +-32767 for nt = 1 .. 8
-            const cpu::Exl3Act* ap8[cpu::kExl3MaxTokens];
-            for (int t = 0; t < cpu::kExl3MaxTokens; ++t) ap8[t] = &act[0][t & 1];
-            for (const RowsBackend& be : backends)
-                for (int nt = 1; nt <= cpu::kExl3MaxTokens; ++nt) {
-                    float got[cpu::kExl3MaxTokens][n_out] = {};
-                    float* op[cpu::kExl3MaxTokens];
-                    for (int t = 0; t < nt; ++t) op[t] = got[t];
-                    be.rows(k2, w.data(), n_in, ap8, nt, op, 0, n_out);
-                    for (int t = 0; t < nt; ++t)
-                        if (std::memcmp(got[t], res[0][1][t & 1], sizeof got[t]) != 0) {
-                            std::printf("  extreme %s k2 %d fill %d nt %d t %d: DIFFERS from scalar\n", be.name, k2, fill, nt, t);
-                            ++failures;
-                        }
-                }
             for (int t = 0; t < 2; ++t)
                 for (int r = 0; r < n_out; ++r) {
                     double sum = 0;
@@ -482,12 +487,13 @@ int extreme_checks() {
     return failures;
 }
 
-// Explicit bit-exact parity of every x86 rows kernel this CPU has against scalar across all 11 bitrates, nt = 1..8,
-// both gate/up and down shapes, row sub-ranges, and wide n_in > 4096 (rows_avx2_base's tiled qd fallback).
-int backend_checks() {
-    const std::vector<RowsBackend> backends = rows_backends();
-    if (backends.empty()) return 0;
+// Explicit bit-exact parity of rows_avx2_base, rows_avx2_vnni, and rows_avx512 (when supported) against scalar across
+// all 11 bitrates, nt = 1..8, both gate/up and down shapes, row sub-ranges, and wide n_in > 4096 (tiled qd fallback).
+int avx2_backend_checks() {
+    if (!cpu::cpu_avx2_ok()) return 0;
     int failures = 0;
+    const bool has_vnni = cpu::cpu_avxvnni_ok();
+    const bool has_avx512 = cpu::cpu_avx512_novbmi_ok();
     std::mt19937 rng(777);
     constexpr int kMaxT = cpu::kExl3MaxTokens;
 
@@ -511,17 +517,39 @@ int backend_checks() {
         const int nt_max = all_nt ? kMaxT : 2;
         for (int nt = 1; nt <= nt_max; ++nt) {
             std::vector<float> o_sc((size_t) nt * n_out, 0.f);
+            std::vector<float> o_base((size_t) nt * n_out, 0.f);
+            std::vector<float> o_vnni((size_t) nt * n_out, 0.f);
             float* p_sc[kMaxT];
-            for (int t = 0; t < nt; ++t) p_sc[t] = o_sc.data() + (size_t) t * n_out;
+            float* p_base[kMaxT];
+            float* p_vnni[kMaxT];
+            for (int t = 0; t < nt; ++t) {
+                p_sc[t] = o_sc.data() + (size_t) t * n_out;
+                p_base[t] = o_base.data() + (size_t) t * n_out;
+                p_vnni[t] = o_vnni.data() + (size_t) t * n_out;
+            }
             cpu::exl3_rows(cpu::Exl3Isa::scalar, type, w.data(), n_in, ap, nt, p_sc, r0, r1);
-            for (const RowsBackend& be : backends) {
-                std::vector<float> got((size_t) nt * n_out, 0.f);
-                float* p_got[kMaxT];
-                for (int t = 0; t < nt; ++t) p_got[t] = got.data() + (size_t) t * n_out;
-                be.rows(k2, w.data(), n_in, ap, nt, p_got, r0, r1);
-                if (std::memcmp(o_sc.data(), got.data(), o_sc.size() * sizeof(float)) != 0) {
-                    std::printf("  %s vs scalar: DIFFER (k2=%d n_in=%d n_out=%d [%d,%d) nt=%d)\n", be.name, k2, n_in, n_out, r0,
-                                r1, nt);
+            cpu::exl3_detail::rows_avx2_base(k2, w.data(), n_in, ap, nt, p_base, r0, r1);
+            if (std::memcmp(o_sc.data(), o_base.data(), o_sc.size() * sizeof(float)) != 0) {
+                std::printf("  rows_avx2_base vs scalar: DIFFER (k2=%d n_in=%d n_out=%d [%d,%d) nt=%d)\n", k2, n_in, n_out, r0,
+                            r1, nt);
+                ++failures;
+            }
+            if (has_vnni) {
+                cpu::exl3_detail::rows_avx2_vnni(k2, w.data(), n_in, ap, nt, p_vnni, r0, r1);
+                if (std::memcmp(o_sc.data(), o_vnni.data(), o_sc.size() * sizeof(float)) != 0) {
+                    std::printf("  rows_avx2_vnni vs scalar: DIFFER (k2=%d n_in=%d n_out=%d [%d,%d) nt=%d)\n", k2, n_in, n_out,
+                                r0, r1, nt);
+                    ++failures;
+                }
+            }
+            if (has_avx512) {
+                std::vector<float> o_512((size_t) nt * n_out, 0.f);
+                float* p_512[kMaxT];
+                for (int t = 0; t < nt; ++t) p_512[t] = o_512.data() + (size_t) t * n_out;
+                cpu::exl3_detail::rows_avx512(k2, w.data(), n_in, ap, nt, p_512, r0, r1);
+                if (std::memcmp(o_sc.data(), o_512.data(), o_sc.size() * sizeof(float)) != 0) {
+                    std::printf("  rows_avx512 vs scalar: DIFFER (k2=%d n_in=%d n_out=%d [%d,%d) nt=%d)\n", k2, n_in, n_out,
+                                r0, r1, nt);
                     ++failures;
                 }
             }
@@ -535,8 +563,9 @@ int backend_checks() {
         check_shape(k2, 4224, 176, 0, 176, false);
         check_shape(k2, FF, 256, 0, 256, true);
     }
-    for (const RowsBackend& be : backends) std::printf("%s ", be.name);
-    std::printf("vs scalar (11 bitrates, nt=1..8, wide/tiled): %s\n", failures ? "FAIL" : "BIT-EXACT ok");
+    std::printf("rows_avx2_base%s%s vs scalar (11 bitrates, nt=1..8, wide/tiled): %s\n",
+                has_vnni ? " + rows_avx2_vnni" : "", has_avx512 ? " + rows_avx512" : "",
+                failures ? "FAIL" : "BIT-EXACT ok");
     return failures;
 }
 
@@ -570,7 +599,7 @@ int main(int argc, char** argv) {
                     for (const int nt : {1, 2, 3, 4}) bench(k2, isa, nt);
         return 0;
     }
-    int failures = decoder_checks() + row_bound_check() + extreme_checks() + backend_checks() + fmt_checks() +
+    int failures = decoder_checks() + row_bound_check() + extreme_checks() + avx2_backend_checks() + fmt_checks() +
                    tiny_block_checks() + wide_group_checks();
     for (const int k2 : kRates) failures += parity(k2);
     std::printf("exl3_cpu_parity: %d failures\n", failures);

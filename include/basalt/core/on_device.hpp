@@ -5,27 +5,20 @@
 
 #include <cuda_runtime.h>
 
-#include "basalt/log.hpp"
-
 namespace basalt::core {
 
 struct OnDevice {
     int previous = -1;
-    /// Not cudaSuccess: `device` is not current, and a call that means the current device reaches another one.
-    cudaError_t status = cudaSuccess;
+    bool selected = false;
     explicit OnDevice(int device) {
-        if (device < 0) return;
+        if (device < 0) { selected = true; return; }
         int cur = 0;
-        status = cudaGetDevice(&cur);
-        if (status != cudaSuccess || cur == device) return;
-        status = cudaSetDevice(device);
-        if (status == cudaSuccess) previous = cur;
+        if (cudaGetDevice(&cur) != cudaSuccess) return;
+        if (cur == device) { selected = true; return; }
+        if (cudaSetDevice(device) == cudaSuccess) { previous = cur; selected = true; }
     }
-    ~OnDevice() {
-        if (previous < 0) return;
-        const cudaError_t e = cudaSetDevice(previous);   // a failure stays the thread's last error too, for its next launch
-        if (e != cudaSuccess) basalt::log::error("basalt", "cannot make GPU %d current again: %s", previous, cudaGetErrorString(e));
-    }
+    ~OnDevice() { if (previous >= 0) cudaSetDevice(previous); }
+    bool ok() const { return selected; }
     OnDevice(const OnDevice&) = delete;
     OnDevice& operator=(const OnDevice&) = delete;
 };

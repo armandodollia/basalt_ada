@@ -54,6 +54,10 @@ jobs:
 
   build:
     needs: changelog
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -100,13 +104,16 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
-      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
-      - name: Every model is in the build
+      - name: Check release registrations against the non-deprecated models
         run: |
-          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          want=$(awk -F '[ ()]+' '
+            $2 == "BASALT_BUILTIN_MODELS" { for (i = 3; i < NF; i++) known[$i] = 1 }
+            $2 == "BASALT_DEPRECATED_MODELS" { for (i = 3; i < NF; i++) deprecated[$i] = 1 }
+            END { for (m in known) if (!(m in deprecated)) print m }
+          ' cmake/models.cmake | sort)
           have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
           if [ -z "$want" ] || [ "$want" != "$have" ]; then
-            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            echo "the build registers [${have//$'\n'/ }], expected [${want//$'\n'/ }]" >&2
             exit 1
           fi
 
@@ -115,6 +122,24 @@ jobs:
 
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+
+      # The attestation names the run's commit as the source. A rebuild started from main with an older tag builds another
+      # one, so its archives go out without an attestation; start it with `--ref <tag>` to get one.
+      - name: Compare the built commit with the run's
+        id: source
+        run: |
+          built=$(git rev-parse HEAD)
+          if [ "$built" = "$GITHUB_SHA" ]; then
+            echo "attest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::built $built, but the run is on $GITHUB_SHA: no provenance attestation (start the rebuild with --ref $TAG)"
+          fi
+
+      - name: Attest build provenance
+        if: steps.source.outputs.attest == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

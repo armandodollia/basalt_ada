@@ -17,6 +17,7 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
         n.hits += t->hits();
         n.lookups += t->lookups();
         n.offloaded += t->offloaded();
+        n.peer += t->peer_lookups();
         n.files += t->file_lookups();
     }
     return n;
@@ -68,46 +69,28 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
            " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill);
 }
 
-ExpertTier::CopyCount ExpertTier::copy_count() const {
-    CopyCount c;
-    for (int l = 0; l < n_layers_; ++l)
-        for (int e = 0; e < n_expert_; ++e) {
-            const int32_t s = res_[(size_t) l * n_expert_ + e];
-            if (s < 0 || home_slot(s)) continue;
-            (pinned(l, e) ? c.in_ram : c.card_only) += 1;
-            (pinned(l, e) ? c.in_ram_bytes : c.card_only_bytes) += blob_bytes_at(l, e);
-        }
-    return c;
-}
-
 void ExpertTier::report(const char* tag) const {
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
-    basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
+    basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%, home claims %lld", tag,
                  (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                  100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
                  100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
-                 100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
+                 100.0 * (double) bus_share_[1].load(std::memory_order_relaxed), (long long) promoted_home_);
     if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
         const double ms = pl->ms_multi_gu + pl->ms_multi_down;
         basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
+    // The join may already have waited for CPU rows. This counts only time spent polling each peer stream.
+    for (const auto& peer : peers_) {
+        if (peer && peer->ms_wait > 0)
+            basalt::log::info(s_.area.c_str(), "TIER %s: host wait for peer GPU %d stream: %.1f ms", tag, peer->device(), peer->ms_wait);
+    }
     if (reads_.is_open())
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
-                          direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
+                          direct_vram_ssd_ ? "the staging ring" : visit_reads_ ? "the RAM tier by the windows" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
-    if (reads_.is_open() && cover_ > 0) {
-        const CopyCount c = copy_count();
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld main card copies also in RAM (%.2f GiB), %lld without a RAM place (%.2f GiB)", tag,
-                          (long long) c.in_ram, (double) c.in_ram_bytes / 1073741824.0, (long long) c.card_only,
-                          (double) c.card_only_bytes / 1073741824.0);
-    }
-    if (reclaim_)
-        basalt::log::info(s_.area.c_str(),
-                          "TIER %s: %lld RAM places taken from experts the main card held, %lld copies back to RAM behind "
-                          "promotions and %lld before prompts",
-                          tag, (long long) reclaimed_, (long long) demoted_, (long long) saved_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
