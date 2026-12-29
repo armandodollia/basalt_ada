@@ -132,6 +132,9 @@ struct ExpertTierSpec {
     /// While the RAM tier caches the file, stage ready pinned RAM hits through non-evicting fetch_scratch under the
     /// adaptive PCIe/CPU split.
     bool fetch_spill_hits = false;
+    /// While the RAM tier caches the file, let file reads and home swaps reclaim RAM places of experts that already have
+    /// a landed copy on the main card first, copying card-only experts back to RAM behind promotions and before prompts.
+    bool reclaim_copies = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized

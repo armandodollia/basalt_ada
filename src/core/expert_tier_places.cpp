@@ -169,11 +169,74 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
     // The file still holds the victim. Protect the incoming copy and any other active readers.
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    if (reclaim_copies_layer(layer)) {
+        const auto on_card = [&](int v) {
+            const int32_t s = res_[base + v];
+            return s >= 0 && !busy_[(size_t) s] && ram_evictable(layer, v);
+        };
+        const int busy_id = incoming_e;
+        const int dup = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks, &stamp_[base], n_expert_,
+                                                     incoming_e >= 0 ? &busy_id : nullptr, incoming_e >= 0 ? 1 : 0,
+                                                     tick_, recent_span, need_bytes, cap_of);
+        if (dup >= 0) {
+            ++reclaimed_;
+            return std::exchange(ram_idx_[base + dup], -1);
+        }
+    }
     const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
     const int best = core::policy::pick_fitting_victim_by_use(
-        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
-        need_bytes, cap_of, evictable);
+        &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, need_bytes, cap_of, evictable);
     return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
+}
+
+int32_t ExpertTier::take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes) {
+    if (!reclaim_copies_layer(layer)) return -1;
+    const bool tiered = tiered_ram(layer);
+    const uint64_t need = tiered ? need_bytes : 0;
+    const auto cap_of = [&](int32_t p) -> uint64_t { return tiered ? place_cap(layer, p) : 0; };
+    const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+        if (places.empty()) return -1;
+        if (!tiered) {
+            const int32_t p = places.back();
+            places.pop_back();
+            return p;
+        }
+        const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
+        if (i == places.size()) return -1;
+        const int32_t p = places[i];
+        places.erase(places.begin() + (ptrdiff_t) i);
+        return p;
+    };
+    if ((size_t) layer < vacant_ram_.size())
+        if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
+    std::vector<int32_t>& free = free_places_[(size_t) layer];
+    if (free.size() > (homes_.main > 0 ? 1u : 0u))
+        if (const int32_t p = take(free); p >= 0) return p;
+    const size_t base = (size_t) layer * n_expert_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    const auto evictable = [&](int v) {
+        return v != incoming_e && v != copy_e && res_[base + v] < 0 && ram_evictable(layer, v);
+    };
+    const int best = core::policy::pick_fitting_victim_by_use(
+        &ram_idx_[base], &stamp_[base], looks, n_expert_, tick_, recent_span, need, cap_of, evictable);
+    if (best < 0) return -1;
+    const uint16_t v_score = looks ? core::policy::look_score(looks[best], stamp_[base + best], tick_, recent_span) : 0;
+    const uint16_t c_score = looks ? core::policy::look_score(looks[copy_e], stamp_[base + copy_e], tick_, recent_span) : 0;
+    if (!core::policy::yields_before(v_score, stamp_[base + best], c_score, stamp_[base + copy_e])) return -1;
+    return std::exchange(ram_idx_[base + best], -1);
+}
+
+void ExpertTier::return_place(int layer, int32_t place, bool home) {
+    if (place < 0) return;
+    if (home) {
+        free_places_[(size_t) layer].push_back(place);
+        return;
+    }
+    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+    vacant_ram_[(size_t) layer].push_back(place);
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
