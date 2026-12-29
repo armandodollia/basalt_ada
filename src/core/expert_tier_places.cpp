@@ -153,70 +153,78 @@ uint64_t ExpertTier::max_home_place_cap(int layer) const {
     return best;
 }
 
-int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_bytes) {
-    if (!tiered_ram(layer)) return take_place(layer, need_bytes);
-    const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
-    const auto take = [&](std::vector<int32_t>& places) -> int32_t {
-        const size_t i = core::policy::pick_tightest_place(places, need_bytes, cap_of);
-        if (i == places.size()) return -1;
-        const int32_t p = places[i];
-        places.erase(places.begin() + (ptrdiff_t) i);
+int32_t ExpertTier::take_from_places(int layer, std::vector<int32_t>& places, uint64_t need_bytes, bool tiered) const {
+    if (places.empty()) return -1;
+    if (!tiered) {
+        const int32_t p = places.back();
+        places.pop_back();
         return p;
-    };
-    if (const int32_t p = take(free_places_[(size_t) layer]); p >= 0) return p;
-    if ((size_t) layer < vacant_ram_.size())
-        if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
-    // The file still holds the victim. Protect the incoming copy and any other active readers.
-    const size_t base = (size_t) layer * n_expert_;
-    const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
-    const uint16_t* looks = ram_looks(base);
-    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
-    if (reclaim_copies_layer(layer)) {
-        const auto on_card = [&](int v) {
-            const int32_t s = res_[base + v];
-            return s >= 0 && !busy_[(size_t) s] && ram_evictable(layer, v);
-        };
-        const int busy_id = incoming_e;
-        const int dup = core::policy::pick_card_copy(&ram_idx_[base], on_card, looks, &stamp_[base], n_expert_,
-                                                     incoming_e >= 0 ? &busy_id : nullptr, incoming_e >= 0 ? 1 : 0,
-                                                     tick_, recent_span, need_bytes, cap_of);
-        if (dup >= 0) {
-            ++reclaimed_;
-            return std::exchange(ram_idx_[base + dup], -1);
-        }
     }
-    const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
-    const int best = core::policy::pick_fitting_victim_by_use(
-        &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, need_bytes, cap_of, evictable);
-    return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
+    const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
+    const size_t i = core::policy::pick_tightest_place(places, need_bytes, cap_of);
+    if (i == places.size()) return -1;
+    const int32_t p = places[i];
+    places.erase(places.begin() + (ptrdiff_t) i);
+    return p;
 }
 
-int32_t ExpertTier::take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes) {
+int32_t ExpertTier::reclaim_card_copy(int layer, uint64_t need_bytes, const int* busy, int n_busy,
+                                      const uint8_t* leaving) {
     if (!reclaim_copies_layer(layer)) return -1;
+    const size_t base = (size_t) layer * n_expert_;
     const bool tiered = tiered_ram(layer);
     const uint64_t need = tiered ? need_bytes : 0;
     const auto cap_of = [&](int32_t p) -> uint64_t { return tiered ? place_cap(layer, p) : 0; };
-    const auto take = [&](std::vector<int32_t>& places) -> int32_t {
-        if (places.empty()) return -1;
-        if (!tiered) {
-            const int32_t p = places.back();
-            places.pop_back();
-            return p;
-        }
-        const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
-        if (i == places.size()) return -1;
-        const int32_t p = places[i];
-        places.erase(places.begin() + (ptrdiff_t) i);
-        return p;
+    const auto on_card = [&](int v) {
+        const int32_t s = res_[base + v];
+        return s >= 0 && !busy_[(size_t) s] && (!leaving || !leaving[(size_t) v]) && ram_evictable(layer, v);
     };
+    const int dup = core::policy::pick_card_copy(&ram_idx_[base], on_card, ram_looks(base), &stamp_[base], n_expert_,
+                                                 busy, n_busy, tick_, core::policy::recent_look_span(n_layers_),
+                                                 need, cap_of);
+    if (dup < 0) return -1;
+    ++reclaimed_;
+    return std::exchange(ram_idx_[base + dup], -1);
+}
+
+int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_bytes) {
+    if (!tiered_ram(layer)) return take_place(layer, need_bytes);
+    if (const int32_t p = take_from_places(layer, free_places_[(size_t) layer], need_bytes, true); p >= 0) return p;
     if ((size_t) layer < vacant_ram_.size())
-        if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
+        if (const int32_t p = take_from_places(layer, vacant_ram_[(size_t) layer], need_bytes, true); p >= 0) return p;
+    const int busy_id = incoming_e;
+    if (const int32_t p = reclaim_card_copy(layer, need_bytes, incoming_e >= 0 ? &busy_id : nullptr,
+                                            incoming_e >= 0 ? 1 : 0);
+        p >= 0)
+        return p;
+    // The file still holds the victim. Protect the incoming copy and any other active readers.
+    const size_t base = (size_t) layer * n_expert_;
+    const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
+    const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
+    const int best = core::policy::pick_fitting_victim_by_use(
+        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
+        need_bytes, cap_of, evictable);
+    return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
+}
+
+int32_t ExpertTier::take_copy_place(int layer, int incoming_e, int copy_e, uint64_t need_bytes,
+                                    const uint8_t* leaving) {
+    if (!reclaim_copies_layer(layer)) return -1;
+    const bool tiered = tiered_ram(layer);
+    const uint64_t need = tiered ? need_bytes : 0;
+    if ((size_t) layer < vacant_ram_.size())
+        if (const int32_t p = take_from_places(layer, vacant_ram_[(size_t) layer], need, tiered); p >= 0) return p;
     std::vector<int32_t>& free = free_places_[(size_t) layer];
     if (free.size() > (homes_.main > 0 ? 1u : 0u))
-        if (const int32_t p = take(free); p >= 0) return p;
+        if (const int32_t p = take_from_places(layer, free, need, tiered); p >= 0) return p;
+    int busy_ids[2] = {copy_e, incoming_e};
+    const int n_busy = incoming_e >= 0 ? 2 : 1;
+    if (const int32_t p = reclaim_card_copy(layer, need, busy_ids, n_busy, leaving); p >= 0) return p;
     const size_t base = (size_t) layer * n_expert_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    const auto cap_of = [&](int32_t p) -> uint64_t { return tiered ? place_cap(layer, p) : 0; };
     const auto evictable = [&](int v) {
         return v != incoming_e && v != copy_e && res_[base + v] < 0 && ram_evictable(layer, v);
     };
