@@ -69,15 +69,29 @@ struct Lcg {
     }
 };
 
-// Verify every GPU copy and every RAM copy independently (including dual-resident experts) plus RAM place uniqueness
-// and conservation (when min_ram_places > 0).
+// Count every physical RAM place owned by each layer (occupied + idle) right after attach() as the conservation baseline.
+std::vector<size_t> ram_place_totals(const core::ExpertTier& tier, int n_layers) {
+    const std::vector<int32_t> rtab = tier.ram_table();
+    std::vector<size_t> totals((size_t) n_layers, 0);
+    for (int l = 0; l < n_layers; ++l) {
+        size_t n = tier.ram_idle_places(l).size();
+        for (int e = 0; e < kExperts; ++e)
+            if (rtab[(size_t) l * kExperts + (size_t) e] >= 0) ++n;
+        totals[(size_t) l] = n;
+    }
+    return totals;
+}
+
+// Verify every GPU copy and every RAM copy independently (including dual-resident experts) plus exact [0..N-1]
+// bijection conservation across occupied (`ram_table()`) and idle (`ram_idle_places()`) RAM places per layer.
 void verify_all_bytes(const core::ExpertTier& tier, const std::vector<core::ExpertTierSpec::Layer>& layers,
-                      const std::vector<uint8_t>& data, uint64_t max_blob, size_t min_ram_places = 0) {
+                      const std::vector<uint8_t>& data, uint64_t max_blob,
+                      const std::vector<size_t>& expected_places) {
     std::vector<uint8_t> buf((size_t) max_blob);
     const std::vector<int32_t> rtab = tier.ram_table();
     for (int l = 0; l < (int) layers.size(); ++l) {
         const auto& ly = layers[(size_t) l];
-        std::vector<int32_t> places;
+        std::vector<int32_t> places = tier.ram_idle_places(l);
         for (int e = 0; e < kExperts; ++e) {
             const uint64_t sz = ly.has_per_expert() ? ly.expert_bytes[(size_t) e] : ly.blob_bytes;
             const uint64_t off =
@@ -97,8 +111,8 @@ void verify_all_bytes(const core::ExpertTier& tier, const std::vector<core::Expe
             }
         }
         std::sort(places.begin(), places.end());
-        CHECK(std::adjacent_find(places.begin(), places.end()) == places.end());
-        if (min_ram_places > 0) CHECK(places.size() >= min_ram_places);
+        CHECK(places.size() == expected_places[(size_t) l]);
+        for (size_t i = 0; i < places.size(); ++i) CHECK(places[i] == (int32_t) i);
     }
 }
 
@@ -241,6 +255,8 @@ void test_uniform_copies_only(float* h_rows) {
         CHECK(loader.run(plan, err) && tier->attach(err));
         CHECK(tier->main_card_homes() == 0);
         CHECK(tier->slots() == (int64_t) kLayers * 6);
+        const std::vector<size_t> ram_totals = ram_place_totals(*tier, kLayers);
+        for (size_t n : ram_totals) CHECK(n >= 12);
         std::vector<uint8_t> buf((size_t) blob);
 
         // Touch RAM-only experts 6..9 without promoting them, then read 6 SSD experts 12..17.
@@ -262,7 +278,7 @@ void test_uniform_copies_only(float* h_rows) {
         tier->settle();
         CHECK(tier->reclaimed_places() == 6);
         for (int e = 6; e <= 11; ++e) CHECK(tier->ram_blob(0, e) != nullptr);
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
 
         // Hotter-RAM skip check: every RAM expert (6..17) is now hotter than cold card-only copies 0..5 (stamp 0).
         // First promotion uses the 1 spare in free_places_ (demotes 1), then once all RAM-only experts are warmed
@@ -285,7 +301,7 @@ void test_uniform_copies_only(float* h_rows) {
         CHECK(tier->demoted_copies() == demoted_before + 1);
         for (int e = 6; e <= 11; ++e) CHECK(tier->ram_blob(0, e) != nullptr);
         CHECK(tier->ram_blob(0, 16) != nullptr && tier->ram_blob(0, 17) != nullptr);
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
 
         // Card-duplicate preference in take_copy_place: 12..15 now hold landed VRAM copies with duplicate RAM places,
         // while 4..5 are card-only and free_places_ is empty. Promoting 16 over card-only 4/5 must reclaim a staying
@@ -300,7 +316,7 @@ void test_uniform_copies_only(float* h_rows) {
         CHECK(tier->demoted_copies() == dem_before_dup + 1);
         for (int e = 6; e <= 11; ++e) CHECK(tier->ram_blob(0, e) != nullptr);
         CHECK(tier->ram_blob(0, 17) != nullptr);
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
 
         // Partial lend (keep_hottest): create card-only copies on all layers, then lend one VMM granule so
         // 0 < kept < live on the base arena and keep_hottest() saves cold card-only copies before move_slot().
@@ -319,10 +335,10 @@ void test_uniform_copies_only(float* h_rows) {
             CHECK(tier->lend_bytes(core::vmm::granularity()));
             CHECK(tier->slots() > 0 && tier->slots() < slots_before);
             CHECK(tier->saved_copies() > saved_before);
-            verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+            verify_all_bytes(*tier, layers, data, blob, ram_totals);
             CHECK(tier->reclaim(err, /*restore=*/true));
             CHECK(tier->slots() == slots_before);
-            verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+            verify_all_bytes(*tier, layers, data, blob, ram_totals);
         }
 
         // Full lend_all() + reclaim(restore=true): ensure fresh card-only copies exist, then save all on lend_all.
@@ -336,10 +352,10 @@ void test_uniform_copies_only(float* h_rows) {
         tier->lend_all();
         CHECK(tier->slots() == 0);
         CHECK(tier->saved_copies() > saved_before_all);
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
         CHECK(tier->reclaim(err, /*restore=*/true));
         tier->settle();
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/12);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
     }
 
 #if defined(BASALT_TEST_RECLAIM_FAILURE)
@@ -354,6 +370,7 @@ void test_uniform_copies_only(float* h_rows) {
         CHECK(tier->open(res, h_rows, plan, err));
         core::Loader loader;
         CHECK(loader.run(plan, err) && tier->attach(err));
+        const std::vector<size_t> ram_totals = ram_place_totals(*tier, kLayers);
         std::vector<uint8_t> buf((size_t) blob);
         const int32_t m1[4] = {12, 13, 14, 15}, m2[4] = {16, 17, 18, 19};
         tier->begin_token(1);
@@ -373,7 +390,7 @@ void test_uniform_copies_only(float* h_rows) {
         core::ExpertTier::Lookup lk{};
         err.clear();
         CHECK(!tier->lookup(0, m1, 4, lk, err));
-        verify_all_bytes(*tier, layers, data, blob, /*min_ram_places=*/11);
+        verify_all_bytes(*tier, layers, data, blob, ram_totals);
     }
 #endif
 
@@ -474,8 +491,10 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
         CHECK(tier->main_card_homes() > 0 && tier->main_card_homes() < 12);
         CHECK(tier->slots() == (int64_t) kLayers * 12);
 
+        const std::vector<size_t> ram_totals = ram_place_totals(*tier, kLayers);
+        for (size_t n : ram_totals) CHECK(n >= 14);
         std::vector<uint8_t> buf((size_t) l_xl.bytes);
-        verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+        verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
 
         Lcg r2{24680};
         for (int step = 0; step < 120; ++step) {
@@ -491,29 +510,29 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
             if (step == 40 && tier->partial_lend()) {
                 // Partial ext_ lend (keep_hottest_ext): keep a strict non-empty prefix of ext_ and save cold copies.
                 tier->settle();
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
                 const int64_t ext_before = tier->ext_live_slots();
                 const int64_t saved_before = tier->saved_copies();
                 CHECK(tier->lend_bytes(core::vmm::granularity()));
                 CHECK(tier->ext_live_slots() > 0 && tier->ext_live_slots() < ext_before);
                 CHECK(tier->saved_copies() > saved_before);
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
                 CHECK(tier->reclaim(err, /*restore=*/true));
                 CHECK(tier->ext_live_slots() == ext_before);
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
             }
             if (step == 80) {
                 tier->settle();
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
                 tier->shrink();
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
                 CHECK(tier->grow());
                 tier->settle();
-                verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+                verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
             }
         }
         tier->settle();
-        verify_all_bytes(*tier, layers, data, l_xl.bytes, /*min_ram_places=*/14);
+        verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
         CHECK(tier->reclaimed_places() > 0);
         CHECK(tier->demoted_copies() > 0);
         CHECK(tier->saved_copies() > 0);
@@ -531,6 +550,7 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
         CHECK(tier->open(res, h_rows, plan, err));
         core::Loader loader;
         CHECK(loader.run(plan, err) && tier->attach(err));
+        const std::vector<size_t> ram_totals = ram_place_totals(*tier, kLayers);
         std::vector<uint8_t> buf((size_t) l_xl.bytes);
         Lcg r3{13579};
         for (int step = 0; step < 30; ++step) {
@@ -554,7 +574,7 @@ void test_v8_homes_and_ext_reclaim(float* h_rows) {
         core::ExpertTier::Lookup lk{};
         const int32_t probe[4] = {0, 1, 2, 3};
         CHECK(!tier->lookup(0, probe, 4, lk, err));
-        verify_all_bytes(*tier, layers, data, l_xl.bytes);
+        verify_all_bytes(*tier, layers, data, l_xl.bytes, ram_totals);
     }
 #endif
 
