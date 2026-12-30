@@ -284,6 +284,9 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
+Measured configs for a spilling RTX 4090, with settings to copy: [benchmarks](../benchmarks/README.md) and the
+[config explorer](../benchmarks/deepseek-v41-flash-explorer.html).
+
 ## Limits
 
 - **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with 8 GiB to spare. On 121 GiB of RAM, two cards held
