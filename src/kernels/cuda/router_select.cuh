@@ -24,11 +24,12 @@ struct SelectScratch {
 // equal and a lower index); ranks below k are the selection, in rank order. The k-th largest warp maximum bounds the
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
-// kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
+// kPrior (--route-prior / --route-prior-ram): GPU-held experts gain `prior` and RAM-pinned experts gain `prior_ram`
+// on the score the rank is taken from; their weights stay s.
 template <bool kPrior, bool kSigmoid10 = false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch& sh, const ResidentTabs& held, float prior, float prior_ram = 0.f) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
@@ -41,7 +42,10 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (kSigmoid10 || e < n_expert) {
         s = score(logits[e], gate);
         b = bias ? s + bias[e] : s;
-        if (kPrior && held.held(e)) b += prior;
+        if constexpr (kPrior) {
+            if (held.held(e)) b += prior;
+            else if (prior_ram > 0.f && held.in_ram(e)) b += prior_ram;
+        }
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
     float m = b;
@@ -217,11 +221,11 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
 template <bool kPrior, bool kSigmoid10 = false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                     ResidentTabs held, float prior) {
+                                     ResidentTabs held, float prior, float prior_ram = 0.f) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
     router_select_token<kPrior, kSigmoid10>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
-                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
+                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior, prior_ram);
 }

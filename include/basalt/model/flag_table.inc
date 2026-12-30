@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 4cdd66ae8b29318186a4b701a078ff37472ff7b2343eb04796174a1a354da113
+// table sha256 431cac84b6e72dfd7b9486a9d50152e7d33a4115e317ca926014eeea9ba2bb75
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -138,6 +138,10 @@ BASALT_FLAG(rope_freq_scale, "--rope-freq-scale", F64, false, false, 0xd, 0x0, 0
 BASALT_FLAG(rope_scale, "--rope-scale", F64, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(rope_scaling, "--rope-scaling", String, false, false, 0xd, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_prior_ram, "--route-prior-ram", Custom, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_ram_skip, "--route-ram-skip", Custom, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_ssd_skip, "--route-ssd-skip", Custom, false, false, 0x2, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(route_ssd_warm, "--route-ssd-warm", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")

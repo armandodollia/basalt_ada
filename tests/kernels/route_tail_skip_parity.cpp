@@ -58,9 +58,9 @@ int main(int argc, char** argv) {
     unsigned long long* d_cnt = nullptr;
     cudaMalloc(&d_ids, kRouteTailSkipMax * 4);
     cudaMalloc(&d_w, kRouteTailSkipMax * 4);
-    cudaMalloc(&d_cnt, 3 * 8);
+    cudaMalloc(&d_cnt, 8 * 8);
     for (auto& t : d_tab) cudaMalloc(&t, kMaxExperts * 4);
-    cudaMemset(d_cnt, 0, 3 * 8);
+    cudaMemset(d_cnt, 0, 8 * 8);
     long bad = 0, dropped = 0, total = 0, missed = 0;
     for (int it = 0; it < 6000; ++it) {
         const int kExperts = kGeometries[it % 3].experts, kTop = kGeometries[it % 3].top;
@@ -120,6 +120,101 @@ int main(int argc, char** argv) {
     }
     std::printf("route_tail_skip_parity: %ld of %ld entries dropped (%ld held by no GPU), %ld mismatches\n", dropped, total,
                 missed, bad);
+    // Tiered weight-threshold skip + warm-drop ID encoding + 8-element counters against plain CPU reference.
+    long t_bad = 0, t_dropped = 0, t_disk = 0, t_disk_dropped = 0, t_total = 0;
+    for (int it = 0; it < 3000; ++it) {
+        const int kExperts = kGeometries[it % 3].experts, kTop = kGeometries[it % 3].top;
+        const int nt = 1 + (int) (rng() % kMaxT), n = nt * kTop;
+        const int ntab = 1 + (int) (rng() % ResidentTabs::kMax);
+        const int pool = kTop + 2 + (int) (rng() % 60);
+        std::vector<std::vector<int32_t>> tab(ntab, std::vector<int32_t>(kExperts));
+        for (auto& t : tab)
+            for (int e = 0; e < kExperts; ++e) {
+                const int m = (int) (rng() % 6);
+                t[e] = m == 0 ? e : m <= 2 ? kResidentRam : kResidentDisk;
+            }
+        std::vector<int32_t> ids(n);
+        std::vector<float> w(n);
+        for (int t = 0; t < nt; ++t) {
+            std::vector<int32_t> q(pool);
+            for (int j = 0; j < pool; ++j) q[j] = (int32_t) (j * 17 % kExperts);
+            std::shuffle(q.begin(), q.end(), rng);
+            std::vector<float> ww(kTop);
+            for (auto& x : ww) x = 0.01f + (float) (rng() % 1000) / 1000.0f;
+            if (it % 2 == 0) std::sort(ww.begin(), ww.end(), std::greater<float>());
+            if (it % 7 == 0) ww[1] = ww[2];
+            for (int j = 0; j < kTop; ++j) { ids[t * kTop + j] = q[j]; w[t * kTop + j] = ww[j]; }
+        }
+        RouteSkipArgs args;
+        args.rank = (it % 3 == 0) ? 0 : 1 + (int) (rng() % (kTop - 1));
+        args.ssd_thresh = (it % 4 == 0) ? 0.0f : 0.05f + 0.05f * (float) (rng() % 6);
+        args.ram_thresh = (it % 5 == 0) ? 0.0f : 0.04f + 0.03f * (float) (rng() % 4);
+        args.ssd_warm = (it % 2) == 0;
+        if (!args.active()) args.ssd_thresh = 0.20f;
+        const bool has_ram = (it % 9) != 0;
+        std::vector<int32_t> want = ids;
+        std::vector<float> wantw = w;
+        std::vector<uint8_t> droppable(n, 0), is_miss(n, 0), is_disk(n, 0);
+        long want_miss = 0, want_drop = 0, want_disk = 0, want_disk_drop = 0;
+        for (int i = 0; i < n; ++i) {
+            const int e = ids[i];
+            bool g = false, r_in = false;
+            for (const auto& t : tab) { g |= t[e] >= 0; r_in |= t[e] == kResidentRam; }
+            is_miss[i] = !g;
+            is_disk[i] = has_ram && !g && !r_in;
+            if (is_miss[i]) ++want_miss;
+            if (is_disk[i]) ++want_disk;
+            const int rk = weight_rank(w, i, kTop);
+            bool ok = args.rank >= 1 && args.rank < kTop && rk >= args.rank;
+            if (!ok && is_miss[i] && rk >= 1) {
+                const int base = i - i % kTop;
+                float sum = 0.0f;
+                for (int j = 0; j < kTop; ++j) sum += w[base + j];
+                const float share = sum > 0.0f ? w[i] / sum : 0.0f;
+                const float thr = is_disk[i] ? args.ssd_thresh : args.ram_thresh;
+                if (thr > 0.0f && share < thr) ok = true;
+            }
+            droppable[i] = ok ? 1 : 0;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (!is_miss[i]) continue;
+            bool drop = true;
+            for (int j = 0; j < n && drop; ++j)
+                if (ids[j] == ids[i] && !droppable[j]) drop = false;
+            if (drop) {
+                want[i] = (args.ssd_warm && is_disk[i]) ? encode_ssd_warm_drop(ids[i]) : -1;
+                wantw[i] = 0.0f;
+                ++want_drop;
+                if (is_disk[i]) ++want_disk_drop;
+            }
+        }
+        ResidentTabs held;
+        held.has_ram = has_ram;
+        for (int q = 0; q < ntab; ++q) {
+            cudaMemcpy(d_tab[q], tab[q].data(), kExperts * 4, cudaMemcpyHostToDevice);
+            held.add(d_tab[q]);
+        }
+        cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, w.data(), n * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_cnt, 0, 8 * 8);
+        route_skip_tiered(d_ids, d_w, held, n, kTop, args, kExperts, d_cnt, nullptr);
+        std::vector<int32_t> gi(n);
+        std::vector<float> gw(n);
+        unsigned long long c[8] = {};
+        cudaMemcpy(gi.data(), d_ids, n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gw.data(), d_w, n * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c, d_cnt, sizeof c, cudaMemcpyDeviceToHost);
+        for (int i = 0; i < n; ++i) t_bad += gi[i] != want[i] || std::memcmp(&gw[i], &wantw[i], 4) != 0;
+        t_bad += (long) c[0] != n || (long) c[1] != want_miss || (long) c[2] != want_drop ||
+                 (long) c[6] != want_disk || (long) c[7] != want_disk_drop;
+        t_total += n;
+        t_dropped += want_drop;
+        t_disk += want_disk;
+        t_disk_dropped += want_disk_drop;
+    }
+    std::printf("route_skip_tiered_parity: %ld of %ld dropped (%ld of %ld SSD), %ld mismatches\n",
+                t_dropped, t_total, t_disk_dropped, t_disk, t_bad);
+    bad += t_bad;
     if (bench) {
         ResidentTabs held;
         for (auto* t : d_tab) held.add(t);

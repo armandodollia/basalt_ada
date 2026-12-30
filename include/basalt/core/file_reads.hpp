@@ -50,6 +50,8 @@ public:
     /// A caller may consume a destination earlier once its state is Ready (acquire).
     void start(const std::vector<Blob>& blobs);
     bool busy() const { return started_; }
+    /// Non-blocking check whether the current batch has finished on the reader thread.
+    bool done() const { return !started_ || done_flag_.load(std::memory_order_acquire); }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
     /// Wait until this blob has landed; false if any of its pieces could not be read. Still call `wait` to drain the batch.
@@ -83,6 +85,7 @@ private:
     std::condition_variable cv_;
     std::vector<Blob> batch_;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
+    std::atomic<bool> done_flag_{true};
     bool started_ = false;        ///< caller side: a batch is out
 };
 

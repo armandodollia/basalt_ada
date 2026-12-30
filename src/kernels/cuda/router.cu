@@ -707,12 +707,12 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         basalt::throw_invalid("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
-    if (a.prior > 0.0f && a.held.n > 0)
+    if ((a.prior > 0.0f || a.prior_ram > 0.0f) && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior);
+                   (int) a.gate, ids, weights, a.held, a.prior > a.prior_ram ? a.prior : a.prior_ram, a.prior_ram);
     else if (a.n_expert == 512 && a.k == 10 && a.gate == RouterGate::Sigmoid)
         launch_pdl(router_select_kernel<false, true>, dim3(n_tokens), dim3(512), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
+                   (int) a.gate, ids, weights, a.held, 0.0f, 0.0f);
     else if (a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
@@ -721,7 +721,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    (int) a.gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
+                   (int) a.gate, ids, weights, a.held, 0.0f, 0.0f);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

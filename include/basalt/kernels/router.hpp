@@ -23,7 +23,10 @@ struct RouterArgs {
     RouterGate gate = RouterGate::SqrtSoftplus;
     /// --route-prior (opt-in, changes the output): above 0, an expert `held` holds is chosen on s + bias + `prior`; the
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
+    /// --route-prior-ram: above 0, an expert pinned in RAM (`held.in_ram`) gains `prior_ram` over file-backed experts
+    /// (and GPU-held experts receive at least max(prior, prior_ram)).
     float prior = 0.0f;
+    float prior_ram = 0.0f;
     ResidentTabs held;
 };
 

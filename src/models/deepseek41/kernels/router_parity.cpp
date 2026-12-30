@@ -24,20 +24,27 @@ struct Ref {
     std::vector<double> w;
 };
 
-// held/prior: --route-prior, the held experts chosen on their biased score plus prior
+// held/prior/prior_ram: --route-prior and --route-prior-ram, GPU experts gain max(prior, prior_ram) and
+// RAM-pinned experts (kResidentRam) gain prior_ram; weights stay the unbiased score's, normalised over the picks.
 Ref reference(const float* x, const std::vector<float>& gate, const std::vector<float>& bias, float scale,
-              const std::vector<int32_t>* held = nullptr, double prior = 0) {
+              const std::vector<int32_t>* held = nullptr, double prior = 0, double prior_ram = 0) {
     Ref r;
     r.logits.resize(NE);
     r.biased.resize(NE);
     std::vector<double> s(NE);
+    const double vram_p = prior > prior_ram ? prior : prior_ram;
     for (int e = 0; e < NE; ++e) {
         double acc = 0;
         for (int d = 0; d < ND; ++d) acc += (double) gate[(size_t) e * ND + d] * (double) x[d];
         r.logits[e] = acc;
         s[e] = std::sqrt(std::log1p(std::exp(acc)));
-        const bool bonus = held && (*held)[(size_t) e] >= 0;
-        r.biased[e] = s[e] + (double) bias[e] + (bonus ? prior : 0.0);
+        double bonus = 0.0;
+        if (held) {
+            const int32_t v = (*held)[(size_t) e];
+            if (v >= 0) bonus = vram_p;
+            else if (prior_ram > 0.0 && v == basalt::kernels::kResidentRam) bonus = prior_ram;
+        }
+        r.biased[e] = s[e] + (double) bias[e] + bonus;
     }
     std::vector<int> idx(NE);
     std::iota(idx.begin(), idx.end(), 0);
@@ -242,6 +249,44 @@ int main(int argc, char** argv) {
         std::printf("route-prior 0.25, a third held: %d ids differ from the reference, %d changed by the bias, weights max rel %.3g\n",
                     bad, moved, worst);
         v.expect(bad == 0 && moved > 0 && worst < 1e-4, "route-prior against the reference");
+
+        // Three-tier --route-prior-ram: GPU (0), RAM (-2), disk (-1); verify both solo and combined with --route-prior,
+        // plus batch-width / position independence (T=1 vs Tmax).
+        std::vector<int32_t> tri(NE, basalt::kernels::kResidentDisk);
+        for (int e = 0; e < NE; ++e) {
+            if (e % 6 == 0) tri[(size_t) e] = 0;
+            else if (e % 3 != 0) tri[(size_t) e] = basalt::kernels::kResidentRam;
+        }
+        Dev<int32_t> dt(tri);
+        for (const auto& cfg : std::vector<std::pair<float, float>>{{0.0f, 0.20f}, {0.30f, 0.15f}}) {
+            RouterArgs tr = a;
+            tr.prior = cfg.first;
+            tr.prior_ram = cfg.second;
+            tr.held.add(dt.p);
+            tr.held.has_ram = true;
+            Out to = run(gate, bias, x_h, Tmax, tr);
+            int tbad = 0, tmoved = 0;
+            double tworst = 0;
+            for (int t = 0; t < Tmax; ++t) {
+                Ref r = reference(&x_h[(size_t) t * ND], gate_h, bias_h, a.weight_scale, &tri, cfg.first, cfg.second);
+                for (int k = 0; k < K; ++k) {
+                    tbad += to.ids[(size_t) t * K + k] != r.ids[k];
+                    tmoved += to.ids[(size_t) t * K + k] != all.ids[(size_t) t * K + k];
+                    tworst = std::max(tworst, std::fabs(to.w[(size_t) t * K + k] - r.w[k]) / r.w[k]);
+                }
+            }
+            // Batch-position invariance: token 3 alone must match token 3 inside Tmax bit-for-bit.
+            std::vector<float> x3(x_h.begin() + (size_t) 3 * ND, x_h.begin() + (size_t) 4 * ND);
+            Out s3 = run(gate, bias, x3, 1, tr);
+            bool inv = true;
+            for (int k = 0; k < K; ++k) {
+                inv = inv && s3.ids[(size_t) k] == to.ids[(size_t) 3 * K + k] &&
+                      std::memcmp(&s3.w[(size_t) k], &to.w[(size_t) 3 * K + k], 4) == 0;
+            }
+            std::printf("route-prior (%.2f, ram=%.2f): %d bad, %d moved, max rel %.3g, batch-inv=%s\n",
+                        cfg.first, cfg.second, tbad, tmoved, tworst, inv ? "ok" : "DIFFERS");
+            v.expect(tbad == 0 && tmoved > 0 && tworst < 1e-4 && inv, "route-prior-ram against the reference");
+        }
     }
 
     // ---- frozen: the ids and weights of many tokens hash to the bits of the kernel the selection replaced, here and
