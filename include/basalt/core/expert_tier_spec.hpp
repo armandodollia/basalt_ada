@@ -145,10 +145,15 @@ struct ExpertTierSpec {
     int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
-    /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device
-    /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
+    /// --route-tail-skip R, --route-prior LAMBDA, --route-prior-ram, --route-ssd-skip, --route-ram-skip and
+    /// --route-ssd-warm (basalt/model/route_flags.hpp; 0/false = off): the tier keeps the device table of GPU/RAM/disk
+    /// residency that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    float route_prior_ram = 0.0f;
+    float route_ssd_skip = 0.0f;
+    float route_ram_skip = 0.0f;
+    bool route_ssd_warm = false;
     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
     /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
     bool sparse_down = false;

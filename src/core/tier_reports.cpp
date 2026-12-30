@@ -98,7 +98,8 @@ void ExpertTier::report(const char* tag) const {
                           tag, (long long) reclaimed_, (long long) demoted_, (long long) saved_);
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
-        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
+        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_, route_prior_ram_,
+                                                    route_ssd_skip_, route_ram_skip_, ssd_warm_started_, ssd_warm_landed_))
             basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
     else
         cudaGetLastError();

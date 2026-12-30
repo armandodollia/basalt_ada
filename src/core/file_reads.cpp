@@ -59,6 +59,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, platform
 }
 
 void FileReads::start(const std::vector<Blob>& blobs, bool bulk) {
+    done_flag_.store(false, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
@@ -137,6 +138,7 @@ void FileReads::run() {
         lk.lock();
         ok_ = ok;
         done_ = true;
+        done_flag_.store(true, std::memory_order_release);
         cv_.notify_all();
     }
 }

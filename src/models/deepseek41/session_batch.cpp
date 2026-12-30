@@ -333,14 +333,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
         if (!ops_->stage_rows(R, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
-        if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
+        if (lossy_) {   // the lossy routing flags: the experts the GPUs and RAM hold, as a solo window routes
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
+            ra.prior_ram = lossy_->route_prior_ram();
         }
         route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
-        if (lossy_ && lossy_->route_tail_skip() > 0)
-            kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
-                                     lossy_->route_counts(), st);
+        if (lossy_ && lossy_->route_skip_active())
+            kernels::route_skip_tiered(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_skip_args(), g_.n_expert,
+                                       lossy_->route_counts(), st);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;

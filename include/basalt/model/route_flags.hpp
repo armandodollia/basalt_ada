@@ -26,10 +26,20 @@ class FlagArgs;
 enum class Flag : int;   // flag_table.hpp
 
 struct RouteFlags {
-    int tail_skip = 0;     ///< R; 0 = off, kTailSkipBare = given without a value (finish_route_flags makes it k-1)
-    float prior = 0.0f;    ///< LAMBDA; 0 = off, kPriorBare = given without a value (finish_route_flags gives the model's)
+    int tail_skip = 0;      ///< R; 0 = off, kTailSkipBare = given without a value (finish_route_flags makes it k-1)
+    float prior = 0.0f;     ///< LAMBDA; 0 = off, kPriorBare = given without a value (finish_route_flags gives the model's)
+    float prior_ram = 0.0f; ///< LAMBDA for RAM over SSD; 0 = off, kPriorRamBare = given without a value
+    float ssd_skip = 0.0f;  ///< weight share threshold in (0, 1) for SSD misses; 0 = off, kSsdSkipBare = bare
+    float ram_skip = 0.0f;  ///< weight share threshold in (0, 1) for RAM misses; 0 = off, kRamSkipBare = bare
+    bool ssd_warm = false;  ///< asynchronously warm repeat-skipped SSD experts into RAM
     static constexpr int kTailSkipBare = -1;
     static constexpr float kPriorBare = -1.0f;
+    static constexpr float kPriorRamBare = -1.0f;
+    static constexpr float kSsdSkipBare = -1.0f;
+    static constexpr float kRamSkipBare = -1.0f;
+    static constexpr float kPriorRamDefault = 0.08f;
+    static constexpr float kSsdSkipDefault = 0.20f;
+    static constexpr float kRamSkipDefault = 0.10f;
 };
 
 /// Reads --route-tail-skip or --route-prior (`flag`) with its optional value.  A value out of range is an error line

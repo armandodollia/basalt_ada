@@ -535,15 +535,32 @@ bool ExpertTier::held(int layer, int e) const {
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
-    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
+    const bool any_req = s_.route_tail_skip > 0 || s_.route_prior > 0.0f || s_.route_prior_ram > 0.0f ||
+                         s_.route_ssd_skip > 0.0f || s_.route_ram_skip > 0.0f || s_.route_ssd_warm;
+    if (!any_req) return true;
     bool all = true;
     for (int l = 0; all && l < n_layers_; ++l)
         for (int e = 0; all && e < n_expert_; ++e) all = held(l, e);
     if (all) {
         if (s_.route_tail_skip > 0) basalt::log::info(s_.area.c_str(), "route-tail-skip is off: every expert is held by a GPU");
         if (s_.route_prior > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior is off: every expert is held by a GPU");
+        if (s_.route_prior_ram > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior-ram is off: every expert is held by a GPU");
+        if (s_.route_ssd_skip > 0.0f) basalt::log::info(s_.area.c_str(), "route-ssd-skip is off: every expert is held by a GPU");
+        if (s_.route_ram_skip > 0.0f) basalt::log::info(s_.area.c_str(), "route-ram-skip is off: every expert is held by a GPU");
+        if (s_.route_ssd_warm) basalt::log::info(s_.area.c_str(), "route-ssd-warm is off: every expert is held by a GPU");
         return true;
     }
+    const bool spilling = reads_.is_open() && !direct_vram_ssd_;
+    const float prior_ram = spilling ? s_.route_prior_ram : 0.0f;
+    const float ssd_skip = spilling ? s_.route_ssd_skip : 0.0f;
+    const bool ssd_warm = spilling && s_.route_ssd_warm && (s_.route_tail_skip > 0 || ssd_skip > 0.0f);
+    if (!spilling) {
+        if (s_.route_prior_ram > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior-ram is off: no experts spill to the file");
+        if (s_.route_ssd_skip > 0.0f) basalt::log::info(s_.area.c_str(), "route-ssd-skip is off: no experts spill to the file");
+        if (s_.route_ssd_warm) basalt::log::info(s_.area.c_str(), "route-ssd-warm is off: no experts spill to the file");
+    }
+    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f && prior_ram <= 0.0f && ssd_skip <= 0.0f && s_.route_ram_skip <= 0.0f)
+        return true;
     const size_t n = (size_t) n_layers_ * n_expert_;
     if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
@@ -553,14 +570,19 @@ bool ExpertTier::open_route(std::string& err) {
         err = s_.name + ": cannot allocate the lossy routing flags' tables";
         return false;
     }
-    held_pub_.assign(n, -1);
+    held_pub_.assign(n, kernels::kResidentDisk);
     route_tail_skip_ = s_.route_tail_skip;
     route_prior_ = s_.route_prior;
+    route_prior_ram_ = prior_ram;
+    route_ssd_skip_ = ssd_skip;
+    route_ram_skip_ = s_.route_ram_skip;
+    route_ssd_warm_ = ssd_warm;
     return true;
 }
 
 void ExpertTier::publish_held(cudaStream_t stream) {
     if (held_dev_ == nullptr) return;
+    retire_ssd_warm_ready();
     cudaEventSynchronize(held_ev_);   // the last publish's copies have read the staging
     const size_t ne = (size_t) n_expert_;
     for (int l = 0; l < n_layers_;) {
@@ -570,7 +592,7 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : -1;
+                const int32_t v = held(layer, e) ? 0 : pinned(layer, e) ? kernels::kResidentRam : kernels::kResidentDisk;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
@@ -590,7 +612,10 @@ void ExpertTier::publish_held(cudaStream_t stream) {
 
 kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     kernels::ResidentTabs t;
-    if (held_dev_ != nullptr) t.add(held_dev_ + (size_t) layer * n_expert_);
+    if (held_dev_ != nullptr) {
+        t.add(held_dev_ + (size_t) layer * n_expert_);
+        t.has_ram = cover_ > 0 || reads_.is_open();
+    }
     return t;
 }
 

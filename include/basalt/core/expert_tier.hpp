@@ -314,6 +314,7 @@ public:
             out.insert(out.end(), free_places_[(size_t) layer].begin(), free_places_[(size_t) layer].end());
         if ((size_t) layer < vacant_ram_.size())
             out.insert(out.end(), vacant_ram_[(size_t) layer].begin(), vacant_ram_[(size_t) layer].end());
+        if (ssd_warm_active_ && ssd_warm_layer_ == layer && ssd_warm_slot_ >= 0) out.push_back(ssd_warm_slot_);
         return out;
     }
     uint64_t backing_epoch() const { return backing_epoch_; }
@@ -360,7 +361,19 @@ public:
     /// GPU (attach switches them off then, as nothing would be skipped and a bonus for every expert changes a biased choice).
     int route_tail_skip() const { return route_tail_skip_; }
     float route_prior() const { return route_prior_; }
-    bool route_lossy() const { return route_tail_skip_ > 0 || route_prior_ > 0.0f; }
+    float route_prior_ram() const { return route_prior_ram_; }
+    float route_ssd_skip() const { return route_ssd_skip_; }
+    float route_ram_skip() const { return route_ram_skip_; }
+    bool route_ssd_warm() const { return route_ssd_warm_; }
+    bool route_skip_active() const {
+        return route_tail_skip_ > 0 || route_ssd_skip_ > 0.0f || route_ram_skip_ > 0.0f;
+    }
+    kernels::RouteSkipArgs route_skip_args() const {
+        return {route_tail_skip_, route_ssd_skip_, route_ram_skip_, route_ssd_warm_};
+    }
+    bool route_lossy() const {
+        return route_skip_active() || route_prior_ > 0.0f || route_prior_ram_ > 0.0f;
+    }
     /// A decode window starts: the device table of the experts the GPUs hold now (a main card or second card slot) goes
     /// out on `stream` for the window's routers, the layers that changed since the last window. Copies that land during
     /// the window count from the next one. Only with route_lossy().
@@ -845,6 +858,19 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    float route_prior_ram_ = 0.0f;
+    float route_ssd_skip_ = 0.0f;
+    float route_ram_skip_ = 0.0f;
+    bool route_ssd_warm_ = false;
+    bool ssd_warm_active_ = false;
+    int ssd_warm_layer_ = -1;
+    int ssd_warm_expert_ = -1;
+    int32_t ssd_warm_slot_ = -1;
+    FileReads::ReadState ssd_warm_state_{FileReads::State::Ready};
+    int64_t ssd_warm_started_ = 0;
+    int64_t ssd_warm_landed_ = 0;
+    void retire_ssd_warm_ready();
+    void start_ssd_warm(int layer, int e, const int32_t* ids, int k);
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);
     uint64_t backing_epoch_ = 0;
