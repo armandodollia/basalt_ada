@@ -286,3 +286,23 @@ Reproduce (the base is [basalt-kld-bases](https://huggingface.co/datasets/jesdga
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kld 100 --kld-base dsv41-bf16-base.kld -- --route-prior 0.1
 basalt-bench --model DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer -t conv,struct,prose --seed 1 -- --route-prior 0.1
 ```
+
+### Tier-aware routing and async SSD warm-up (spilling RTX 4090)
+
+Single RTX 4090 (24 GiB, 450 W) with 64 GiB DDR5-6000 and NVMe spill on `DeepSeek-V4.1-Flash-1214-EXL3-2.280bpw-abl.basalt`
+(`--kv fp8 --vram-reserve-mib 0 --ram-reserve-mib 1024 --spec 6 --draft-experts 32`, automatic placement 14 VRAM / 136 RAM / 234 SSD
+homes expanding to 23 VRAM decode slots, baseline `12a48202c` vs candidate `7fe552aad`). Decode speed uses `basalt-bench -t conv,struct,prose --seed 1`.
+Quality is a self-generated 486-token full-vocabulary (129,280 entries) teacher-forced replay at `ppl_t=6` against exact EXL3 (`base PPL 1.295`),
+not a 100-chunk BF16 WikiText-2 run.
+
+| Preset / flags | VRAM / File | Conv / Prose / Struct (tok/s) | Overall (tok/s, ms/w) | Mean KL | Median KL | Top-1 | PPL / Exact |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Exact (flags off) | — | — | — | 0.0000 | 0.0000 | 100.00% | 1.000 |
+| `A0` (`--route-prior 0.1 --route-tail-skip 4`) | 69.6% / 1.3% | 30.9 / 33.6 / 101.0 | 67.1 (56.8) | 0.0176 | 0.0015 | 94.03% | 1.028 |
+| `P2` (`prior 0.2, prior-ram 0.12, ssd-skip 0.25, ram-skip 0.15, ssd-warm`) | 73.5% / 0.4% | 44.0 / 45.5 / 124.8 | 85.8 (43.8), ABBA 87.7 | 0.0528 | 0.0084 | 90.74% | 1.093 |
+| `P2e` (`prior 0.4, prior-ram 0.20, ssd-skip 0.28, ram-skip 0.15, ssd-warm`) | 78.3% / 0.3% | 49.1 / 48.9 / 148.7 | 97.3 (40.2), ABBA 95.0 | 0.0515 | 0.0077 | 90.74% | 1.087 |
+| `P2f` (`prior 0.5, prior-ram 0.24, ssd-skip 0.28, ram-skip 0.15, ssd-warm`) | 80.5% / 0.3% | 45.6 / 48.2 / 158.0 | 100.5 (38.5), ABBA 99.7 | 0.0560 | 0.0088 | 90.74% | 1.086 |
+| `P2a` (`prior 0.25, prior-ram 0.14, ssd-skip 0.28, ram-skip 0.18, ssd-warm`) | 77.2% / 0.5% | 49.8 / 48.4 / 159.9 | 99.3 (37.5), ABBA 99.3 | 0.0832 | 0.0159 | 87.24% | 1.142 |
+| `P3` (`prior 0.35, prior-ram 0.18, ssd-skip 0.30, ram-skip 0.22, ssd-warm`) | 80.4% / 0.6% | 49.8 / 53.5 / 174.4 | 109.3 (34.7) | 0.1411 | 0.0265 | 83.95% | 1.208 |
+
+In consecutive 4-run ABBA verification at 450 W (identical 14/136/234 placement), `P2f` confirmed `99.71` vs `66.44` tok/s (`+50.08%`, `38.68` vs `55.43` ms/window) with `90,317` total route drops (vs `127,973` on `A0`) and `1,746 / 1,746` async SSD warm reads landed. Keeping `--route-ram-skip` at `0.15` while raising `--route-prior` to `0.40-0.50` kept mean KL flat (~`0.051-0.056` nats) whereas raising `--route-ram-skip` past `0.18` increased drops sharply (`605k-926k`) and doubled mean KL.
