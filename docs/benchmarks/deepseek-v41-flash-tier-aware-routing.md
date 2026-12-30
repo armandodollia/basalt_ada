@@ -5,7 +5,10 @@ Paired 450 W benchmarks and full-vocabulary paired teacher-forced KL measurement
 - **Baseline revision:** `12a48202ca59d9b8035e0eaf92e8688013128f1f`
 - **Candidate revision:** `7fe552aadda7c99887fc9df21612df47c8d1cccd`
 - **Raw CSV data:** [speed.csv](deepseek-v41-flash-tier-aware-routing/speed.csv), [abba.csv](deepseek-v41-flash-tier-aware-routing/abba.csv), [quality.csv](deepseek-v41-flash-tier-aware-routing/quality.csv), [tiers.csv](deepseek-v41-flash-tier-aware-routing/tiers.csv)
-- **Standalone HTML report:** [deepseek-v41-flash-tier-aware-routing.html](deepseek-v41-flash-tier-aware-routing.html)
+- **Interactive chart:** [config explorer](deepseek-v41-flash-explorer.html) (all configs, including the later `LP1` and `LP2`)
+- **All benchmarks:** [index](README.md)
+
+`Q4` was the live config when this was written. `LP1` replaced it and is the live config now ([results](deepseek-v41-flash-ssd-warm-and-weighted-vram.md)).
 
 ## Key Findings
 
@@ -15,7 +18,7 @@ Paired 450 W benchmarks and full-vocabulary paired teacher-forced KL measurement
 4. **Operating points to compare against future lossless optimizations:**
    - **`A0` (historical live baseline):** `66.44 tok/s` ABBA, KL `0.0176`, Top-1 `94.03%`, SSD `1.3%`
    - **`Q2` (low-KL zero RAM-skip):** `81.96 tok/s` (+23.4%), KL `0.0321`, Top-1 `92.39%`, SSD `0.3%`
-   - **`Q4` (balanced zero RAM-skip, deployed live):** `91.12 tok/s` (+37.2%), KL `0.0395`, Top-1 `92.18%`, SSD `0.4%`
+   - **`Q4` (balanced zero RAM-skip, live until `LP1` replaced it):** `91.12 tok/s` (+37.2%), KL `0.0395`, Top-1 `92.18%`, SSD `0.4%`
    - **`P2e` (prior 0.40 + ram-skip 0.15):** `95.01 tok/s` ABBA (+42.9%), KL `0.0515`, Top-1 `90.74%`, SSD `0.3%`
    - **`P2f` (prior 0.50 + ram-skip 0.15, fastest knee):** `99.71 tok/s` ABBA (+50.1%), KL `0.0560`, Top-1 `90.74%`, SSD `0.3%`
 
@@ -42,7 +45,7 @@ Speed: `basalt-bench -t conv,struct,prose --seed 1`. Quality: 486 matched teache
 | `Q3` | 38.3 / 40.0 / 116.5 | 78.2 (48.1) | 0.0303 | 0.0034 | 93.42% | 1.055 | 71.7% / 0.3% | 21,016 | 3,783 / 3,783 |
 | `Q2` | 40.7 / 41.5 / 119.1 | 82.0 (47.1) | 0.0321 | 0.0040 | 92.39% | 1.054 | 72.8% / 0.3% | 16,819 | 3,165 / 3,165 |
 | `P2` | 44.0 / 45.5 / 124.8 | 85.8 (43.8) | 0.0528 | 0.0084 | 90.74% | 1.093 | 73.5% / 0.4% | 283,277 | 4,436 / 4,436 |
-| **`Q4` (live)** | **42.8 / 43.3 / 139.6** | **91.1 (42.9)** | **0.0395** | **0.0049** | **92.18%** | **1.062** | **76.6% / 0.4%** | **11,616** | **2,240 / 2,240** |
+| **`Q4`** | **42.8 / 43.3 / 139.6** | **91.1 (42.9)** | **0.0395** | **0.0049** | **92.18%** | **1.062** | **76.6% / 0.4%** | **11,616** | **2,240 / 2,240** |
 | `P2c` | 45.2 / 47.7 / 136.4 | 91.3 (41.7) | 0.0546 | 0.0079 | 89.51% | 1.099 | 76.1% / 0.4% | 196,535 | 3,373 / 3,373 |
 | `P2d` | 45.9 / 47.9 / 142.2 | 94.0 (40.9) | 0.0553 | 0.0064 | 90.74% | 1.086 | 77.2% / 0.4% | 166,800 | 2,774 / 2,774 |
 | `P2e` | 49.1 / 48.9 / 148.7 | 97.3 (40.2) | 0.0515 | 0.0077 | 90.74% | 1.087 | 78.3% / 0.3% | 137,928 | 2,474 / 2,474 |
