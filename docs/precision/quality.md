@@ -30,7 +30,7 @@ refuses it.
   tier-aware extensions that distinguish RAM-pinned experts from file-backed ones, drop rank >= 1 misses whose normalized router
   weight share is below `THRESH`, and asynchronously warm repeat-skipped file-backed experts into RAM without stalling demand reads.
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
+"Held" means a main-card slot or a second card's. These flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
 the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
