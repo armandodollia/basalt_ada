@@ -278,7 +278,8 @@ than one slot's window, so a request's tokens are not the same alone and batched
 
 ## Lossy flags
 
-Off by default. `--route-prior` and `--route-tail-skip` change output, and each is named in one start warning. What they do on
+Off by default. `--route-prior`, `--route-prior-ram`, `--route-tail-skip`, `--route-ssd-skip`, `--route-ram-skip` and
+`--route-ssd-warm` change output, and each is named in one start warning. What they do on
 every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what they cost and gain here:
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).

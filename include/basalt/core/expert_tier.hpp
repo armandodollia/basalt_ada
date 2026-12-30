@@ -820,6 +820,9 @@ private:
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)
     int read_experts_[kMaxK] = {};               ///< blob -> expert, for invalidating failed reads
     int read_layer_ = 0;
+    platform::FileCache reads_cache_ = platform::FileCache::BypassOnLinux;
+    core::FileReads warm_reads_;                 ///< independent async reader for --route-ssd-warm
+    std::vector<core::FileReads::Blob> warm_blobs_;
     std::vector<std::vector<int32_t>> vacant_ram_; ///< failed reads' RAM places, available for another demand read
     bool visit_reads_ = false;              ///< visit, not lookup, reads the file experts
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)
@@ -870,7 +873,9 @@ private:
     int64_t ssd_warm_started_ = 0;
     int64_t ssd_warm_landed_ = 0;
     void retire_ssd_warm_ready();
+    void finish_ssd_warm();
     void start_ssd_warm(int layer, int e, const int32_t* ids, int k);
+    bool ram_demoting(int layer, int e) const;
     bool sparse_down_ = false;
     bool init_sparse_down(std::string& err, bool permute = true);
     uint64_t backing_epoch_ = 0;

@@ -214,7 +214,10 @@ int main(int argc, char** argv) {
         const model::FlagRow* row = model::find_flag(argv[i], a.arch());
         model::FlagValue value;
         if (row == nullptr || !model::read_flag(*row, a.arch(), args, value, code)) return false;
-        if (row->id == model::Flag::route_tail_skip || row->id == model::Flag::route_prior) model::read_route_flag(row->id, args, o.route, code);
+        if (row->id == model::Flag::route_tail_skip || row->id == model::Flag::route_prior ||
+            row->id == model::Flag::route_prior_ram || row->id == model::Flag::route_ssd_skip ||
+            row->id == model::Flag::route_ram_skip || row->id == model::Flag::route_ssd_warm)
+            model::read_route_flag(row->id, args, o.route, code);
         else if (!a.apply_flag(*row, value, args, o, code)) return false;
         return code == 0;
     };
@@ -262,6 +265,31 @@ int main(int argc, char** argv) {
         if (m == nullptr) continue;
         const auto p = lossy_of(*m, {"--route-prior"});
         check(p.size() == 1 && p[0].effect == std::string("--route-prior ") + bare + " changes expert routing", "the bare --route-prior is the model's");
+        if (std::string(arch) == "deepseek41") {
+            const auto bare_tier = lossy_of(*m, {"--route-prior-ram", "--route-ssd-skip", "--route-ram-skip", "--route-ssd-warm"});
+            check(bare_tier.size() == 4 &&
+                      bare_tier[0].flag == "--route-prior-ram" && bare_tier[0].effect.find("0.08") != std::string::npos &&
+                      bare_tier[1].flag == "--route-ssd-skip" && bare_tier[1].effect.find("0.2") != std::string::npos &&
+                      bare_tier[2].flag == "--route-ram-skip" && bare_tier[2].effect.find("0.1") != std::string::npos &&
+                      bare_tier[3].flag == "--route-ssd-warm",
+                  "deepseek41 bare tiered route flags resolve to defaults and record lossy entries");
+            const auto explicit_tier = lossy_of(*m, {"--route-prior-ram", "0.12", "--route-ssd-skip", "0.25", "--route-ram-skip", "0.09"});
+            check(explicit_tier.size() == 3 &&
+                      explicit_tier[0].effect.find("0.12") != std::string::npos &&
+                      explicit_tier[1].effect.find("0.25") != std::string::npos &&
+                      explicit_tier[2].effect.find("0.09") != std::string::npos,
+                  "deepseek41 explicit tiered route flags record exact values");
+            for (const auto& bad_case : std::vector<std::vector<std::string>>{
+                     {"--route-prior-ram", "0"}, {"--route-prior-ram", "-0.1"}, {"--route-prior-ram", "16.1"}, {"--route-prior-ram", "nan"},
+                     {"--route-ssd-skip", "0"}, {"--route-ssd-skip", "1.0"}, {"--route-ssd-skip", "-0.2"}, {"--route-ssd-skip", "nan"},
+                     {"--route-ram-skip", "0"}, {"--route-ram-skip", "1.0"}, {"--route-ram-skip", "-0.1"}}) {
+                const auto bad_r = lossy_of(*m, bad_case);
+                check(bad_r.size() == 1 && bad_r[0].flag == "?", "deepseek41 rejects out-of-range tiered route flag");
+            }
+        } else {
+            for (const char* f : {"--route-prior-ram", "--route-ssd-skip", "--route-ram-skip", "--route-ssd-warm"})
+                check(model::find_flag(f, arch) == nullptr, "non-deepseek adapter rejects deepseek-only tiered route flags");
+        }
         const auto o = m->make_options();
         std::vector<std::string> words = {"basalt", "--route-tail-skip", "3"};
         std::vector<char*> argv;

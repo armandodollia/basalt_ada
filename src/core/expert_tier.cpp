@@ -63,6 +63,7 @@ ExpertTier::~ExpertTier() {
     drain_direct_pending();
     std::string read_err;
     finish_reads(read_err);   // the reads write into the RAM tier or staging ring freed below
+    finish_ssd_warm();
     wait_stage_all();
     finish_deferred_restore(/*cancel_queued=*/true);
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
@@ -771,6 +772,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         const uint64_t spilled = spill().bytes / (uint64_t) n_layers_ * (uint64_t) std::max(n_layers_, s_.profile_layers);
         const platform::FileCache cache =
             core::policy::refill_cache(ram_given, split_stage() || !peers_.empty(), spilled, cache_room);
+        reads_cache_ = cache;
         if (!reads_.open(s_.path, s_.fd, err, cache)) return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit

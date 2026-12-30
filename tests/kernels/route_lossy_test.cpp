@@ -129,6 +129,47 @@ int run_route_lossy_test() {
     }
     check(bad == 0, "random windows match the plain rule");
     check(dropped > 0, "random windows drop entries");
+    // Three-tier residency helpers, warm-drop ID validation, normalized share and RouteSkipArgs::active().
+    {
+        ResidentTabs empty;
+        empty.has_ram = true;
+        check(!empty.held(0) && !empty.in_ram(0) && !empty.on_disk(0), "empty tabs report nothing held, in_ram or on_disk");
+
+        std::vector<int32_t> t0(8, kResidentDisk), t1(8, kResidentDisk);
+        t0[1] = 0;               // GPU on t0
+        t1[1] = kResidentRam;    // RAM on t1 -> GPU must win
+        t0[2] = kResidentRam;    // RAM on t0, disk on t1 -> RAM must win
+        t1[3] = kResidentRam;    // disk on t0, RAM on t1 -> RAM must win
+        ResidentTabs h;
+        h.add(t0.data());
+        h.add(t1.data());
+        check(!h.in_ram(2) && !h.on_disk(4), "has_ram=false disables RAM/disk classification");
+        h.has_ram = true;
+        check(h.held(1) && !h.in_ram(1) && !h.on_disk(1), "GPU residency beats RAM");
+        check(!h.held(2) && h.in_ram(2) && !h.on_disk(2), "RAM residency beats disk on table 0");
+        check(!h.held(3) && h.in_ram(3) && !h.on_disk(3), "RAM residency beats disk on table 1");
+        check(!h.held(4) && !h.in_ram(4) && h.on_disk(4), "disk when absent from GPU and RAM");
+
+        check(is_dropped_id(-1, 384, false) && is_dropped_id(-1, 384, true), "-1 is always a valid drop");
+        check(!is_dropped_id(0, 384, true) && !is_dropped_id(INT32_MIN, 384, true), "non-negative and INT32_MIN are not drops");
+        const int32_t enc0 = encode_ssd_warm_drop(0), enc_last = encode_ssd_warm_drop(383), enc_oob = encode_ssd_warm_drop(384);
+        check(decode_ssd_warm_drop(enc0, 384) == 0 && decode_ssd_warm_drop(enc_last, 384) == 383, "warm drop round-trips bounds");
+        check(decode_ssd_warm_drop(enc_oob, 384) == -1 && decode_ssd_warm_drop(INT32_MIN, 384) == -1, "out-of-range warm drops reject safely");
+        check(is_dropped_id(enc0, 384, true) && !is_dropped_id(enc0, 384, false), "warm drop accepted only when ssd_warm is on");
+        check(!is_dropped_id(enc_oob, 384, true), "out-of-range negative id rejected");
+
+        const float w_norm[4] = {0.6f, 0.3f, 0.1f, 0.0f};
+        const float w_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        check(route_weight_share(w_norm, 0, 4) > 0.599f && route_weight_share(w_norm, 2, 4) < 0.101f, "weight share normalizes token weights");
+        check(route_weight_share(w_zero, 1, 4) == 0.0f, "zero-sum token yields 0 share");
+
+        RouteSkipArgs sa;
+        check(!sa.active(), "default RouteSkipArgs is inactive");
+        sa.ssd_warm = true;
+        check(!sa.active(), "ssd_warm alone does not activate skip");
+        sa.ssd_thresh = 0.2f;
+        check(sa.active(), "ssd_thresh activates skip");
+    }
     std::printf("route_lossy_test: %ld entries dropped over random windows, %d failures\n", dropped, fails);
     return fails == 0 ? 0 : 1;
 }

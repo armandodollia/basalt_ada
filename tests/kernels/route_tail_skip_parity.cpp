@@ -56,8 +56,8 @@ int main(int argc, char** argv) {
     int32_t *d_ids = nullptr, *d_tab[ResidentTabs::kMax] = {};
     float* d_w = nullptr;
     unsigned long long* d_cnt = nullptr;
-    cudaMalloc(&d_ids, kRouteTailSkipMax * 4);
-    cudaMalloc(&d_w, kRouteTailSkipMax * 4);
+    cudaMalloc(&d_ids, kRouteTailSkipWide * 4);
+    cudaMalloc(&d_w, kRouteTailSkipWide * 4);
     cudaMalloc(&d_cnt, 8 * 8);
     for (auto& t : d_tab) cudaMalloc(&t, kMaxExperts * 4);
     cudaMemset(d_cnt, 0, 8 * 8);
@@ -206,17 +206,111 @@ int main(int argc, char** argv) {
         cudaMemcpy(c, d_cnt, sizeof c, cudaMemcpyDeviceToHost);
         for (int i = 0; i < n; ++i) t_bad += gi[i] != want[i] || std::memcmp(&gw[i], &wantw[i], 4) != 0;
         t_bad += (long) c[0] != n || (long) c[1] != want_miss || (long) c[2] != want_drop ||
+                 (long) c[3] != 0 || (long) c[4] != 0 || (long) c[5] != 0 ||
                  (long) c[6] != want_disk || (long) c[7] != want_disk_drop;
         t_total += n;
         t_dropped += want_drop;
         t_disk += want_disk;
         t_disk_dropped += want_disk_drop;
     }
+    // Batch-width / position invariance for disjoint-expert tokens (T=1 vs inside T=8), plus edge cases (negative/OOB IDs,
+    // zero-sum weights, out-of-range rank with zero thresholds) and wide DeepSeek batches (21, 22, 43, 64 rows at k=6).
+    {
+        constexpr int kExperts = 384, kTop = 6;
+        std::vector<int32_t> tab(kExperts, kResidentDisk);
+        for (int e = 0; e < kExperts; ++e) tab[e] = (e % 6 == 0) ? 0 : (e % 3 != 0) ? kResidentRam : kResidentDisk;
+        ResidentTabs held;
+        held.has_ram = true;
+        cudaMemcpy(d_tab[0], tab.data(), kExperts * 4, cudaMemcpyHostToDevice);
+        held.add(d_tab[0]);
+        RouteSkipArgs args;
+        args.rank = 4;
+        args.ssd_thresh = 0.20f;
+        args.ram_thresh = 0.10f;
+        args.ssd_warm = true;
+
+        // Disjoint tokens across T=8: each token alone (T=1) must match its slice inside T=8 bit for bit.
+        std::vector<int32_t> ids8(8 * kTop);
+        std::vector<float> w8(8 * kTop);
+        for (int t = 0; t < 8; ++t) {
+            for (int j = 0; j < kTop; ++j) {
+                ids8[t * kTop + j] = t * kTop + j;
+                w8[t * kTop + j] = (float) (kTop - j) * 0.15f;
+            }
+        }
+        cudaMemcpy(d_ids, ids8.data(), ids8.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, w8.data(), w8.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_cnt, 0, 8 * 8);
+        route_skip_tiered(d_ids, d_w, held, 8 * kTop, kTop, args, kExperts, d_cnt, nullptr);
+        std::vector<int32_t> gi8(8 * kTop);
+        std::vector<float> gw8(8 * kTop);
+        cudaMemcpy(gi8.data(), d_ids, gi8.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(gw8.data(), d_w, gw8.size() * 4, cudaMemcpyDeviceToHost);
+        for (int t = 0; t < 8; ++t) {
+            cudaMemcpy(d_ids, ids8.data() + t * kTop, kTop * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w, w8.data() + t * kTop, kTop * 4, cudaMemcpyHostToDevice);
+            route_skip_tiered(d_ids, d_w, held, kTop, kTop, args, kExperts, nullptr, nullptr);
+            std::vector<int32_t> gi1(kTop);
+            std::vector<float> gw1(kTop);
+            cudaMemcpy(gi1.data(), d_ids, kTop * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(gw1.data(), d_w, kTop * 4, cudaMemcpyDeviceToHost);
+            for (int j = 0; j < kTop; ++j)
+                t_bad += gi1[j] != gi8[t * kTop + j] || std::memcmp(&gw1[j], &gw8[t * kTop + j], 4) != 0;
+        }
+
+        // Edge cases: negative/OOB IDs stay untouched, zero-sum weights stay safe, and rank>=k with zero thresholds is a no-op.
+        std::vector<int32_t> eids = {-1, INT32_MIN, kExperts, 3, 9, 15};
+        std::vector<float> ew = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        cudaMemcpy(d_ids, eids.data(), kTop * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, ew.data(), kTop * 4, cudaMemcpyHostToDevice);
+        cudaMemset(d_cnt, 0, 8 * 8);
+        RouteSkipArgs noop_args;
+        noop_args.rank = kTop;
+        route_skip_tiered(d_ids, d_w, held, kTop, kTop, noop_args, kExperts, d_cnt, nullptr);
+        std::vector<int32_t> eout(kTop);
+        unsigned long long ec[8] = {};
+        cudaMemcpy(eout.data(), d_ids, kTop * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ec, d_cnt, sizeof ec, cudaMemcpyDeviceToHost);
+        t_bad += (eout != eids) || ec[0] != 0;
+
+        route_skip_tiered(d_ids, d_w, held, kTop, kTop, args, kExperts, d_cnt, nullptr);
+        cudaMemcpy(eout.data(), d_ids, kTop * 4, cudaMemcpyDeviceToHost);
+        t_bad += eout[0] != -1 || eout[1] != INT32_MIN || eout[2] != kExperts;
+
+        // Wide batch boundaries: 21 (126), 22 (132), 43 (258), and 64 (384) rows at k=6 with cross-window sharing
+        // between row 0 (rank 0 keeps SSD expert 3) and the last row (rank 5 would otherwise drop it).
+        for (int rows : {21, 22, 43, 64}) {
+            const int n = rows * kTop;
+            std::vector<int32_t> wids(n);
+            std::vector<float> ww(n);
+            for (int r = 0; r < rows; ++r) {
+                for (int j = 0; j < kTop; ++j) {
+                    wids[r * kTop + j] = (j == 0) ? 0 : (j == 5) ? 9 : (1 + j);
+                    ww[r * kTop + j] = (j == 0) ? 0.50f : (j == 5) ? 0.04f : 0.115f;
+                }
+            }
+            wids[0] = 3;                          // row 0 rank 0: SSD expert 3 (must be kept)
+            wids[(rows - 1) * kTop + 5] = 3;      // last row rank 5: same SSD expert 3 (must be kept via sharing!)
+            wids[(rows - 1) * kTop + 4] = 15;     // last row rank 4: SSD expert 15 only in tail (must be warm-dropped!)
+            ww[(rows - 1) * kTop + 4] = 0.05f;
+            cudaMemcpy(d_ids, wids.data(), n * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w, ww.data(), n * 4, cudaMemcpyHostToDevice);
+            cudaMemset(d_cnt, 0, 8 * 8);
+            route_skip_tiered(d_ids, d_w, held, n, kTop, args, kExperts, d_cnt, nullptr, kRouteTailSkipWide);
+            std::vector<int32_t> wgi(n);
+            unsigned long long wc[8] = {};
+            cudaMemcpy(wgi.data(), d_ids, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(wc, d_cnt, sizeof wc, cudaMemcpyDeviceToHost);
+            t_bad += (long) wc[0] != n || wgi[0] != 3 || wgi[(rows - 1) * kTop + 5] != 3 ||
+                     wgi[(rows - 1) * kTop + 4] != encode_ssd_warm_drop(15);
+        }
+    }
     std::printf("route_skip_tiered_parity: %ld of %ld dropped (%ld of %ld SSD), %ld mismatches\n",
                 t_dropped, t_total, t_disk_dropped, t_disk, t_bad);
     bad += t_bad;
     if (bench) {
         ResidentTabs held;
+        held.has_ram = true;
         for (auto* t : d_tab) held.add(t);
         constexpr int kTop = 16;
         std::vector<int32_t> ids(kMaxT * kTop);
@@ -239,6 +333,18 @@ int main(int argc, char** argv) {
         float ms = 0;
         cudaEventElapsedTime(&ms, a, b);
         std::printf("route_tail_skip_parity: bench %d-token window, top 16, 4 tables: %.2f us per launch\n", kMaxT, 1000.0 * ms / kRuns);
+
+        RouteSkipArgs targs{4, 0.20f, 0.10f, true};
+        for (int i = 0; i < 100; ++i)
+            route_skip_tiered(d_ids, d_w, held, 6 * 6, 6, targs, 384, d_cnt, s, kRouteTailSkipWide);
+        cudaStreamSynchronize(s);
+        cudaEventRecord(a, s);
+        for (int i = 0; i < kRuns; ++i)
+            route_skip_tiered(d_ids, d_w, held, 6 * 6, 6, targs, 384, d_cnt, s, kRouteTailSkipWide);
+        cudaEventRecord(b, s);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&ms, a, b);
+        std::printf("route_skip_tiered_parity: bench 6-token window, top 6, 384 experts: %.2f us per launch\n", 1000.0 * ms / kRuns);
     }
-    return bad == 0 && dropped > 0 ? 0 : 1;
+    return bad == 0 && dropped > 0 && t_dropped > 0 && t_disk_dropped > 0 ? 0 : 1;
 }

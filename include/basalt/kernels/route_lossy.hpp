@@ -38,16 +38,23 @@ struct ResidentTabs {
         return in;
     }
     ROUTE_LOSSY_HD bool on_disk(int32_t e) const {
-        return has_ram && !held(e) && !in_ram(e);
+        return n > 0 && has_ram && !held(e) && !in_ram(e);
     }
 };
 
 /// Negative expert IDs written by route_tail_skip / route_skip_tiered:
 /// -1 is a plain dropped entry; -(e + 2) drops expert `e` for this window while telling the tier to consider warming `e`
-/// into RAM asynchronously on repeat misses.
-ROUTE_LOSSY_HD inline bool is_dropped_id(int32_t id) { return id < 0; }
+/// into RAM asynchronously on repeat misses. Only -1 and in-range encoded warm drops (when ssd_warm is on) are valid
+/// drops; any other negative value (such as a pending-ID sentinel) remains an error.
 ROUTE_LOSSY_HD inline int32_t encode_ssd_warm_drop(int32_t e) { return -(e + 2); }
-ROUTE_LOSSY_HD inline int32_t decode_ssd_warm_drop(int32_t id) { return id <= -2 ? -(id + 2) : -1; }
+ROUTE_LOSSY_HD inline int32_t decode_ssd_warm_drop(int32_t id, int32_t n_expert) {
+    if (id > -2) return -1;
+    const int64_t e = -(int64_t) id - 2;
+    return e >= 0 && e < (int64_t) n_expert ? (int32_t) e : -1;
+}
+ROUTE_LOSSY_HD inline bool is_dropped_id(int32_t id, int32_t n_expert, bool ssd_warm) {
+    return id == -1 || (ssd_warm && decode_ssd_warm_drop(id, n_expert) >= 0);
+}
 
 struct RouteSkipArgs {
     int rank = 0;             ///< --route-tail-skip R (0 = off; 1..k-1)
@@ -57,10 +64,10 @@ struct RouteSkipArgs {
     bool active() const { return rank > 0 || ssd_thresh > 0.0f || ram_thresh > 0.0f; }
 };
 
-/// The most window entries (tokens x k) one route_tail_skip call takes.
+/// The most window entries (tokens x k) one route_tail_skip call takes by default.
 constexpr int kRouteTailSkipMax = 128;
-/// The window a caller may ask for with max_entries: a decode window of 16 rows of up to 16 experts each.
-constexpr int kRouteTailSkipWide = 256;
+/// The widest batch window a caller may ask for with max_entries (up to 64 rows x 8 experts, or 32 x 16).
+constexpr int kRouteTailSkipWide = 512;
 
 /// The rank (0-based) of entry i by router weight among its token's k entries: the heavier first, a tie to the lower slot.
 ROUTE_LOSSY_HD inline int route_weight_rank(const float* w, int i, int k) {
