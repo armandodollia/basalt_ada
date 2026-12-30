@@ -4,7 +4,7 @@ Paired 450 W ABBA benchmarks on a single NVIDIA RTX 4090 (+700 MHz memory OC, Li
 
 Baseline: `761c8817c` -> Combined stack (Items 3 + 2 + 1): `af900a4c1`.
 
-Interactive HTML report: [deepseek-v41-flash-lossless-speedups.html](deepseek-v41-flash-lossless-speedups.html). Compared with later tests: [config explorer](deepseek-v41-flash-explorer.html#tests). All benchmarks: [index](README.md).
+Interactive HTML report: [deepseek-v41-flash-lossless-speedups.html](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-lossless-speedups.html). Compared with later tests: [config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html#tests). All benchmarks: [index](README.md).
 
 ![DeepSeek-V4.1-Flash RTX 4090 Campaign Charts](deepseek-v41-flash-lossless-speedups.png)
 

@@ -5,7 +5,7 @@ Paired 450 W benchmarks and full-vocabulary paired teacher-forced KL measurement
 - **Baseline revision:** `12a48202ca59d9b8035e0eaf92e8688013128f1f`
 - **Candidate revision:** `7fe552aadda7c99887fc9df21612df47c8d1cccd`
 - **Raw CSV data:** [speed.csv](deepseek-v41-flash-tier-aware-routing/speed.csv), [abba.csv](deepseek-v41-flash-tier-aware-routing/abba.csv), [quality.csv](deepseek-v41-flash-tier-aware-routing/quality.csv), [tiers.csv](deepseek-v41-flash-tier-aware-routing/tiers.csv)
-- **Interactive chart:** [config explorer](deepseek-v41-flash-explorer.html) (all configs, including the later `LP1` and `LP2`)
+- **Interactive chart:** [config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html) (all configs, including the later `LP1` and `LP2`)
 - **All benchmarks:** [index](README.md)
 
 `Q4` was the live config when this was written. `LP1` replaced it and is the live config now ([results](deepseek-v41-flash-ssd-warm-and-weighted-vram.md)).

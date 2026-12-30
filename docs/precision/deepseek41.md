@@ -287,7 +287,7 @@ Single RTX 4090 (24 GiB, 450 W) with 64 GiB DDR5-6000 and NVMe spill on `DeepSee
 homes expanding to 23 VRAM decode slots, baseline `12a48202c` vs candidate `7fe552aad`). Decode speed uses `basalt-bench -t conv,struct,prose --seed 1`.
 Quality is a self-generated 486-token full-vocabulary (129,280 entries) teacher-forced replay at `ppl_t=6` against exact EXL3 (`base PPL 1.295`),
 not a 100-chunk BF16 WikiText-2 run. All 19 configs, including the later `LP1` and `LP2`: [benchmarks](../benchmarks/README.md) and the
-[config explorer](../benchmarks/deepseek-v41-flash-explorer.html).
+[interactive config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html).
 
 | Preset / flags | VRAM / File | Conv / Prose / Struct (tok/s) | Overall (tok/s, ms/w) | Mean KL | Median KL | Top-1 | PPL / Exact |
 |---|---:|---:|---:|---:|---:|---:|---:|

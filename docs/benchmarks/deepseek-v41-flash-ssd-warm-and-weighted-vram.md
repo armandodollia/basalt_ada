@@ -8,7 +8,7 @@ Paired 450 W RTX 4090 speed sweeps, consecutive 4-run ABBA confirmations, and fu
   - Campaign 1: [warm-speed.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-speed.csv), [warm-abba.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-abba.csv), [warm-quality.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-quality.csv), [warm-tiers.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-tiers.csv)
   - Campaign 2: [weighted-speed.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv), [weighted-abba.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-abba.csv), [weighted-tiers.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-tiers.csv)
 
-- **Interactive chart:** [config explorer](deepseek-v41-flash-explorer.html). **All benchmarks:** [index](README.md)
+- **Interactive chart:** [config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html). **All benchmarks:** [index](README.md)
 
 ## Summary Verdicts
 
