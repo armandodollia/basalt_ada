@@ -49,6 +49,8 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     int nu = 0;
     int uidx[kLookupK];   // [t * K + k] -> index in uniq
     int start[core::ExpertTier::kMaxK + 1] = {}, tok[kLookupK], row[kLookupK];
+    const bool skip_on = tier_->route_skip_active();
+    const bool warm_on = tier_->route_ssd_warm();
     for (int t = 0; t < T; ++t)
         for (int k = 0; k < K; ++k) {
             const int32_t e = h_ids_[t * K + k];
@@ -56,14 +58,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             while (u < nu && uniq[u] != e) ++u;
             if (u == nu) uniq[nu++] = e;
             uidx[t * K + k] = u;
-            if (e >= 0) ++start[u + 1];   // route skip dropped it: no rows (a token may drop several)
+            if (!(skip_on && kernels::is_dropped_id(e, g_.n_expert, warm_on))) ++start[u + 1];
         }
     for (int u = 0; u < nu; ++u) start[u + 1] += start[u];
     {
         int fill[core::ExpertTier::kMaxK];
         std::copy(start, start + nu, fill);
         for (int r = 0; r < T * K; ++r) {
-            if (h_ids_[r] < 0) continue;
+            if (skip_on && kernels::is_dropped_id(h_ids_[r], g_.n_expert, warm_on)) continue;
             const int j = fill[uidx[r]]++;
             tok[j] = r / K;
             row[j] = r;

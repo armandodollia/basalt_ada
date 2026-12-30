@@ -169,6 +169,7 @@ void ExpertTier::settle(bool drain_restore) {
     drain_direct_pending();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
+    finish_ssd_warm();
     wait_stage_all();
     land_all();
     if (drain_restore) finish_deferred_restore(/*cancel_queued=*/false);
@@ -216,16 +217,18 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         lk.experts[i] = e;
         lk.again[i] = false;
         lk.fetched[i] = false;
-        lk.dropped[i] = e < 0 && drop_ok;
+        lk.dropped[i] = drop_ok && kernels::is_dropped_id(e, n_expert_, route_ssd_warm_);
         if (lk.dropped[i]) {
             lk.dev[i] = lk.peer[i] = lk.host[i] = nullptr;
             if (route_ssd_warm_) {
-                const int32_t we = kernels::decode_ssd_warm_drop(e);
-                if (we >= 0 && we < n_expert_) {
+                const int32_t we = kernels::decode_ssd_warm_drop(e, n_expert_);
+                if (we >= 0) {
                     const size_t widx = (size_t) layer * n_expert_ + (size_t) we;
                     const bool rep = core::policy::repeat_miss(last_miss_[widx], token_, core::policy::kPromoteWindow);
                     last_miss_[widx] = token_ + 1;
-                    if (rep && warm_cand < 0 && !held(layer, we) && !pinned(layer, we)) warm_cand = we;
+                    if (rep && warm_cand < 0 && !held(layer, we) && !pinned(layer, we) &&
+                        !(ssd_warm_active_ && ssd_warm_layer_ == layer && ssd_warm_expert_ == we))
+                        warm_cand = we;
                 }
             }
             continue;
@@ -270,7 +273,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         ema_peer_[(size_t) layer] += alpha * ((float) n_peer_hits - ema_peer_[(size_t) layer]);
         rebalance_peer(layer, ids, k);
     }
-    if (warm_cand >= 0 && !ssd_warm_active_ && reads_.is_open() && !reads_.busy() && !direct_vram_ssd_ &&
+    if (warm_cand >= 0 && !ssd_warm_active_ && warm_reads_.is_open() && !warm_reads_.busy() && !direct_vram_ssd_ &&
         !visit_reads_ && !shared_held_)
         start_ssd_warm(layer, warm_cand, ids, k);
     return true;
@@ -523,18 +526,16 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         return false;
     }
     retire_ssd_warm_ready();
-    const size_t base = (size_t) layer * n_expert_;
-    if (ssd_warm_active_) {
-        bool any_miss = false;
+    if (ssd_warm_active_ && ssd_warm_layer_ == layer) {
         for (int i = 0; i < k; ++i) {
-            reading[i] = false;
-            const int e = ids[i];
-            if (e >= 0 && e < n_expert_ && res_[base + e] < 0 && !pinned(layer, e) && (peers_.empty() || !peer_blob(layer, e)))
-                any_miss = true;
+            if (ids[i] == ssd_warm_expert_) {
+                finish_ssd_warm();
+                break;
+            }
         }
-        if (!any_miss) return true;
     }
     if (!finish_reads(err)) return false;
+    const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
     const uint16_t* looks = ram_looks(base);
     const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
@@ -613,12 +614,41 @@ int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err
 }
 
 void ExpertTier::retire_ssd_warm_ready() {
-    if (!ssd_warm_active_ || !reads_.done()) return;
-    std::string ignored;
-    (void) finish_reads(ignored);
+    if (!ssd_warm_active_ || !warm_reads_.done()) return;
+    finish_ssd_warm();
+}
+
+void ExpertTier::finish_ssd_warm() {
+    if (!ssd_warm_active_) return;
+    std::string werr;
+    const bool ok = warm_reads_.wait(werr);
+    const bool ready = ok && ssd_warm_state_.load(std::memory_order_acquire) == FileReads::State::Ready;
+    const int wl = ssd_warm_layer_;
+    const int we = ssd_warm_expert_;
+    const int32_t ws = ssd_warm_slot_;
+    ssd_warm_active_ = false;
+    ssd_warm_layer_ = -1;
+    ssd_warm_expert_ = -1;
+    ssd_warm_slot_ = -1;
+    if (ready && wl >= 0 && we >= 0 && ws >= 0) {
+        const size_t idx = (size_t) wl * n_expert_ + (size_t) we;
+        if (ram_idx_[idx] < 0) {
+            ram_idx_[idx] = ws;
+            stamp_[idx] = tick_;
+            ++ssd_warm_landed_;
+            return;
+        }
+    }
+    if (wl >= 0 && ws >= 0) {
+        if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+        vacant_ram_[(size_t) wl].push_back(ws);
+    }
+    if (!ready && !werr.empty())
+        basalt::log::warn(s_.area.c_str(), "route-ssd-warm read failed: %s", werr.c_str());
 }
 
 void ExpertTier::start_ssd_warm(int layer, int e, const int32_t* ids, int k) {
+    if (ssd_warm_active_ || !warm_reads_.is_open() || warm_reads_.busy()) return;
     const size_t base = (size_t) layer * n_expert_;
     const uint64_t need = blob_bytes_at(layer, e);
     const uint16_t* looks = ram_looks(base);
@@ -652,42 +682,14 @@ void ExpertTier::start_ssd_warm(int layer, int e, const int32_t* ids, int k) {
     ssd_warm_layer_ = layer;
     ssd_warm_expert_ = e;
     ssd_warm_slot_ = slot;
-    blobs_.clear();
-    blobs_.push_back({blob_off_at(layer, e), need, place_ptr(layer, slot), &ssd_warm_state_});
+    warm_blobs_.clear();
+    warm_blobs_.push_back({blob_off_at(layer, e), need, place_ptr(layer, slot), &ssd_warm_state_});
     ++ssd_warm_started_;
     ++read_;
-    reads_.start(blobs_);
+    warm_reads_.start(warm_blobs_);
 }
 
 bool ExpertTier::finish_reads(std::string& err) {
-    if (ssd_warm_active_) {
-        std::string werr;
-        const bool ok = reads_.wait(werr);
-        const bool ready = ok && ssd_warm_state_.load(std::memory_order_acquire) == FileReads::State::Ready;
-        const int wl = ssd_warm_layer_;
-        const int we = ssd_warm_expert_;
-        const int32_t ws = ssd_warm_slot_;
-        ssd_warm_active_ = false;
-        ssd_warm_layer_ = -1;
-        ssd_warm_expert_ = -1;
-        ssd_warm_slot_ = -1;
-        if (ready && wl >= 0 && we >= 0 && ws >= 0) {
-            const size_t idx = (size_t) wl * n_expert_ + (size_t) we;
-            if (ram_idx_[idx] < 0) {
-                ram_idx_[idx] = ws;
-                stamp_[idx] = tick_;
-                ++ssd_warm_landed_;
-                return true;
-            }
-        }
-        if (wl >= 0 && ws >= 0) {
-            if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
-            vacant_ram_[(size_t) wl].push_back(ws);
-        }
-        if (!ready && !werr.empty())
-            basalt::log::warn(s_.area.c_str(), "route-ssd-warm read failed: %s", werr.c_str());
-        return true;
-    }
     const bool success = reads_.wait(err);
     if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(success);
     if (success) return true;
