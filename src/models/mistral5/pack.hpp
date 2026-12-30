@@ -15,7 +15,7 @@
 namespace basalt::models::mistral5 {
 
 /// The numbers of the tensor types a pack stores.
-constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeMxfp4 = 39, kTypeMxfp8 = 46;
+constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBF16 = 30, kTypeMxfp4 = 39, kTypeMxfp8 = 46;
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -84,7 +84,20 @@ struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
     kernels::NativeExpertLayout layout;
+    bool mxfp4() const { return gu_type == kTypeMxfp4 && d_type == kTypeMxfp4; }
 };
+
+/// Whether the first `n` layers (the model's own, the drafter's comes after them) are all MXFP4.
+inline bool all_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
+    return std::all_of(layers.begin(), layers.begin() + std::min<size_t>((size_t) n, layers.size()),
+                       [](const ExpertLayer& x) { return x.mxfp4(); });
+}
+
+/// Whether none of them is: a prompt on one card then reads only the experts its rows chose (PromptPath::native_experts).
+inline bool none_mxfp4(const std::vector<ExpertLayer>& layers, int n) {
+    return n > 0 && (size_t) n <= layers.size() &&
+           std::none_of(layers.begin(), layers.begin() + n, [](const ExpertLayer& x) { return x.mxfp4(); });
+}
 
 struct Pack {
     core::ModelFile file;

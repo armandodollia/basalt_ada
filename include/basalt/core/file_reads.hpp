@@ -48,7 +48,8 @@ public:
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
-    void start(const std::vector<Blob>& blobs);
+    /// Bulk callers consume a group together and can amortize submission over larger reads.
+    void start(const std::vector<Blob>& blobs, bool bulk = false);
     bool busy() const { return started_; }
     /// Non-blocking check whether the current batch has finished on the reader thread.
     bool done() const { return !started_ || done_flag_.load(std::memory_order_acquire); }
@@ -84,6 +85,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Blob> batch_;
+    bool bulk_ = false;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     std::atomic<bool> done_flag_{true};
     bool started_ = false;        ///< caller side: a batch is out

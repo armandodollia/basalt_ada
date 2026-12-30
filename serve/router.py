@@ -305,12 +305,13 @@ class Router(RouterQueue, RouterStatus):
         return out
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
-             forced: bool = False) -> Turn:
+             forced: bool = False, request_id: str | None = None) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         svc = base_of(svc)
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
+        turn.request_id = request_id
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -619,6 +620,19 @@ class Router(RouterQueue, RouterStatus):
             return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is svc else r.vram(reserve_mib))}
                                           for r in self.pools[svc]]}
         return result
+
+    def trim(self):
+        """POST /v1/trim: every loaded model's engine trims; the reply is the shown model's."""
+        others = self.loaded_models()
+        active = others.pop() if others else self.shown()
+        for svc in (active, *others):
+            for r in self.replicas_for(svc):
+                if r is not active and r.loaded():
+                    try:
+                        r.trim()
+                    except (ValueError, EngineDied, TimeoutError):
+                        pass
+        return active.trim()
 
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
