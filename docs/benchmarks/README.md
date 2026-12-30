@@ -2,8 +2,19 @@
 
 LP1 is the live config: 80.31 tok/s at 0.01246 mean KL. It is faster than the old `A0` baseline and closer to the exact model.
 
-**[Open the config explorer](deepseek-v41-flash-explorer.html)** to compare all 19 routing configs, see every measurement and copy the
-settings. It is one HTML file with no outside dependencies. GitHub shows its source, so open it from a local checkout in a browser.
+**[Open the interactive config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html)** to compare all 19 routing configs, switch axes (mean KL, Top-1, PPL ratio, SSD share), filter families, and copy JSON or CLI settings. It also works offline from a local checkout at [deepseek-v41-flash-explorer.html](deepseek-v41-flash-explorer.html).
+
+## Speed vs. accuracy frontier
+
+Click the chart to open the interactive explorer.
+
+<a href="https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/pareto-kl-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="img/pareto-kl-light.png">
+    <img alt="DeepSeek-V4.1-Flash RTX 4090 speed against mean KL Pareto frontier across all 19 routing configs" src="img/pareto-kl-dark.png" width="840">
+  </picture>
+</a>
 
 ## Pick a config
 
@@ -34,6 +45,18 @@ Put the keys in the DeepSeek entry under `models` in `basalt_home.json`, and rem
 - **Quality:** 486 replayed positions compared with exact EXL3 over the full vocabulary. This is not the 100-chunk BF16 WikiText-2 test on the
   [precision page](../precision/deepseek41.md), so the two sets of KL numbers can't be compared.
 - **LP2 and `A0`:** their mean KL is within one standard error (about 0.002), so treat their quality as equal.
+
+## Lossless and system tests
+
+Click the chart to inspect individual A/B pairs in the interactive explorer.
+
+<a href="https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html#tests">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="img/lossless-tests-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="img/lossless-tests-light.png">
+    <img alt="DeepSeek-V4.1-Flash RTX 4090 lossless speedups and post-routing system tests" src="img/lossless-tests-dark.png" width="840">
+  </picture>
+</a>
 
 ## Reports and raw data
 

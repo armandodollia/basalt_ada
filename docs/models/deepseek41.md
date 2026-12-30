@@ -269,7 +269,7 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
 Measured configs for a spilling RTX 4090, with settings to copy: [benchmarks](../benchmarks/README.md) and the
-[config explorer](../benchmarks/deepseek-v41-flash-explorer.html).
+[interactive config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html).
 
 ## Limits
 
