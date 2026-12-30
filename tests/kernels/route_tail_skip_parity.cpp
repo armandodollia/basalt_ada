@@ -309,42 +309,121 @@ int main(int argc, char** argv) {
                 t_dropped, t_total, t_disk_dropped, t_disk, t_bad);
     bad += t_bad;
     if (bench) {
-        ResidentTabs held;
-        held.has_ram = true;
-        for (auto* t : d_tab) held.add(t);
-        constexpr int kTop = 16;
-        std::vector<int32_t> ids(kMaxT * kTop);
-        std::vector<float> w(kMaxT * kTop, 0.1f);
-        for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (rng() % kMaxExperts);
-        cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+        constexpr int kWarmup = 100, kRuns = 2000, kTotal = kWarmup + kRuns;
         cudaStream_t s;
         cudaStreamCreate(&s);
-        constexpr int kRuns = 2000;
-        for (int i = 0; i < 100; ++i) route_tail_skip(d_ids, d_w, held, kMaxT * kTop, kTop, 7, kMaxExperts, d_cnt, s);
-        cudaStreamSynchronize(s);
         cudaEvent_t a, b;
         cudaEventCreate(&a);
         cudaEventCreate(&b);
-        cudaEventRecord(a, s);
-        for (int i = 0; i < kRuns; ++i) route_tail_skip(d_ids, d_w, held, kMaxT * kTop, kTop, 7, kMaxExperts, d_cnt, s);
-        cudaEventRecord(b, s);
-        cudaEventSynchronize(b);
-        float ms = 0;
-        cudaEventElapsedTime(&ms, a, b);
-        std::printf("route_tail_skip_parity: bench %d-token window, top 16, 4 tables: %.2f us per launch\n", kMaxT, 1000.0 * ms / kRuns);
 
-        RouteSkipArgs targs{4, 0.20f, 0.10f, true};
-        for (int i = 0; i < 100; ++i)
-            route_skip_tiered(d_ids, d_w, held, 6 * 6, 6, targs, 384, d_cnt, s, kRouteTailSkipWide);
-        cudaStreamSynchronize(s);
-        cudaEventRecord(a, s);
-        for (int i = 0; i < kRuns; ++i)
-            route_skip_tiered(d_ids, d_w, held, 6 * 6, 6, targs, 384, d_cnt, s, kRouteTailSkipWide);
-        cudaEventRecord(b, s);
-        cudaEventSynchronize(b);
-        cudaEventElapsedTime(&ms, a, b);
-        std::printf("route_skip_tiered_parity: bench 6-token window, top 6, 384 experts: %.2f us per launch\n", 1000.0 * ms / kRuns);
+        // Legacy route_tail_skip bench: independent untouched windows per launch and fresh 4-table residency.
+        {
+            ResidentTabs held;
+            for (int t = 0; t < ResidentTabs::kMax; ++t) {
+                std::vector<int32_t> tab(kMaxExperts, -1);
+                for (int e = 0; e < kMaxExperts; ++e) tab[e] = (e + t) % 8 == 0 ? e : -1;
+                cudaMemcpy(d_tab[t], tab.data(), kMaxExperts * 4, cudaMemcpyHostToDevice);
+                held.add(d_tab[t]);
+            }
+            constexpr int kTop = 16, kWinN = kMaxT * kTop;
+            std::vector<int32_t> ids((size_t) kTotal * kWinN);
+            std::vector<float> w((size_t) kTotal * kWinN, 0.1f);
+            for (int run = 0; run < kTotal; ++run) {
+                for (int t = 0; t < kMaxT; ++t) {
+                    const size_t base = ((size_t) run * kMaxT + t) * kTop;
+                    for (int j = 0; j < kTop; ++j) {
+                        ids[base + j] = (int32_t) ((rng() % (kMaxExperts / kTop)) * kTop + j);
+                        w[base + j] = (float) (kTop - j) / (float) kTop;
+                    }
+                }
+            }
+            int32_t* d_bids = nullptr;
+            float* d_bw = nullptr;
+            cudaMalloc(&d_bids, ids.size() * 4);
+            cudaMalloc(&d_bw, w.size() * 4);
+            cudaMemcpy(d_bids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_bw, w.data(), w.size() * 4, cudaMemcpyHostToDevice);
+            for (int i = 0; i < kWarmup; ++i)
+                route_tail_skip(d_bids + (size_t) i * kWinN, d_bw + (size_t) i * kWinN, held, kWinN, kTop, 7, kMaxExperts,
+                                d_cnt, s);
+            cudaStreamSynchronize(s);
+            cudaMemsetAsync(d_cnt, 0, 8 * 8, s);
+            cudaEventRecord(a, s);
+            for (int i = 0; i < kRuns; ++i)
+                route_tail_skip(d_bids + (size_t) (kWarmup + i) * kWinN, d_bw + (size_t) (kWarmup + i) * kWinN, held, kWinN,
+                                kTop, 7, kMaxExperts, d_cnt, s);
+            cudaEventRecord(b, s);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            unsigned long long bc[8] = {};
+            cudaMemcpy(bc, d_cnt, sizeof bc, cudaMemcpyDeviceToHost);
+            bad += bc[0] != (unsigned long long) kRuns * kWinN || bc[1] == 0;
+            std::printf("route_tail_skip_parity: bench %d-token window, top 16, 4 tables: %.2f us per launch (%llu dropped)\n",
+                        kMaxT, 1000.0 * ms / kRuns, bc[1]);
+            cudaFree(d_bids);
+            cudaFree(d_bw);
+        }
+
+        // Tiered route_skip_tiered bench: fresh 384-expert 3-tier table and independent untouched windows per launch.
+        {
+            constexpr int kBenchExp = 384, kBenchT = 6, kBenchTop = 6, kBenchN = kBenchT * kBenchTop;
+            std::vector<int32_t> ttab(kBenchExp, kResidentDisk);
+            for (int e = 0; e < 24; ++e) ttab[e] = e;
+            for (int e = 24; e < 156; ++e) ttab[e] = kResidentRam;
+            int32_t* d_ttab = nullptr;
+            cudaMalloc(&d_ttab, kBenchExp * 4);
+            cudaMemcpy(d_ttab, ttab.data(), kBenchExp * 4, cudaMemcpyHostToDevice);
+            ResidentTabs theld;
+            theld.has_ram = true;
+            theld.add(d_ttab);
+
+            constexpr float kBaseW[kBenchTop] = {0.42f, 0.22f, 0.14f, 0.10f, 0.07f, 0.05f};
+            std::vector<int32_t> tids((size_t) kTotal * kBenchN);
+            std::vector<float> tw((size_t) kTotal * kBenchN);
+            for (int run = 0; run < kTotal; ++run) {
+                for (int t = 0; t < kBenchT; ++t) {
+                    const size_t base = ((size_t) run * kBenchT + t) * kBenchTop;
+                    int32_t start = (int32_t) (rng() % kBenchExp);
+                    for (int j = 0; j < kBenchTop; ++j) {
+                        tids[base + j] = (start + j * 53) % kBenchExp;
+                        tw[base + j] = kBaseW[j];
+                    }
+                }
+            }
+            int32_t* d_tids = nullptr;
+            float* d_tw = nullptr;
+            cudaMalloc(&d_tids, tids.size() * 4);
+            cudaMalloc(&d_tw, tw.size() * 4);
+            cudaMemcpy(d_tids, tids.data(), tids.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tw, tw.data(), tw.size() * 4, cudaMemcpyHostToDevice);
+
+            const RouteSkipArgs targs{4, 0.20f, 0.10f, true};
+            for (int i = 0; i < kWarmup; ++i)
+                route_skip_tiered(d_tids + (size_t) i * kBenchN, d_tw + (size_t) i * kBenchN, theld, kBenchN, kBenchTop, targs,
+                                  kBenchExp, d_cnt, s, kRouteTailSkipWide);
+            cudaStreamSynchronize(s);
+            cudaMemsetAsync(d_cnt, 0, 8 * 8, s);
+            cudaEventRecord(a, s);
+            for (int i = 0; i < kRuns; ++i)
+                route_skip_tiered(d_tids + (size_t) (kWarmup + i) * kBenchN, d_tw + (size_t) (kWarmup + i) * kBenchN, theld,
+                                  kBenchN, kBenchTop, targs, kBenchExp, d_cnt, s, kRouteTailSkipWide);
+            cudaEventRecord(b, s);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            unsigned long long bc[8] = {};
+            cudaMemcpy(bc, d_cnt, sizeof bc, cudaMemcpyDeviceToHost);
+            bad += bc[0] != (unsigned long long) kRuns * kBenchN || bc[1] == 0 || bc[6] == 0;
+            std::printf("route_skip_tiered_parity: bench %d-token window, top %d, %d experts: %.2f us per launch (%llu dropped, %llu SSD)\n",
+                        kBenchT, kBenchTop, kBenchExp, 1000.0 * ms / kRuns, bc[1], bc[6]);
+            cudaFree(d_tids);
+            cudaFree(d_tw);
+            cudaFree(d_ttab);
+        }
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        cudaStreamDestroy(s);
     }
     return bad == 0 && dropped > 0 && t_dropped > 0 && t_disk_dropped > 0 ? 0 : 1;
 }
