@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash benchmarks (RTX 4090)
 
-LP1 is the live config: 78.54 tok/s sweep (77.55 ABBA) at 0.01246 mean KL. It is faster than the old `A0` baseline and closer to the exact model.
+`LP1` (`deepseek-v4.1-flash`) is the default live config at 78.54 tok/s sweep (77.55 ABBA, 40.6 tok/s live coding) and 0.01246 mean KL. `P2f` (`deepseek-v4.1-flash-fast`, `reasoning-effort: medium`) is also live as an explicit fast alias at 100.53 tok/s sweep (99.71 ABBA, 57.6 tok/s live coding, 0 loops) and 0.05600 mean KL.
 
 **[Open the interactive config explorer](https://armandodollia.github.io/basalt_ada/benchmarks/deepseek-v41-flash-explorer.html)** to compare all 23 routing configs, switch axes (mean KL, Top-1, PPL ratio, SSD share), filter families, and copy JSON or CLI settings. It also works offline from a local checkout at [deepseek-v41-flash-explorer.html](deepseek-v41-flash-explorer.html).
 
@@ -20,20 +20,20 @@ Click the chart to open the interactive explorer.
 
 | Config | Use it for | Speed (tok/s) | Mean KL | Top-1 |
 |---|---|---:|---:|---:|
-| **`LP1` (live)** | Best quality. It never skips an expert | 78.54 sweep, 77.55 ABBA | 0.01246 | 96.50% |
+| **`LP1` (live default)** | Best quality. It never skips an expert (`deepseek-v4.1-flash`) | 78.54 sweep, 77.55 ABBA | 0.01246 | 96.50% |
 | `LP2` | Most speed under 0.020 mean KL. It never skips an expert | 85.95 | 0.01808 | 94.03% |
 | `LP4` | Fast zero-skip pick. Beats `Q4` on speed, KL and Top-1 | 92.01 sweep, 92.60 ABBA | 0.03643 | 92.80% |
-| `P2f` | Most speed before quality falls off | 100.53 sweep, 99.71 ABBA | 0.05600 | 90.74% |
+| **`P2f` (live fast)** | Most speed before quality falls off (`deepseek-v4.1-flash-fast`, 57.6 tok/s live coding) | 100.53 sweep, 99.71 ABBA | 0.05600 | 90.74% |
 | `A0` | The old baseline, kept for comparison | 67.10 sweep, 66.44 ABBA | 0.01757 | 94.03% |
 
 Put the keys in the DeepSeek entry under `models` in `basalt_home.json`, and remove any other `route-` keys first.
 
 | Config | JSON keys |
 |---|---|
-| **`LP1` (live)** | `"route-prior": 0.35, "route-prior-ram": 0.14, "reasoning-effort": "high"` |
+| **`LP1` (live default)** | `"route-prior": 0.35, "route-prior-ram": 0.14, "reasoning-effort": "high"` |
 | `LP2` | `"route-prior": 0.45, "route-prior-ram": 0.18` |
 | `LP4` | `"route-prior": 0.65, "route-prior-ram": 0.35` |
-| `P2f` | `"route-prior": 0.5, "route-prior-ram": 0.24, "route-ssd-skip": 0.28, "route-ram-skip": 0.15, "route-ssd-warm": true` |
+| **`P2f` (live fast)** | `"route-prior": 0.5, "route-prior-ram": 0.24, "route-ssd-skip": 0.28, "route-ram-skip": 0.15, "route-ssd-warm": true, "reasoning-effort": "medium"` |
 | `A0` | `"route-prior": 0.1, "route-tail-skip": 4` |
 
 ## How these were measured

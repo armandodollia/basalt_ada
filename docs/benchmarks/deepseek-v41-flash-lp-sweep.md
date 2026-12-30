@@ -45,11 +45,11 @@ Automatic placement was `10/135/239` except `LP2b` and ABBA `B1` at `10/136/238`
 | `A` (`LP1`, `0.35 / 0.14`) | 77.25 / 77.85 | 77.55 | 0.42 / 0.60 | 49.39 | 3.83 | 74.05 / 10.60 / 15.30 / 0.80 | 10,163.5 |
 | `B` (`LP4`, `0.65 / 0.35`) | 92.23 / 92.97 | **92.60 (+19.41%)** | 0.52 / 0.74 | 41.06 (−16.86%) | 3.80 | 79.60 / 7.75 / 12.70 / 0.50 | 6,361.0 (−37.41%) |
 
-## Long Thinking + Coding Diagnostic (`max_tokens=4096`, `reasoning-effort: high`, seed 1)
+## Long Thinking + Coding Diagnostic (live `c1eba8c92`, seed 1)
 
-| Metric | Live `LP1` (`0.35 / 0.14`) | Isolated `LP4` (`0.65 / 0.35`) |
-| --- | ---: | ---: |
-| Prompt / completion tokens | 238 / 4,096 (3,074 reasoning + 1,022 answer) | 238 / 4,096 (3,074 reasoning + 1,022 answer) |
-| Overall decode tok/s | **40.6** (38.3 reasoning / 49.8 answer) | **48.9** (45.0 reasoning / 66.3 answer) |
-| 16-word repeats (thinking / answer / cross) | 0 / 3 / 0 | 0 / 0 / 0 |
-| 16-token repeats (thinking / answer / cross) | 0 / 24 / 0 | 3 / 1 / 0 |
+| Metric | Live `LP1` (`0.35 / 0.14`, `high`, 4,096 tok) | Isolated `LP4` (`0.65 / 0.35`, `high`, 4,096 tok) | Live `P2f` (`deepseek-v4.1-flash-fast`, `medium`, 2,048 tok) |
+| --- | ---: | ---: | ---: |
+| Prompt / completion tokens | 238 / 4,096 (3,074 reasoning + 1,022 answer) | 238 / 4,096 (3,074 reasoning + 1,022 answer) | 48 / 2,048 (1,538 reasoning + 510 answer) |
+| Overall decode tok/s | **40.6** (38.3 reasoning / 49.8 answer) | **48.9** (45.0 reasoning / 66.3 answer) | **57.6** |
+| 16-word repeats (thinking / answer / cross) | 0 / 3 / 0 | 0 / 0 / 0 | 0 / 0 / 23 (all `count=2`, draft copied once into answer) |
+| 16-token repeats (thinking / answer / cross) | 0 / 24 / 0 | 3 / 1 / 0 | n/a |
