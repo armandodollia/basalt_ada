@@ -1,0 +1,19 @@
+preset,binary_sha,flags,homes_gpu_ram_ssd,conv_toks,conv_ms_w,struct_toks,struct_ms_w,prose_toks,prose_ms_w,overall_toks,overall_ms_w,speedup_vs_a0_sweep
+A0_base,12a48202c,"--route-prior 0.1 --route-tail-skip 4",14/136/234,30.91,63.70,100.95,59.10,33.56,48.70,67.10,56.82,1.000
+A0_cand,7fe552aad,"--route-prior 0.1 --route-tail-skip 4",14/136/234,30.28,66.35,101.74,58.64,33.23,47.02,65.99,56.31,0.983
+Q1,7fe552aad,"--route-prior 0.18 --route-prior-ram 0.08 --route-ssd-skip 0.22 --route-ssd-warm",14/136/234,36.50,55.21,101.01,59.06,38.44,41.73,72.33,52.55,1.078
+P1,7fe552aad,"--route-prior 0.1 --route-prior-ram 0.08 --route-ssd-skip 0.25 --route-ssd-warm --route-tail-skip 4",14/136/234,40.93,48.97,101.91,58.59,41.16,40.89,74.24,51.01,1.106
+Q3,7fe552aad,"--route-prior 0.25 --route-prior-ram 0.10 --route-ssd-skip 0.25 --route-ram-skip 0.06 --route-ssd-warm",14/136/234,38.33,50.78,116.49,51.26,39.99,41.56,78.18,48.10,1.165
+Q2,7fe552aad,"--route-prior 0.28 --route-prior-ram 0.12 --route-ssd-skip 0.25 --route-ssd-warm",14/136/234,40.74,49.51,119.12,50.13,41.46,41.06,81.96,47.11,1.222
+P2,7fe552aad,"--route-prior 0.2 --route-prior-ram 0.12 --route-ssd-skip 0.25 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,43.96,45.27,124.83,47.84,45.49,36.69,85.78,43.80,1.278
+Q4,7fe552aad,"--route-prior 0.40 --route-prior-ram 0.16 --route-ssd-skip 0.25 --route-ssd-warm",14/136/234,42.76,50.10,139.56,42.79,43.28,39.01,91.12,42.91,1.358
+P2c,7fe552aad,"--route-prior 0.30 --route-prior-ram 0.16 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,45.18,43.88,136.44,43.76,47.71,36.82,91.34,41.71,1.361
+P2d,7fe552aad,"--route-prior 0.35 --route-prior-ram 0.18 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,45.91,44.42,142.20,41.99,47.91,36.62,93.99,40.88,1.401
+P2e,7fe552aad,"--route-prior 0.40 --route-prior-ram 0.20 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,49.11,45.12,148.71,40.08,48.88,36.92,97.29,40.22,1.450
+P2a,7fe552aad,"--route-prior 0.25 --route-prior-ram 0.14 --route-ssd-skip 0.28 --route-ram-skip 0.18 --route-ssd-warm",14/136/234,49.82,40.28,159.94,37.30,48.42,35.40,99.26,37.49,1.479
+P2g,7fe552aad,"--route-prior 0.60 --route-prior-ram 0.28 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,46.20,42.17,165.44,36.09,45.54,34.00,100.32,36.65,1.495
+P2f,7fe552aad,"--route-prior 0.50 --route-prior-ram 0.24 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm",14/136/234,45.57,45.46,158.02,37.79,48.18,35.43,100.53,38.50,1.498
+P2b,7fe552aad,"--route-prior 0.20 --route-prior-ram 0.12 --route-ssd-skip 0.30 --route-ram-skip 0.22 --route-ssd-warm",14/136/234,51.03,36.86,173.04,34.45,51.23,31.32,108.51,33.96,1.617
+P3,7fe552aad,"--route-prior 0.35 --route-prior-ram 0.18 --route-ssd-skip 0.30 --route-ram-skip 0.22 --route-ssd-warm",14/136/234,49.79,37.32,174.41,34.24,53.49,33.43,109.34,34.71,1.630
+P4,7fe552aad,"--route-prior 0.50 --route-prior-ram 0.20 --route-ssd-skip 0.35 --route-ram-skip 0.30 --route-ssd-warm",14/136/234,52.42,34.15,183.91,32.47,52.44,30.15,113.42,32.09,1.690
+P5,7fe552aad,"--route-prior 0.70 --route-prior-ram 0.25 --route-ssd-skip 0.40 --route-ram-skip 0.35 --route-ssd-warm --route-tail-skip 2",14/136/234,56.34,33.48,192.37,31.01,54.61,29.50,116.02,31.17,1.729
