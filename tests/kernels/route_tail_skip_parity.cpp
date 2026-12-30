@@ -358,9 +358,9 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&ms, a, b);
             unsigned long long bc[8] = {};
             cudaMemcpy(bc, d_cnt, sizeof bc, cudaMemcpyDeviceToHost);
-            bad += bc[0] != (unsigned long long) kRuns * kWinN || bc[1] == 0;
+            bad += bc[0] != (unsigned long long) kRuns * kWinN || bc[2] != (unsigned long long) kRuns * kWinN / 4;
             std::printf("route_tail_skip_parity: bench %d-token window, top 16, 4 tables: %.2f us per launch (%llu dropped)\n",
-                        kMaxT, 1000.0 * ms / kRuns, bc[1]);
+                        kMaxT, 1000.0 * ms / kRuns, bc[2]);
             cudaFree(d_bids);
             cudaFree(d_bw);
         }
@@ -414,9 +414,10 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&ms, a, b);
             unsigned long long bc[8] = {};
             cudaMemcpy(bc, d_cnt, sizeof bc, cudaMemcpyDeviceToHost);
-            bad += bc[0] != (unsigned long long) kRuns * kBenchN || bc[1] == 0 || bc[6] == 0;
-            std::printf("route_skip_tiered_parity: bench %d-token window, top %d, %d experts: %.2f us per launch (%llu dropped, %llu SSD)\n",
-                        kBenchT, kBenchTop, kBenchExp, 1000.0 * ms / kRuns, bc[1], bc[6]);
+            bad += bc[0] != (unsigned long long) kRuns * kBenchN || bc[2] <= (unsigned long long) kRuns ||
+                   bc[7] <= (unsigned long long) kRuns;
+            std::printf("route_skip_tiered_parity: bench %d-token window, top %d, %d experts: %.2f us per launch (%llu dropped, %llu SSD dropped)\n",
+                        kBenchT, kBenchTop, kBenchExp, 1000.0 * ms / kRuns, bc[2], bc[7]);
             cudaFree(d_tids);
             cudaFree(d_tw);
             cudaFree(d_ttab);
