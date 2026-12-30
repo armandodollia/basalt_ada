@@ -518,6 +518,7 @@ class Precedence(unittest.TestCase):
             ("route-ssd-skip", 0.2, ["--route-ssd-skip", "0.2"]),
             ("route-ssd-skip", True, ["--route-ssd-skip"]),
             ("route-ram-skip", 0.1, ["--route-ram-skip", "0.1"]),
+            ("route-ram-skip", True, ["--route-ram-skip"]),
             ("route-ssd-warm", True, ["--route-ssd-warm"]),
             ("route-ssd-warm", False, []),
         ):

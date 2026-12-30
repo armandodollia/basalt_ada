@@ -12,6 +12,22 @@
 namespace basalt::model {
 namespace {
 constexpr int kRouteTailSkipMaxK = 16;   // the most routed experts per token of any model's router
+
+void read_opt_float(FlagArgs& args, float& dst, float bare, float hi, bool inclusive_hi, const char* err_msg, int& code) {
+    dst = bare;
+    if (args.peek() == nullptr) return;
+    char* e = nullptr;
+    const float v = std::strtof(args.peek(), &e);
+    if (e == args.peek() || *e != '\0') return;
+    args.take();
+    const bool ok = v > 0.0f && (inclusive_hi ? v <= hi : v < hi);
+    if (!ok) {
+        basalt::log::error("basalt", "%s", err_msg);
+        code = 2;
+        return;
+    }
+    dst = v;
+}
 }  // namespace
 
 void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
@@ -30,66 +46,14 @@ void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
                 r.tail_skip = (int) v;
             }
         }
-    } else if (flag == Flag::route_prior) {   // the value is optional: a number in (0, 16] when one follows
-        r.prior = RouteFlags::kPriorBare;
-        if (args.peek() != nullptr) {
-            char* e = nullptr;
-            const float v = std::strtof(args.peek(), &e);
-            if (e != args.peek() && *e == '\0') {
-                args.take();
-                if (!(v > 0.0f && v <= 16.0f)) {
-                    basalt::log::error("basalt", "--route-prior: LAMBDA must be in (0, 16]");
-                    code = 2;
-                    return;
-                }
-                r.prior = v;
-            }
-        }
+    } else if (flag == Flag::route_prior) {
+        read_opt_float(args, r.prior, RouteFlags::kPriorBare, 16.0f, true, "--route-prior: LAMBDA must be in (0, 16]", code);
     } else if (flag == Flag::route_prior_ram) {
-        r.prior_ram = RouteFlags::kPriorRamBare;
-        if (args.peek() != nullptr) {
-            char* e = nullptr;
-            const float v = std::strtof(args.peek(), &e);
-            if (e != args.peek() && *e == '\0') {
-                args.take();
-                if (!(v > 0.0f && v <= 16.0f)) {
-                    basalt::log::error("basalt", "--route-prior-ram: LAMBDA must be in (0, 16]");
-                    code = 2;
-                    return;
-                }
-                r.prior_ram = v;
-            }
-        }
+        read_opt_float(args, r.prior_ram, RouteFlags::kPriorRamBare, 16.0f, true, "--route-prior-ram: LAMBDA must be in (0, 16]", code);
     } else if (flag == Flag::route_ssd_skip) {
-        r.ssd_skip = RouteFlags::kSsdSkipBare;
-        if (args.peek() != nullptr) {
-            char* e = nullptr;
-            const float v = std::strtof(args.peek(), &e);
-            if (e != args.peek() && *e == '\0') {
-                args.take();
-                if (!(v > 0.0f && v < 1.0f)) {
-                    basalt::log::error("basalt", "--route-ssd-skip: THRESH must be in (0, 1)");
-                    code = 2;
-                    return;
-                }
-                r.ssd_skip = v;
-            }
-        }
+        read_opt_float(args, r.ssd_skip, RouteFlags::kSsdSkipBare, 1.0f, false, "--route-ssd-skip: THRESH must be in (0, 1)", code);
     } else if (flag == Flag::route_ram_skip) {
-        r.ram_skip = RouteFlags::kRamSkipBare;
-        if (args.peek() != nullptr) {
-            char* e = nullptr;
-            const float v = std::strtof(args.peek(), &e);
-            if (e != args.peek() && *e == '\0') {
-                args.take();
-                if (!(v > 0.0f && v < 1.0f)) {
-                    basalt::log::error("basalt", "--route-ram-skip: THRESH must be in (0, 1)");
-                    code = 2;
-                    return;
-                }
-                r.ram_skip = v;
-            }
-        }
+        read_opt_float(args, r.ram_skip, RouteFlags::kRamSkipBare, 1.0f, false, "--route-ram-skip: THRESH must be in (0, 1)", code);
     } else if (flag == Flag::route_ssd_warm) {
         r.ssd_warm = true;
     }
