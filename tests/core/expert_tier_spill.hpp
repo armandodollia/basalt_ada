@@ -184,5 +184,79 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
+    // Tier-aware route residency publication (GPU 0 / RAM -2 / SSD -1) and non-blocking SSD warm-up on repeat drops,
+    // verifying zero RAM place leaks and exact data integrity once landed.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-ssd-warm";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        spec.route_ssd_skip = 0.25f;
+        spec.route_prior_ram = 0.10f;
+        spec.route_ssd_warm = true;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "ssd-warm test setup: %s\n", err.c_str());
+            return 1;
+        }
+        CHECK(tier.route_lossy() && tier.route_skip_active() && tier.route_ssd_warm());
+        tier.publish_held(nullptr);
+        CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+        const kernels::ResidentTabs tabs = tier.held_tabs(0);
+        CHECK(tabs.n == 1 && tabs.has_ram);
+        std::vector<int32_t> htab(kExperts);
+        CHECK(cudaMemcpy(htab.data(), tabs.t[0], kExperts * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        const int32_t cold = kExperts - 1;
+        CHECK(htab[0] >= 0 && htab[kSlots] == kernels::kResidentRam && htab[cold] == kernels::kResidentDisk);
+        // First warm-drop of `cold`: dropped, no synchronous read, not warmed on a one-off miss.
+        const int32_t drop_id = kernels::encode_ssd_warm_drop(cold);
+        const int32_t ids[] = {0, kSlots, drop_id};
+        tier.begin_token(1);
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(0, ids, 3, lk, err));
+        CHECK(lk.dropped[2] && !lk.reading[2] && !lk.dev[2] && !lk.host[2]);
+        tier.settle();
+        CHECK(!tier.locate(0, cold).pinned);
+        // Second (repeat) warm-drop of `cold`: dropped immediately with no sync read, warmed asynchronously into RAM.
+        tier.begin_token(1);
+        CHECK(tier.lookup(0, ids, 3, lk, err));
+        CHECK(lk.dropped[2] && !lk.reading[2]);
+        // Layer 1 with no sync SSD misses must not stall or fail while layer 0's warm-up runs.
+        const int32_t l1_ids[] = {0, kSlots, -1};
+        CHECK(tier.lookup(1, l1_ids, 3, lk, err));
+        CHECK(lk.dropped[2] && !lk.reading[2]);
+        tier.settle();
+        const auto warmed = tier.locate(0, cold);
+        CHECK(warmed.pinned != nullptr);
+        if (warmed.pinned) CHECK(std::memcmp(warmed.pinned, data.data() + (size_t) cold * blob, blob) == 0);
+        // Re-publishing held table now marks `cold` as kResidentRam.
+        tier.publish_held(nullptr);
+        CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
+        CHECK(cudaMemcpy(htab.data(), tabs.t[0], kExperts * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(htab[cold] == kernels::kResidentRam);
+        // Verify exact RAM place conservation across all layers.
+        const auto& rtab = tier.ram_table();
+        for (int l = 0; l < kLayers; ++l) {
+            std::vector<int32_t> places = tier.ram_idle_places(l);
+            for (int e = 0; e < kExperts; ++e)
+                if (rtab[(size_t) l * kExperts + e] >= 0) places.push_back(rtab[(size_t) l * kExperts + e]);
+            std::sort(places.begin(), places.end());
+            for (size_t i = 0; i < places.size(); ++i) CHECK(places[i] == (int32_t) i);
+        }
+    }
     return 0;
 }
