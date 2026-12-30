@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeepSeek-V4.1-Flash config explorer (RTX 4090)</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f1f4f5; --surface: #ffffff; --sunk: #f1f4f5; --ink: #14191e; --ink-2: #505c66;
+  --line: #dce2e6; --line-2: #b4bfc6; --hover: #e8edef; --pick: #e2e9ed;
+  --base: #6d7a85; --lp: #f47230; --q: #257de0; --p: #00b894;
+  --live-bg: #fdeadf; --live-ink: #8a3408; --gate: rgba(10, 172, 35, .09); --gate-ink: #006c10;
+  --shadow: 0 6px 20px rgba(20, 25, 30, .16);
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11161a; --surface: #1a2126; --sunk: #12181c; --ink: #eef2f4; --ink-2: #a9b5be;
+    --line: #2d373e; --line-2: #52606a; --hover: #232c32; --pick: #2b363e;
+    --base: #93a0aa; --lp: #e76624; --q: #338ced; --p: #00a888;
+    --live-bg: #43230f; --live-ink: #ffc09c; --gate: rgba(83, 197, 86, .10); --gate-ink: #7fd781;
+    --shadow: 0 8px 24px rgba(0, 0, 0, .5);
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-tap-highlight-color: transparent; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 var(--sans); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+::selection { background: var(--ink); color: var(--surface); }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+a { color: inherit; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+a:hover { text-decoration-color: currentColor; }
+h1, h2, h3, p, dl, dd, pre, ul { margin: 0; }
+h1 { font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.015em; text-wrap: balance; }
+h2 { font-size: 19px; line-height: 1.3; font-weight: 650; letter-spacing: -.005em; }
+h3 { font-size: 14px; line-height: 1.4; font-weight: 650; }
+code, pre { font-family: var(--mono); font-size: 13px; }
+button, input { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.page { max-width: 1480px; margin: 0 auto; padding: 24px 24px 48px; }
+
+header { display: flex; gap: 16px; align-items: flex-start; }
+.mark { width: 44px; height: 42px; flex: none; }
+header p { color: var(--ink-2); max-width: 74ch; margin-top: 6px; }
+nav { margin-top: 8px; font-size: 14px; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+
+.tabs { display: flex; gap: 4px; margin: 24px 0 0; border-bottom: 1px solid var(--line-2); }
+.tabs button { appearance: none; border: 0; background: none; padding: 10px 14px; min-height: 44px; color: var(--ink-2); font-weight: 600; cursor: pointer; border-bottom: 3px solid transparent; margin-bottom: -1px; border-radius: 6px 6px 0 0; }
+.tabs button:hover { color: var(--ink); background: var(--hover); }
+.tabs button[aria-selected=true] { color: var(--ink); border-bottom-color: var(--ink); }
+
+.controls { display: flex; flex-wrap: wrap; gap: 14px 28px; padding: 18px 0; align-items: flex-end; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+legend { padding: 0; font-size: 13px; color: var(--ink-2); margin-bottom: 6px; }
+.seg { display: flex; flex-wrap: wrap; gap: 4px; }
+.seg label { position: relative; cursor: pointer; }
+.seg input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.seg span { display: flex; align-items: center; gap: 7px; min-height: 36px; padding: 6px 12px; border-radius: 6px; font-size: 14px; border: 1px solid var(--line-2); background: var(--surface); }
+.seg label:hover span { background: var(--hover); }
+.seg input:checked + span { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 600; }
+.seg input:focus-visible + span { outline: 2px solid var(--ink); outline-offset: 2px; }
+.check { display: flex; align-items: center; gap: 8px; min-height: 36px; font-size: 14px; cursor: pointer; }
+.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--ink); }
+.check:has(:disabled) { color: var(--ink-2); cursor: default; }
+
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) 400px; grid-template-areas: "chart side" "table side"; grid-template-rows: auto 1fr; gap: 20px; align-items: start; }
+.panel { background: var(--surface); border-radius: 10px; padding: 20px; min-width: 0; }
+.a-chart { grid-area: chart; } .a-table { grid-area: table; }
+.side { grid-area: side; position: sticky; top: 16px; max-height: calc(100vh - 32px); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+.lede { color: var(--ink-2); max-width: 78ch; margin-top: 4px; }
+
+.ytitle { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 2px 20px; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+.plot { position: relative; margin-top: 4px; }
+.plot svg { display: block; width: 100%; overflow: visible; }
+.plot text { font-family: var(--sans); font-size: 13px; fill: var(--ink-2); }
+.gridline { stroke: var(--line); } .axis { stroke: var(--line-2); }
+.front { fill: none; stroke: var(--ink); stroke-width: 2; stroke-linejoin: round; animation: in .3s ease-out; }
+.gate { fill: var(--gate); } .plot text.gate-t { fill: var(--gate-ink); }
+.pt { cursor: pointer; transition: transform .28s cubic-bezier(.2, .8, .2, 1), opacity .2s; outline: none; }
+.pt .hit { fill: transparent; }
+.pt .m { stroke-width: 2; }
+.pt .halo { fill: none; stroke: var(--ink); stroke-width: 2; opacity: 0; }
+.pt[aria-checked=true] .halo { opacity: 1; }
+.pt:hover .halo { opacity: .45; } .pt[aria-checked=true]:hover .halo { opacity: 1; }
+.pt:focus-visible .halo { opacity: 1; stroke-dasharray: 3 2; }
+.pt.ghost { opacity: .2; pointer-events: none; }
+.pt .range { stroke-width: 3; stroke-linecap: round; opacity: .55; } .pt .link { stroke-width: 1; opacity: .55; } .pt .mean { stroke-width: 2; }
+.lab { transition: transform .28s cubic-bezier(.2, .8, .2, 1); pointer-events: none; }
+.plot .lab text { fill: var(--ink-2); paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; font-weight: 500; }
+.plot .lab.strong text { fill: var(--ink); font-weight: 700; }
+.lab line { stroke: var(--line-2); }
+.fb { fill: var(--base); stroke: var(--base); } .fl { fill: var(--lp); stroke: var(--lp); } .fq { fill: var(--q); stroke: var(--q); } .fp { fill: var(--p); stroke: var(--p); }
+.pt .m.on { stroke: var(--surface); } .pt .m.off { fill: var(--surface); }
+@keyframes in { from { opacity: 0; } }
+
+.key { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 12px; padding: 0; list-style: none; }
+.key li { display: inline-flex; align-items: center; gap: 7px; }
+.key svg, .sw { width: 16px; height: 16px; flex: none; overflow: visible; }
+
+.tip { position: absolute; z-index: 5; pointer-events: none; background: var(--ink); color: var(--surface); border-radius: 8px; padding: 9px 12px; font-size: 13px; line-height: 1.45; box-shadow: var(--shadow); width: max-content; max-width: 260px; }
+.tip b { font-size: 14px; }
+
+.who { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.who h2 { font-size: 24px; line-height: 1.2; }
+.live { display: inline-flex; align-items: center; gap: 6px; background: var(--live-bg); color: var(--live-ink); font-size: 13px; font-weight: 650; padding: 2px 9px 2px 7px; border-radius: 99px; }
+.live svg { width: 12px; height: 12px; fill: var(--live-ink); }
+.fam { color: var(--ink-2); font-size: 14px; }
+.top3 { display: grid; grid-template-columns: repeat(3, auto); justify-content: space-between; gap: 8px 16px; margin: 14px 0 12px; }
+.top3 dt { font-size: 13px; color: var(--ink-2); } .top3 dd { font-size: 21px; font-weight: 650; letter-spacing: -.01em; line-height: 1.25; }
+.note { font-size: 14px; } .beat { font-size: 14px; color: var(--ink-2); margin-top: 6px; }
+.copy { margin-top: 16px; }
+.copy .bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.copy pre { background: var(--sunk); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.copy p { font-size: 13px; color: var(--ink-2); margin-top: 6px; }
+.btn { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--surface); font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.btn:hover { background: var(--hover); } .btn:active { background: var(--pick); }
+.btn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.btn.done { background: var(--ink); border-color: var(--ink); color: var(--surface); }
+.facts { margin-top: 20px; } .facts h3 { padding-bottom: 5px; border-bottom: 1px solid var(--line-2); }
+.facts dl { display: grid; grid-template-columns: auto 1fr; font-size: 14px; }
+.facts dt, .facts dd { padding: 5px 0; border-bottom: 1px solid var(--line); } .facts dt { color: var(--ink-2); padding-right: 14px; } .facts dd { text-align: right; }
+.facts .none { color: var(--ink-2); }
+.srcs { font-size: 13px; padding: 6px 0 0; list-style: none; } .srcs li { overflow-wrap: anywhere; margin-top: 4px; color: var(--ink-2); }
+
+.scroll { overflow-x: auto; margin: 12px -20px -8px; padding: 0 20px 8px; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th { text-align: right; padding: 0; border-bottom: 1px solid var(--line-2); vertical-align: bottom; } th:first-child, td:first-child { text-align: left; }
+th button { appearance: none; border: 0; background: none; font-size: 13px; font-weight: 600; color: var(--ink-2); padding: 8px 6px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; border-radius: 4px; min-height: 36px; }
+th button:hover, th[aria-sort] button { color: var(--ink); } th svg { width: 9px; height: 9px; fill: currentColor; opacity: 0; } th[aria-sort] svg { opacity: 1; } th[aria-sort=ascending] svg { transform: rotate(180deg); }
+td { padding: 0 6px; height: 38px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+tbody tr { cursor: pointer; } tbody tr:hover td { background: var(--hover); } tbody tr.sel td { background: var(--pick); font-weight: 600; }
+td button { appearance: none; border: 0; background: none; padding: 6px 4px; min-height: 36px; cursor: pointer; font-weight: 650; display: inline-flex; align-items: center; gap: 8px; border-radius: 4px; }
+td .none { color: var(--ink-2); font-weight: 400; }
+td:first-child, th:first-child { position: sticky; left: 0; background: var(--surface); }
+
+.tests { display: grid; grid-template-columns: minmax(0, 1fr) 400px; gap: 20px; align-items: start; margin-top: 20px; }
+.tests > div:first-child { display: grid; gap: 20px; min-width: 0; }
+.tests .side { grid-area: auto; }
+.rowx { --c: minmax(190px, 30%) minmax(0, 1fr) 74px; display: grid; grid-template-columns: var(--c); gap: 0 14px; align-items: center; }
+.ax { font-size: 13px; color: var(--ink-2); margin-top: 16px; height: 24px; } .ax div { position: relative; height: 20px; } .ax span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+button.rowx { appearance: none; width: calc(100% + 16px); margin: 0 -8px; padding: 7px 8px; border: 0; background: none; text-align: left; cursor: pointer; border-radius: 6px; min-height: 48px; }
+button.rowx:hover { background: var(--hover); } button.rowx[aria-pressed=true] { background: var(--pick); }
+.rowx strong { display: block; font-size: 14px; font-weight: 600; line-height: 1.35; } .rowx small { font-size: 13px; color: var(--ink-2); display: block; line-height: 1.35; }
+.bars { position: relative; height: 26px; align-self: center; } .bars i { position: absolute; }
+.bars .g { top: -14px; bottom: -14px; width: 1px; background: var(--line); } .bars .g.z { background: var(--ink-2); }
+.bars .b { top: 5px; height: 16px; background: var(--base); min-width: 2px; } .bars .b.merged { background: var(--q); } .bars .b.single { background: var(--surface); border: 2px solid var(--base); }
+.bars .b.r { border-radius: 0 4px 4px 0; } .bars .b.l { border-radius: 4px 0 0 4px; } .bars .b.single.r { border-left: 0; } .bars .b.single.l { border-right: 0; }
+.bars .w { top: 12px; height: 2px; background: var(--ink); } .bars .w::before, .bars .w::after { content: ""; position: absolute; top: -4px; height: 10px; width: 2px; background: var(--ink); } .bars .w::before { left: 0; } .bars .w::after { right: 0; }
+.val { text-align: right; font-weight: 650; font-size: 14px; }
+.block { width: 16px; height: 10px; border-radius: 0 3px 3px 0; background: var(--base); } .block.merged { background: var(--q); } .block.single { background: none; border: 2px solid var(--base); border-left: 0; }
+.method { margin-top: 28px; max-width: 78ch; font-size: 14px; color: var(--ink-2); } .method h2 { color: var(--ink); } .method ul { padding-left: 20px; margin-top: 8px; } .method li { margin-top: 6px; }
+
+@media (max-width: 1120px) {
+  .grid, .tests { grid-template-columns: minmax(0, 1fr); } .grid { grid-template-areas: "chart" "side" "table"; grid-template-rows: none; }
+  .side { position: static; max-height: none; overflow: visible; }
+  .rowx + .side { background: var(--sunk); margin: 6px 0 14px; }
+}
+@media (min-width: 720px) and (max-width: 1120px) { #insp, #tinsp { columns: 2; column-gap: 32px; } #insp > *, #tinsp > * { break-inside: avoid; } #insp > .facts:first-child, #tinsp > .facts:first-child { margin-top: 0; } }
+@media (max-width: 640px) {
+  .page { padding: 16px 12px 40px; } .panel { padding: 16px; } .scroll { margin-inline: -16px; padding-inline: 16px; }
+  .rowx { grid-template-columns: minmax(0, 1fr) 70px; } .rowx > .txt { grid-column: 1; } .rowx .val { grid-column: 2; grid-row: 1; } .rowx .bars, .ax div { grid-column: 1 / -1; } .ax > :first-child, .ax > :last-child { display: none; } .bars .g { top: -4px; bottom: -4px; }
+  .mark { display: none; } h1 { font-size: 23px; }
+}
+@media (pointer: coarse) { .seg span, .btn, .check, th button, td button { min-height: 44px; } td { height: 46px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <svg class="mark" viewBox="0 0 44 42" aria-hidden="true"><defs><path id="hx" d="M0-7 6-3.5V3.5L0 7-6 3.5V-3.5Z"/></defs><g fill="#5a6771"><use href="#hx" x="15.500" y="8.500"/><use href="#hx" x="28.500" y="8.500"/><use href="#hx" x="9" y="20.500"/><use href="#hx" x="35" y="20.500"/><use href="#hx" x="15.500" y="32.500"/><use href="#hx" x="28.500" y="32.500"/></g><use href="#hx" x="22" y="20.500" fill="#f47230"/></svg>
+    <div>
+      <h1>DeepSeek-V4.1-Flash config explorer</h1>
+      <p>19 routing configs on one RTX 4090 at 450 W, with 64 GiB of RAM and the rest of the experts on SSD. Pick a point or a table row to see its numbers and copy its settings.</p>
+      <nav aria-label="Benchmark docs"><a href="README.md">Benchmark index</a><a href="deepseek-v41-flash-tier-aware-routing.md">Routing report</a><a href="deepseek-v41-flash-ssd-warm-and-weighted-vram.md">LP1, LP2 and weighted VRAM report</a></nav>
+    </div>
+  </header>
+  <noscript><p class="note">This page needs JavaScript. The same results are in the <a href="README.md">benchmark index</a>.</p></noscript>
+
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button role="tab" id="tab-r" aria-controls="view-r" aria-selected="true">Routing configs</button>
+    <button role="tab" id="tab-t" aria-controls="view-t" aria-selected="false" tabindex="-1">Lossless and system tests</button>
+  </div>
+
+  <main>
+  <section id="view-r" role="tabpanel" aria-labelledby="tab-r">
+    <form class="controls" onsubmit="return false">
+      <fieldset><legend>Compare speed with</legend><div class="seg" id="axes"></div></fieldset>
+      <fieldset><legend>Show</legend><div class="seg" id="fams"></div></fieldset>
+    </form>
+    <div class="grid">
+      <section class="panel a-chart" aria-labelledby="ch">
+        <h2 id="ch"></h2><p class="lede" id="cl"></p>
+        <div class="ytitle"><p id="yt"></p><label class="check"><input type="checkbox" id="gate" checked><span id="gate-l">Shade mean KL under 0.020</span></label></div><div class="plot" id="plot"></div>
+        <ul class="key" id="key"></ul>
+      </section>
+      <aside class="panel side" id="side" tabindex="0" aria-label="Selected config"><div id="insp"></div></aside>
+      <section class="panel a-table" aria-labelledby="th">
+        <h2 id="th">All configs</h2><p class="lede" id="tl"></p>
+        <div class="scroll" tabindex="0" role="region" aria-label="Config table"><table><thead><tr id="thead"></tr></thead><tbody id="tbody"></tbody></table></div>
+      </section>
+    </div>
+    <section class="method">
+      <h2>How to read these numbers</h2>
+      <ul>
+        <li>The chart plots single-sweep speed (conversation, structured and prose prompts, seed 1). Where a config also has ABBA runs, the thick bar beside its point is the range of those runs and the tick is their mean. The frontier uses sweep speeds only, so it never mixes the two.</li>
+        <li>LP1 and LP2 were timed in a later session with <code>--vision</code>. That moved the VRAM base homes from 14 to 10. Both layouts grow to 23 decode slots.</li>
+        <li>LP1 and LP2 were scored with <code>--route-ssd-warm</code> on a test build. On the merged build that flag turns itself off when nothing is skipped, so it isn't in their settings here.</li>
+        <li>Quality comes from 486 replayed positions compared with exact EXL3 over the full 129,280-token vocabulary. It is not a 100-chunk BF16 WikiText-2 run, so don't compare it with the KLD numbers on the precision page.</li>
+        <li>SSD reads are the share of expert lookups that had to go to the file. Raw read counts exist only for A0, Q4, P2f, LP1 and LP2.</li>
+      </ul>
+    </section>
+  </section>
+
+  <section id="view-t" role="tabpanel" aria-labelledby="tab-t" hidden>
+    <div class="tests">
+      <div>
+        <section class="panel"><h2>Lossless speedups, before tier-aware routing</h2><p class="lede">Change in standard-mix speed against <code>761c8817c</code>. Three of these shipped, and together they gained 31.98%.</p><div id="g1"></div>
+          <ul class="key"><li><span class="block merged"></span>Merged</li><li><span class="block"></span>Rejected</li><li><svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M1 8H15M1 3V13M15 3V13"/></svg>The two A/B pairs</li></ul></section>
+        <section class="panel"><h2>System tests, after tier-aware routing</h2><p class="lede">None of these were merged. Prefetch and fewer CPU workers cost speed, and the one ABBA gain was about as large as the gap between two control runs. This chart has its own, smaller scale.</p><div id="g2"></div>
+          <ul class="key"><li><span class="block"></span>4-run ABBA</li><li><span class="block single"></span>Single run, no spread</li><li><svg viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M1 8H15M1 3V13M15 3V13"/></svg>The two A/B pairs</li></ul></section>
+      </div>
+      <aside class="panel side" id="tside" tabindex="0" aria-label="Selected test"><div id="tinsp"></div></aside>
+    </div>
+  </section>
+  </main>
+  <div class="sr" aria-live="polite" id="say"></div>
+</div>
+<script>
+'use strict';
+const DATA = {
+"configs":[
+{"id":"A0","fam":"base","note":"The old live config and the reference for every speedup here. LP1 now beats it on both speed and mean KL. The same flags on the 7fe552aad build ran at 65.99 tok/s.","cli":"--route-prior 0.1 --route-tail-skip 4","cfg":{"route-prior":0.1,"route-tail-skip":4},"speed":67.1,"msw":56.82,"w":[30.91,100.95,33.56],"x":1.0,"rev":"12a48202c","homes":"14/136/234","vision":false,"kl":0.01757,"klse":0.002112114619939228,"med":0.00151,"p95":0.08612,"p99":0.16591,"top1":94.03,"ppl":1.02838,"vram":69.6,"bus":12.6,"cpu":17.8,"file":1.3,"reads":16485,"drops":124928,"ssdDrops":0,"warm":[0,0],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","A0_base"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","A0_live"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","A0_base"],["SSD read count","deepseek-v41-flash-ram-prefetch/tiers.csv","A0_base"],["ABBA","deepseek-v41-flash-tier-aware-routing/abba.csv","P2f, A runs"]],"abba":{"runs":[66.6,66.27],"mean":66.44,"base":null,"x":null},"live":false},
+{"id":"LP1","fam":"lp","note":"The live config. No expert is ever skipped. Speed is one run with vision on, on the weighted VRAM test build (ad2eae5f8). LP2 differed by 0.085% between that build and the merged one.","live":true,"cli":"--route-prior 0.35 --route-prior-ram 0.14 --reasoning-effort high","cfg":{"route-prior":0.35,"route-prior-ram":0.14,"reasoning-effort":"high"},"speed":80.31437537851677,"msw":49.737310513447426,"w":null,"x":null,"rev":"ad2eae5f8","homes":"10/135/239","vision":true,"kl":0.012458910020363577,"klse":0.0013193364987435243,"med":null,"p95":null,"p99":null,"top1":96.50205761316872,"ppl":1.0112034021485534,"vram":74.3,"bus":10.5,"cpu":15.2,"file":0.8,"reads":9662,"drops":0,"ssdDrops":0,"warm":null,"src":[["Speed","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv","LP1_cand"],["Quality","deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-quality.csv","LP1_warm"],["Tiers","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-tiers.csv","LP1_cand"]],"abba":null},
+{"id":"LP2","fam":"lp","note":"The fastest config under 0.020 mean KL. No expert is ever skipped. Speed is one run with vision on. Its mean KL is within one standard error of A0.","live":false,"cli":"--route-prior 0.45 --route-prior-ram 0.18","cfg":{"route-prior":0.45,"route-prior-ram":0.18},"speed":85.95435933144806,"msw":45.65217794253939,"w":null,"x":null,"rev":"afeb62bf7","homes":"10/135/239","vision":true,"kl":0.018077481589802685,"klse":0.002001492008227188,"med":null,"p95":null,"p99":null,"top1":94.03292181069959,"ppl":1.0303766509436685,"vram":77.0,"bus":9.1,"cpu":13.9,"file":0.7,"reads":8658,"drops":0,"ssdDrops":0,"warm":null,"src":[["Speed","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv","LP2_base"],["Quality","deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-quality.csv","LP2_warm"],["Tiers","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-tiers.csv","LP2_base"]],"abba":null},
+{"id":"Q1","fam":"q","note":"Gentle prior with SSD-skip and async warm-up. LP1 and LP2 are both faster and closer to exact.","cli":"--route-prior 0.18 --route-prior-ram 0.08 --route-ssd-skip 0.22 --route-ssd-warm","cfg":{"route-prior":0.18,"route-prior-ram":0.08,"route-ssd-skip":0.22,"route-ssd-warm":true},"speed":72.33,"msw":52.55,"w":[36.5,101.01,38.44],"x":1.078,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.02777,"klse":null,"med":0.00321,"p95":0.12631,"p99":0.27295,"top1":93.42,"ppl":1.049,"vram":68.3,"bus":13.2,"cpu":18.5,"file":0.3,"reads":null,"drops":22930,"ssdDrops":22930,"warm":[4140,4140],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","Q1"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","Q1"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","Q1"]],"live":false,"abba":null},
+{"id":"Q2","fam":"q","note":"The former low-KL pick at 81.96 tok/s. LP2 is faster with a lower mean KL and drops nothing.","cli":"--route-prior 0.28 --route-prior-ram 0.12 --route-ssd-skip 0.25 --route-ssd-warm","cfg":{"route-prior":0.28,"route-prior-ram":0.12,"route-ssd-skip":0.25,"route-ssd-warm":true},"speed":81.96,"msw":47.11,"w":[40.74,119.12,41.46],"x":1.222,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.03208,"klse":0.0045806900751022535,"med":0.00403,"p95":0.15274,"p99":0.3096,"top1":92.39,"ppl":1.0543,"vram":72.8,"bus":11.1,"cpu":16.1,"file":0.3,"reads":null,"drops":16819,"ssdDrops":16819,"warm":[3165,3165],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","Q2"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","Q2"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","Q2"]],"live":false,"abba":null},
+{"id":"Q3","fam":"q","note":"The only Q config with a RAM-skip threshold (0.06). It dropped 1,111 RAM experts on top of its SSD drops.","cli":"--route-prior 0.25 --route-prior-ram 0.10 --route-ssd-skip 0.25 --route-ram-skip 0.06 --route-ssd-warm","cfg":{"route-prior":0.25,"route-prior-ram":0.1,"route-ssd-skip":0.25,"route-ram-skip":0.06,"route-ssd-warm":true},"speed":78.18,"msw":48.1,"w":[38.33,116.49,39.99],"x":1.165,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.03027,"klse":null,"med":0.00339,"p95":0.13757,"p99":0.28961,"top1":93.42,"ppl":1.0551,"vram":71.7,"bus":11.6,"cpu":16.6,"file":0.3,"reads":null,"drops":21016,"ssdDrops":19905,"warm":[3783,3783],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","Q3"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","Q3"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","Q3"]],"live":false,"abba":null},
+{"id":"Q4","fam":"q","note":"The previous live config. It never drops an expert that is already in RAM. The two ABBA runs are the baseline arm of the weighted VRAM test, with vision on.","cli":"--route-prior 0.40 --route-prior-ram 0.16 --route-ssd-skip 0.25 --route-ssd-warm","cfg":{"route-prior":0.4,"route-prior-ram":0.16,"route-ssd-skip":0.25,"route-ssd-warm":true},"speed":91.12,"msw":42.91,"w":[42.76,139.56,43.28],"x":1.358,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.03947,"klse":0.005984845077381628,"med":0.00492,"p95":0.18154,"p99":0.42831,"top1":92.18,"ppl":1.0615,"vram":76.6,"bus":9.2,"cpu":14.2,"file":0.4,"reads":6486,"drops":11616,"ssdDrops":11616,"warm":[2240,2240],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","Q4"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","Q4"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","Q4"],["SSD read count","deepseek-v41-flash-ram-prefetch/tiers.csv","Q4_base"],["ABBA","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-abba.csv","Q4, arm A"]],"abba":{"runs":[91.12370515340623,89.82589042064782],"mean":90.47479778702703,"base":null,"x":null},"live":false},
+{"id":"P1","fam":"p","note":"Has no RAM-skip threshold. Tail-skip 4 is what drops its RAM experts.","cli":"--route-prior 0.1 --route-prior-ram 0.08 --route-ssd-skip 0.25 --route-ssd-warm --route-tail-skip 4","cfg":{"route-prior":0.1,"route-prior-ram":0.08,"route-ssd-skip":0.25,"route-ssd-warm":true,"route-tail-skip":4},"speed":74.24,"msw":51.01,"w":[40.93,101.91,41.16],"x":1.106,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.0397,"klse":null,"med":0.0065,"p95":0.1773,"p99":0.3661,"top1":91.77,"ppl":1.082,"vram":67.0,"bus":13.7,"cpu":19.3,"file":0.3,"reads":null,"drops":277193,"ssdDrops":32117,"warm":[5697,5697],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P1"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P1"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P1"]],"live":false,"abba":null},
+{"id":"P2","fam":"p","note":"First config confirmed by its own ABBA. Some of those runs landed on 137 or 138 RAM homes, so placement was not identical.","cli":"--route-prior 0.2 --route-prior-ram 0.12 --route-ssd-skip 0.25 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.2,"route-prior-ram":0.12,"route-ssd-skip":0.25,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":85.78,"msw":43.8,"w":[43.96,124.83,45.49],"x":1.278,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.0528,"klse":null,"med":0.0084,"p95":0.244,"p99":0.4598,"top1":90.74,"ppl":1.093,"vram":73.5,"bus":10.6,"cpu":15.9,"file":0.4,"reads":null,"drops":283277,"ssdDrops":25010,"warm":[4436,4436],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2"],["ABBA","deepseek-v41-flash-tier-aware-routing/abba.csv","P2"]],"abba":{"runs":[87.55,87.87],"mean":87.71,"base":67.21,"x":1.305},"live":false},
+{"id":"P2a","fam":"p","note":"RAM-skip goes from 0.15 to 0.18 here and total drops pass 600,000. That is where quality starts to fall off.","cli":"--route-prior 0.25 --route-prior-ram 0.14 --route-ssd-skip 0.28 --route-ram-skip 0.18 --route-ssd-warm","cfg":{"route-prior":0.25,"route-prior-ram":0.14,"route-ssd-skip":0.28,"route-ram-skip":0.18,"route-ssd-warm":true},"speed":99.26,"msw":37.49,"w":[49.82,159.94,48.42],"x":1.479,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.08321,"klse":null,"med":0.01591,"p95":0.39547,"p99":0.69569,"top1":87.24,"ppl":1.14174,"vram":77.2,"bus":8.5,"cpu":14.4,"file":0.5,"reads":null,"drops":605774,"ssdDrops":25527,"warm":[4447,4447],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2a"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2a"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2a"],["ABBA","deepseek-v41-flash-tier-aware-routing/abba.csv","P2a"]],"abba":{"runs":[99.67,98.87],"mean":99.27,"base":66.42,"x":1.495},"live":false},
+{"id":"P2b","fam":"p","note":"RAM-skip 0.22 with a weak prior. Most drops of any config.","cli":"--route-prior 0.20 --route-prior-ram 0.12 --route-ssd-skip 0.30 --route-ram-skip 0.22 --route-ssd-warm","cfg":{"route-prior":0.2,"route-prior-ram":0.12,"route-ssd-skip":0.3,"route-ram-skip":0.22,"route-ssd-warm":true},"speed":108.51,"msw":33.96,"w":[51.03,173.04,51.23],"x":1.617,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.14931,"klse":null,"med":0.02978,"p95":0.60707,"p99":1.16669,"top1":83.33,"ppl":1.22344,"vram":77.9,"bus":7.4,"cpu":14.7,"file":0.6,"reads":null,"drops":926116,"ssdDrops":29259,"warm":[4854,4854],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2b"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2b"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2b"]],"live":false,"abba":null},
+{"id":"P2c","fam":"p","note":"RAM-skip held at 0.15 while the prior goes up to 0.30.","cli":"--route-prior 0.30 --route-prior-ram 0.16 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.3,"route-prior-ram":0.16,"route-ssd-skip":0.28,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":91.34,"msw":41.71,"w":[45.18,136.44,47.71],"x":1.361,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.05457,"klse":null,"med":0.00787,"p95":0.25431,"p99":0.49254,"top1":89.51,"ppl":1.09936,"vram":76.1,"bus":9.4,"cpu":14.5,"file":0.4,"reads":null,"drops":196535,"ssdDrops":18757,"warm":[3373,3373],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2c"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2c"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2c"]],"live":false,"abba":null},
+{"id":"P2d","fam":"p","note":"RAM-skip held at 0.15 with prior 0.35. P2e is faster with a lower mean KL.","cli":"--route-prior 0.35 --route-prior-ram 0.18 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.35,"route-prior-ram":0.18,"route-ssd-skip":0.28,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":93.99,"msw":40.88,"w":[45.91,142.2,47.91],"x":1.401,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.0553,"klse":null,"med":0.0064,"p95":0.27126,"p99":0.47261,"top1":90.74,"ppl":1.08628,"vram":77.2,"bus":8.8,"cpu":14.0,"file":0.4,"reads":null,"drops":166800,"ssdDrops":15463,"warm":[2774,2774],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2d"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2d"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2d"]],"live":false,"abba":null},
+{"id":"P2e","fam":"p","note":"Prior 0.40 with RAM-skip 0.15. The sweep ran 2.28 tok/s above its ABBA mean, so trust the ABBA number.","cli":"--route-prior 0.40 --route-prior-ram 0.20 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.4,"route-prior-ram":0.2,"route-ssd-skip":0.28,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":97.29,"msw":40.22,"w":[49.11,148.71,48.88],"x":1.45,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.05146,"klse":null,"med":0.00767,"p95":0.23891,"p99":0.49731,"top1":90.74,"ppl":1.08721,"vram":78.3,"bus":8.3,"cpu":13.3,"file":0.3,"reads":null,"drops":137928,"ssdDrops":13076,"warm":[2474,2474],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2e"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2e"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2e"],["ABBA","deepseek-v41-flash-tier-aware-routing/abba.csv","P2e"]],"abba":{"runs":[94.11,95.92],"mean":95.01,"base":66.48,"x":1.429},"live":false},
+{"id":"P2f","fam":"p","note":"The fastest config before quality falls off. ABBA confirmed a 1.501x speedup over A0 on identical placement.","cli":"--route-prior 0.50 --route-prior-ram 0.24 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.5,"route-prior-ram":0.24,"route-ssd-skip":0.28,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":100.53,"msw":38.5,"w":[45.57,158.02,48.18],"x":1.498,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.056,"klse":null,"med":0.00877,"p95":0.25764,"p99":0.54531,"top1":90.74,"ppl":1.08627,"vram":80.5,"bus":7.2,"cpu":12.3,"file":0.3,"reads":5922,"drops":90317,"ssdDrops":9355,"warm":[1746,1746],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2f"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2f"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2f"],["SSD read count","deepseek-v41-flash-ram-prefetch/tiers.csv","P2f_base"],["ABBA","deepseek-v41-flash-tier-aware-routing/abba.csv","P2f"]],"abba":{"runs":[98.47,100.95],"mean":99.71,"base":66.44,"x":1.501},"live":false},
+{"id":"P2g","fam":"p","note":"Prior 0.60. In the sweep it ran slightly slower than P2f with a higher mean KL.","cli":"--route-prior 0.60 --route-prior-ram 0.28 --route-ssd-skip 0.28 --route-ram-skip 0.15 --route-ssd-warm","cfg":{"route-prior":0.6,"route-prior-ram":0.28,"route-ssd-skip":0.28,"route-ram-skip":0.15,"route-ssd-warm":true},"speed":100.32,"msw":36.65,"w":[46.2,165.44,45.54],"x":1.495,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.05934,"klse":null,"med":0.00723,"p95":0.26154,"p99":0.53007,"top1":89.71,"ppl":1.08803,"vram":81.7,"bus":6.5,"cpu":11.7,"file":0.4,"reads":null,"drops":65325,"ssdDrops":7297,"warm":[1338,1338],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P2g"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P2g"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P2g"]],"live":false,"abba":null},
+{"id":"P3","fam":"p","note":"RAM-skip 0.22. The 300-token sample had a small Markdown formatting defect.","cli":"--route-prior 0.35 --route-prior-ram 0.18 --route-ssd-skip 0.30 --route-ram-skip 0.22 --route-ssd-warm","cfg":{"route-prior":0.35,"route-prior-ram":0.18,"route-ssd-skip":0.3,"route-ram-skip":0.22,"route-ssd-warm":true},"speed":109.34,"msw":34.71,"w":[49.79,174.41,53.49],"x":1.63,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.1411,"klse":null,"med":0.0265,"p95":0.6033,"p99":1.1138,"top1":83.95,"ppl":1.208,"vram":80.4,"bus":6.7,"cpu":12.9,"file":0.6,"reads":null,"drops":695524,"ssdDrops":19479,"warm":[3343,3343],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P3"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P3"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P3"]],"live":false,"abba":null},
+{"id":"P4","fam":"p","note":"RAM-skip 0.30. Mean KL is about 12 times A0.","cli":"--route-prior 0.50 --route-prior-ram 0.20 --route-ssd-skip 0.35 --route-ram-skip 0.30 --route-ssd-warm","cfg":{"route-prior":0.5,"route-prior-ram":0.2,"route-ssd-skip":0.35,"route-ram-skip":0.3,"route-ssd-warm":true},"speed":113.42,"msw":32.09,"w":[52.42,183.91,52.44],"x":1.69,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.2118,"klse":null,"med":0.0461,"p95":0.8373,"p99":1.6909,"top1":81.28,"ppl":1.326,"vram":84.9,"bus":4.7,"cpu":10.5,"file":0.5,"reads":null,"drops":525504,"ssdDrops":14219,"warm":[2514,2514],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P4"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P4"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P4"]],"live":false,"abba":null},
+{"id":"P5","fam":"p","note":"The most aggressive config tested and the fastest. Mean KL is about 13 times A0.","cli":"--route-prior 0.70 --route-prior-ram 0.25 --route-ssd-skip 0.40 --route-ram-skip 0.35 --route-ssd-warm --route-tail-skip 2","cfg":{"route-prior":0.7,"route-prior-ram":0.25,"route-ssd-skip":0.4,"route-ram-skip":0.35,"route-ssd-warm":true,"route-tail-skip":2},"speed":116.02,"msw":31.17,"w":[56.34,192.37,54.61],"x":1.729,"rev":"7fe552aad","homes":"14/136/234","vision":false,"kl":0.231,"klse":null,"med":0.0532,"p95":0.9141,"p99":1.7081,"top1":83.33,"ppl":1.331,"vram":87.5,"bus":3.7,"cpu":8.8,"file":0.4,"reads":null,"drops":351782,"ssdDrops":8928,"warm":[1661,1661],"src":[["Speed","deepseek-v41-flash-tier-aware-routing/speed.csv","P5"],["Quality","deepseek-v41-flash-tier-aware-routing/quality.csv","P5"],["Tiers","deepseek-v41-flash-tier-aware-routing/tiers.csv","P5"]],"live":false,"abba":null}],
+"tests":[
+{"id":"L-stack","g":1,"name":"Combined stack","on":"Standard mix","kind":"ABBA","dec":"merged","d":31.984331597343107,"a":[48.61172612194641,48.079647273794244],"b":[64.63397283996322,62.98349004869631],"am":48.34568669787032,"bm":63.808731444329766,"ms":[75.00963816712886,59.5035038828907],"rev":["761c8817c","af900a4c1"],"note":"Items 1, 2 and 3 together. This is what shipped.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-1","g":1,"name":"Concurrent RAM fetch","on":"Standard mix","kind":"ABBA","dec":"merged","d":20.32220536380549,"a":[48.52908220025253,48.758074913250404],"b":[57.89202229431828,59.16603068039881],"am":48.643578556751464,"bm":58.52902648735855,"ms":[75.49668497923737,63.34582948906566],"rev":["761c8817c","8d1178bac"],"note":"Copies RAM experts over PCIe at 26.60 GB/s while SSD reads run. CPU join time fell 37.5%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-3","g":1,"name":"AVX-512 VNNI for EXL3","on":"Standard mix","kind":"ABBA","dec":"merged","d":5.852728725443601,"a":[48.69347136064007,49.00624944180966],"b":[52.155672819949864,51.26214760658303],"am":48.84986040122486,"bm":51.70891021326645,"ms":[74.59711416543274,72.39317669252974],"rev":["761c8817c","68b2431aa"],"note":"Faster EXL3 multiply on the 7800X3D. CPU join per pass fell 5.6%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-2","g":1,"name":"Reclaim duplicate RAM (reclaim_copies)","on":"Standard mix","kind":"ABBA","dec":"merged","d":2.2204166602861175,"a":[49.06040011278515,48.45504389121549],"b":[49.34429236306945,50.336400805947996],"am":48.75772200200032,"bm":49.84034658450872,"ms":[74.18276289841168,74.10113839776577],"rev":["761c8817c","561c6e75b"],"note":"Frees RAM slots that repeat an expert the GPU already holds. Duplicates fell 93.9% and SSD reads fell 22.5%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-5v5","g":1,"name":"Uniform direct SSD, v5 pack","on":"Standard mix","kind":"ABBA","dec":"rejected","d":0.33526202618041623,"a":[49.68263343052368,48.54123620316572],"b":[48.80136888439807,49.75180808481806],"am":49.1119348168447,"bm":49.27658848460806,"ms":[72.49315119619723,73.93494638229899],"rev":["761c8817c","82f79f0f2"],"note":"Removed the staging copy, but live speed stayed flat and prose got slower.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-8","g":1,"name":"Traffic price in the spec window","on":"Standard mix","kind":"ABBA","dec":"rejected","d":0.5327536641040131,"a":[48.17661780479085,49.06418923148895],"b":[48.99793380846139,48.76092719030848],"am":48.620403518139895,"bm":48.87943049938494,"ms":[73.9792268547917,76.47892860593089],"rev":["761c8817c","f60787056"],"note":"Conversation and coding gained, but structured output lost 1.31% and SSD wait rose.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-5v8","g":1,"name":"Direct SSD, v8 pack","on":"Standard mix","kind":"ABBA","dec":"rejected","d":0.42104682642680746,"a":[48.576056494947856,48.65977879435297],"b":[49.21210224852894,48.43314143940707],"am":48.617917644650404,"bm":48.82262184396801,"ms":[74.8211065022852,73.8757949416783],"rev":["761c8817c","d0e687e45"],"note":"Skips staging on v8 packs only. The gain is inside the noise.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-6","g":1,"name":"Cold expert prediction","on":"Standard mix","kind":"ABBA","dec":"rejected","d":-0.1803958258462135,"a":[48.499104384709206,48.460505533231796],"b":[48.48197609558104,48.30272273331121],"am":48.47980495897049,"bm":48.39234941444612,"ms":[75.08074693931644,74.69619392960186],"rev":["761c8817c","6eaa300a8"],"note":"Never started a speculative read. Its best live precision was 67.3% and it needed 75%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-7","g":1,"name":"Fused EXL3 gate, up and down","on":"Standard mix","kind":"ABBA","dec":"rejected","d":-0.40051503687705825,"a":[49.412692192864604,49.45115996187067],"b":[48.88493652733079,49.58295103348887],"am":49.43192607736764,"bm":49.23394378040983,"ms":[72.96365573072006,72.92800642717262],"rev":["761c8817c","c3beecc8f"],"note":"Fused completion worked at 2 and 2.5 bpw, but CPU join only fell 0.95%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-4","g":1,"name":"SSD cost in RAM admission","on":"Standard mix","kind":"ABBA","dec":"rejected","d":-1.510331867543513,"a":[48.68079373135211,49.11526689110092],"b":[49.25044708493656,47.068568468733375],"am":48.89803031122651,"bm":48.15950777683497,"ms":[73.56328376778535,75.31859905468664],"rev":["761c8817c","30202b7b3"],"note":"Coding gained, but standard decode got slower and SSD reads per window rose 5.73%.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"L-9","g":1,"name":"Longer prefill pipeline","on":"Standard mix","kind":"ABBA","dec":"rejected","d":-2.6796428814064632,"a":[49.60637523755248,50.14182099717197],"b":[48.408538814985725,48.666761980003564],"am":49.87409811736222,"bm":48.53765039749465,"ms":[74.57693099931339,74.49453065619116],"rev":["761c8817c","a0821d066"],"note":"Coding prefill gained 3.7%, but standard decode got slower in both pairs.","src":["deepseek-v41-flash-lossless-speedups.md","deepseek-v41-flash-lossless-speedups.html"]},
+{"id":"pf4-q4","g":2,"name":"RAM prefetch, 4 per layer","on":"Q4","kind":"ABBA","dec":"rejected","d":-6.199933011563585,"a":[91.34653292332347,90.85828360442427],"b":[85.41935819077624,85.48888176840882],"am":91.10240826387387,"bm":85.45411997959252,"msr":[[42.83496120492925,42.60607861060329],[45.24534358047016,44.36759381898455]],"rev":["7fe552aad","a3ff436bd"],"note":"Predicted 76.4% and 75.9% of copies correctly in the two B runs, but the extra PCIe traffic competes with the CPU experts for the same DDR5.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/abba.csv","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"pf4-a0","g":2,"name":"RAM prefetch, 4 per layer","on":"A0 with SSD warm-up","kind":"ABBA","dec":"rejected","d":-4.086616577275459,"a":[68.0924305063822,65.37081496489759],"b":[63.809028476411385,64.20008588086925],"am":66.73162273563989,"bm":64.00455717864031,"msr":[[55.81181530104119,54.7745777027027],[56.33254918733961,57.29207238259371]],"rev":["7fe552aad","a3ff436bd"],"note":"Both B runs were slower than both A runs. The A runs were 4.08% apart, so the exact size of the loss is uncertain.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/abba.csv","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"pf4-p2f","g":2,"name":"RAM prefetch, 4 per layer","on":"P2f","kind":"single","dec":"rejected","d":-0.011995862210256725,"a":[99.54225514100382],"b":[99.53031418923612],"am":99.54225514100382,"bm":99.53031418923612,"ms":[38.66073810582481,39.30614474283114],"rev":["7fe552aad","a3ff436bd"],"note":"Flat in the one sweep. No ABBA was run on P2f.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"pf8","g":2,"name":"RAM prefetch, 8 per layer","on":"Q4","kind":"single","dec":"rejected","d":-4.445342528374219,"a":[89.6069158211753],"b":[85.62358148381212],"am":89.6069158211753,"bm":85.62358148381212,"ms":[42.94487870619946,45.75004621072089],"rev":["7fe552aad","a3ff436bd"],"note":"Prefetching more did not help.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"pf16","g":2,"name":"RAM prefetch, 16 per layer","on":"Q4","kind":"single","dec":"rejected","d":-6.34695089667896,"a":[89.6069158211753],"b":[83.91960887397686],"am":89.6069158211753,"bm":83.91960887397686,"ms":[42.94487870619946,45.630458221024256],"rev":["7fe552aad","a3ff436bd"],"note":"Slowest of the three prefetch depths in the sweep.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"pf0","g":2,"name":"Prefetch build, prefetch off","on":"Q4","kind":"single","dec":"control","d":1.3842110125337204,"a":[89.6069158211753],"b":[90.84726461796384],"am":89.6069158211753,"bm":90.84726461796384,"ms":[42.94487870619946,43.031079854809434],"rev":["7fe552aad","a3ff436bd"],"note":"A control. This much difference shows up between two runs with prefetch off, so treat gains this small as noise.","src":["deepseek-v41-flash-ram-prefetch.md","deepseek-v41-flash-ram-prefetch/speed.csv"]},
+{"id":"warm-a0","g":2,"name":"SSD warm-up alone","on":"A0","kind":"ABBA","dec":"rejected","d":1.4418043898186905,"a":[65.49913026374828,66.8635234761523],"b":[66.77685741863444,67.49420687336851],"am":66.18132686995028,"bm":67.13553214600148,"msr":[[55.52662116040956,55.97307355516637],[56.38523788350378,55.76930253220791]],"rev":["7fe552aad","1ad6c7057"],"note":"The gain is only slightly larger than the gap between the two baseline runs. Time per window got 0.59% slower and SSD reads went up 3.1%.","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-abba.csv","deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-speed.csv"]},
+{"id":"warm-q4","g":2,"name":"SSD warm-up alone","on":"Q4","kind":"single","dec":"rejected","d":-4.0274345521628,"a":[92.15784467605275],"b":[88.44624779704087],"am":92.15784467605275,"bm":88.44624779704087,"ms":[42.99609826589595,43.145888594164454],"rev":["7fe552aad","1ad6c7057"],"note":"Slower in the one sweep, though time per window barely moved.","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-speed.csv"]},
+{"id":"wv-q4","g":2,"name":"Weighted VRAM, 20 to 29 slots","on":"Q4","kind":"ABBA","dec":"rejected","d":-1.4032735466789736,"a":[91.12370515340623,89.82589042064782],"b":[88.87946826096939,89.53090950557136],"am":90.47479778702703,"bm":89.20518888327038,"msr":[[43.144094488188976,43.294195612431444],[42.77453333333334,43.19344780840488]],"rev":["afeb62bf7","ad2eae5f8"],"note":"Gives busy layers more VRAM slots. The VRAM hit rate stayed flat (76.65% against 76.6%).","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-abba.csv","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv"]},
+{"id":"wv-lp2","g":2,"name":"Weighted VRAM, 20 to 29 slots","on":"LP2","kind":"single","dec":"rejected","d":-0.0849233874947175,"a":[85.95435933144806],"b":[85.88136397780441],"am":85.95435933144806,"bm":85.88136397780441,"ms":[45.65217794253939,45.92899159663865],"rev":["afeb62bf7","ad2eae5f8"],"note":"No measurable change.","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv"]},
+{"id":"w7","g":2,"name":"7 CPU pool workers","on":"Q4","kind":"single","dec":"rejected","d":-2.635453905809848,"a":[90.47479778702703],"b":[88.09037619497526],"am":90.47479778702703,"bm":88.09037619497526,"ms":[43.21914505031021,44.53981900452489],"rev":["afeb62bf7","afeb62bf7"],"note":"Compared with the two-run mean at the automatic 11 workers on the 7800X3D. Keep the automatic setting. CPU throughput was 32.8 GB/s against 33.5 and 33.4 GB/s.","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv"]},
+{"id":"w8","g":2,"name":"8 CPU pool workers","on":"Q4","kind":"single","dec":"rejected","d":-1.974216909145099,"a":[90.47479778702703],"b":[88.68862903060071],"am":90.47479778702703,"bm":88.68862903060071,"ms":[43.21914505031021,43.3680926916221],"rev":["afeb62bf7","afeb62bf7"],"note":"Compared with the two-run mean at the automatic 11 workers on the 7800X3D. Keep the automatic setting. CPU throughput was 33.0 GB/s against 33.5 and 33.4 GB/s.","src":["deepseek-v41-flash-ssd-warm-and-weighted-vram.md","deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv"]}]};
+const C = DATA.configs, T = DATA.tests, byId = Object.fromEntries(C.map(c => [c.id, c]));
+const $ = id => document.getElementById(id);
+const NS = 'http://www.w3.org/2000/svg';
+function make(node, attrs, kids) {
+  for (const k in attrs || {}) { const v = attrs[k]; if (v === null || v === undefined || v === false) continue; if (k.startsWith('on')) node.addEventListener(k.slice(2), v); else node.setAttribute(k, v === true ? '' : v); }
+  for (const k of [].concat(kids === undefined ? [] : kids)) if (k !== null) node.append(k);
+  return node;
+}
+const h = (t, a, k) => make(document.createElement(t), a, k), s = (t, a, k) => make(document.createElementNS(NS, t), a, k);
+const int = v => v.toLocaleString('en-US'), sign = (v, d = 2) => (v < 0 ? '\u2212' : '+') + Math.abs(v).toFixed(d) + '%';
+const STAR = 'M6 .6 7.6 4.2 11.500 4.600 8.600 7.200 9.400 11 6 9 2.600 11 3.400 7.200 .5 4.600 4.400 4.200Z';
+
+const FAM = {
+  base: { cls: 'fb', name: 'Baseline', range: 'A0' },
+  lp: { cls: 'fl', name: 'Zero-skip pure prior', range: 'LP1, LP2' },
+  q: { cls: 'fq', name: 'Zero or low RAM-skip', range: 'Q1 to Q4' },
+  p: { cls: 'fp', name: 'Prior + RAM-skip', range: 'P1 to P5' },
+};
+const SHAPE = { base: 'M-5.500-5.500H5.500V5.500H-5.500Z', lp: 'M0-6.500A6.500 6.500 0 1 1 0 6.500A6.500 6.500 0 1 1 0-6.500Z', q: 'M0-7 6.800 5.200H-6.800Z', p: 'M0-7.500 7.500 0 0 7.500-7.500 0Z' };
+/* f maps a value to 0 (worst, bottom) .. 1 (best, top) */
+const lin = (bad, good) => v => (v - bad) / (good - bad), log = (bad, good, o = 0) => v => Math.log((v - o) / (bad - o)) / Math.log((good - o) / (bad - o));
+const AX = {
+  kl: { tab: 'Mean KL', get: c => c.kl, better: -1, f: log(.29, .0098), ticks: [.01, .02, .05, .1, .2], fmt: v => v.toFixed(5), tf: v => v.toFixed(2), title: 'Mean KL in nats, log scale, lower is better',
+    head: 'Speed against mean KL', lede: 'Up and to the right is better on every view. LP1 beats A0, Q1 and Q3 on both speed and KL, and LP2 beats Q1, Q2 and Q3. The frontier starts at LP1.' },
+  top1: { tab: 'Top-1 agreement', get: c => c.top1, better: 1, f: lin(79.500, 97.500), ticks: [80, 85, 90, 95], fmt: v => v.toFixed(2) + '%', tf: v => v + '%', title: 'Top-1 agreement with exact, higher is better',
+    head: 'Speed against top-1 agreement', lede: 'Up and to the right is better. LP1 agrees with the exact model at 96.50% of positions. LP2 ties A0 at 94.03% and runs faster.' },
+  ppl: { tab: 'PPL ratio', get: c => c.ppl, better: -1, f: log(1.42, 1.0095, 1), ticks: [1.01, 1.02, 1.05, 1.1, 1.2, 1.3], fmt: v => v.toFixed(4), tf: v => v.toFixed(2), title: 'PPL ratio against exact, log scale from 1.0, lower is better',
+    head: 'Speed against PPL ratio', lede: 'Up and to the right is better, and 1.0 matches the exact model. LP1 is closest at 1.0112.' },
+  ssd: { tab: 'SSD reads', get: c => c.file, better: -1, f: lin(1.45, 0), ticks: [0, .4, .8, 1.2], fmt: v => v.toFixed(1) + '%', tf: v => v.toFixed(1) + '%', title: 'Expert lookups read from SSD, lower is better',
+    head: 'Speed against SSD reads', lede: 'Up and to the right is better. SSD-skip cuts reads from 1.3% to between 0.3% and 0.6%. LP1 and LP2 never skip, so they read more at 0.8% and 0.7%.' },
+};
+const COLS = [
+  ['id', 'Config', c => C.indexOf(c), 1], ['speed', 'Speed (tok/s)', c => c.speed, -1, v => v.toFixed(2)], ['abba', 'ABBA mean', c => c.abba && c.abba.mean, -1, v => v.toFixed(2)], ['msw', 'ms/window', c => c.msw, 1, v => v.toFixed(2)],
+  ['kl', 'Mean KL', c => c.kl, 1, v => v.toFixed(5)], ['top1', 'Top-1', c => c.top1, -1, v => v.toFixed(2) + '%'], ['ppl', 'PPL ratio', c => c.ppl, 1, v => v.toFixed(4)],
+  ['ssd', 'SSD reads', c => c.file, 1, v => v.toFixed(1) + '%'], ['vram', 'VRAM', c => c.vram, -1, v => v.toFixed(1) + '%'], ['drops', 'Drops', c => c.drops, 1, int],
+];
+const NARROW = matchMedia('(max-width: 1120px)');
+const st = { axis: 'kl', fam: 'all', sel: 'LP1', test: 'pf4-q4', sort: 'kl', dir: 1 };
+const shown = c => st.fam === 'all' || c.fam === st.fam;
+function frontier(axis) {
+  const a = AX[axis], good = c => a.get(c) * a.better;
+  return C.filter(c => !C.some(o => o !== c && o.speed >= c.speed && good(o) >= good(c) && (o.speed > c.speed || good(o) > good(c)))).sort((x, y) => x.speed - y.speed);
+}
+const beatenBy = c => C.filter(o => o.speed > c.speed && o.kl < c.kl);
+
+function swatch(fam, solid = true) { return s('svg', { class: 'sw', viewBox: '-8 -8 16 16', 'aria-hidden': 'true' }, s('path', { d: SHAPE[fam], class: FAM[fam].cls, style: solid ? null : 'fill:var(--surface);stroke-width:2' })); }
+
+/* ---------- chart ---------- */
+const plot = $('plot'), svg = s('svg', {}), gBack = s('g', {}), gFront = s('g', {}), gLab = s('g', { 'aria-hidden': 'true' }), gPts = s('g', { role: 'radiogroup', 'aria-label': 'Configs, slowest to fastest' }), tip = h('div', { class: 'tip', hidden: true });
+svg.append(gBack, gFront, gLab, gPts); plot.append(svg, tip);
+const ORDER = [...C].sort((a, b) => a.speed - b.speed), pts = {}, labs = {};
+for (const c of ORDER) {
+  const cls = FAM[c.fam].cls;
+  const g = pts[c.id] = s('g', { class: 'pt', role: 'radio', 'data-id': c.id }, [s('circle', { class: 'hit', r: 14 }), s('g', { class: 'ab' }), s('circle', { class: 'halo', r: 11.5 }), s('path', { class: 'm ' + cls, d: SHAPE[c.fam] })]);
+  g.addEventListener('click', () => select(c.id, true));
+  g.addEventListener('pointerenter', () => showTip(c)); g.addEventListener('pointerleave', hideTip);
+  g.addEventListener('focus', () => { if (g.matches(':focus-visible')) showTip(c); }); g.addEventListener('blur', hideTip);
+  g.addEventListener('keydown', e => {
+    const list = ORDER.filter(shown), i = list.indexOf(c), step = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key];
+    let to = null;
+    if (step) to = list[(i + step + list.length) % list.length]; else if (e.key === 'Home') to = list[0]; else if (e.key === 'End') to = list[list.length - 1]; else if (e.key === 'Enter' || e.key === ' ') to = c; else if (e.key === 'Escape') { hideTip(); return; }
+    if (to) { e.preventDefault(); select(to.id); pts[to.id].focus(); showTip(to); }
+  });
+  gPts.append(g);
+  labs[c.id] = s('g', { class: 'lab', 'data-id': c.id }, [s('line', {}), s('text', {}, c.id)]);
+  if (c.live) labs[c.id].append(s('path', { d: STAR, class: 'fl', 'stroke-width': 0 }));
+  gLab.append(labs[c.id]);
+}
+const LW = {};
+let G = null;
+function layout() {
+  const W = Math.max(280, Math.floor(plot.clientWidth)), narrow = W < 560, H = narrow ? 430 : Math.min(580, Math.max(470, Math.round(W * .58)));
+  const L = 50, R = 14, Tp = 10, B = 46, x0 = 62, x1 = 119;
+  G = { W, H, L, R, T: Tp, B, narrow, x: v => L + (v - x0) / (x1 - x0) * (W - L - R), y: v => H - B - AX[st.axis].f(v) * (H - Tp - B) };
+}
+function drawChart() {
+  layout();
+  const a = AX[st.axis], { W, H, L, R, T: Tp, B, x, y, narrow } = G;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.setAttribute('height', H);
+  $('ch').textContent = a.head; $('cl').textContent = a.lede;
+  gBack.replaceChildren();
+  const gateOn = st.axis === 'kl' && $('gate').checked, gy = y(.02);
+  if (gateOn) gBack.append(s('rect', { class: 'gate', x: L, y: Tp, width: W - L - R, height: gy - Tp }));
+  for (const t of a.ticks) gBack.append(s('line', { class: 'gridline', x1: L, x2: W - R, y1: y(t), y2: y(t) }), s('text', { x: L - 8, y: y(t) + 4.5, 'text-anchor': 'end' }, a.tf(t)));
+  gBack.append(s('line', { class: 'axis', x1: L, x2: W - R, y1: H - B, y2: H - B }));
+  for (let t = 70; t <= 110; t += 10) gBack.append(s('line', { class: 'axis', x1: x(t), x2: x(t), y1: H - B, y2: H - B + 5 }), s('text', { x: x(t), y: H - B + 20, 'text-anchor': 'middle' }, String(t)));
+  $('yt').textContent = a.title;
+  gBack.append(s('text', { x: (L + W - R) / 2, y: H - 4, 'text-anchor': 'middle' }, narrow ? 'Decode speed (tok/s)' : 'Decode speed in tok/s, higher is better'));
+  if (gateOn) gBack.append(s('text', { class: 'gate-t', x: W - R - 8, y: Tp + 18, 'text-anchor': 'end' }, 'Mean KL under 0.020'));
+  const F = frontier(st.axis), on = new Set(F.map(c => c.id));
+  gFront.replaceChildren(s('path', { class: 'front', d: F.map((c, i) => (i ? 'L' : 'M') + x(c.speed).toFixed(1) + ' ' + y(a.get(c)).toFixed(1)).join('') }));
+  for (const c of C) {
+    const g = pts[c.id], sel = st.sel === c.id, px = x(c.speed), py = y(a.get(c));
+    g.style.transform = `translate(${px.toFixed(1)}px,${py.toFixed(1)}px)`;
+    g.classList.toggle('ghost', !shown(c) && !sel);
+    g.setAttribute('aria-checked', sel);
+    g.setAttribute('aria-label', `${c.id}${c.live ? ', live' : ''}, ${c.speed.toFixed(2)} tokens per second, ${a.tab} ${a.fmt(a.get(c))}${on.has(c.id) ? ', on the frontier' : ''}`);
+    g.lastChild.setAttribute('class', `m ${FAM[c.fam].cls} ${on.has(c.id) ? 'on' : 'off'}`);
+    const ab = g.querySelector('.ab'); ab.replaceChildren();
+    if (c.abba) {
+      const r = c.abba.runs.map(v => x(v) - px), m = x(c.abba.mean) - px, k = FAM[c.fam].cls;
+      ab.append(s('line', { class: 'link ' + k, x1: 0, x2: m, y1: 0, y2: 0 }), s('line', { class: 'range ' + k, x1: Math.min(...r), x2: Math.max(...r), y1: 0, y2: 0 }), s('line', { class: 'mean ' + k, x1: m, x2: m, y1: -7, y2: 7 }));
+    }
+  }
+  const tabId = shown(byId[st.sel]) ? st.sel : (ORDER.find(shown) || ORDER[0]).id;
+  for (const c of C) pts[c.id].setAttribute('tabindex', c.id === tabId ? 0 : -1);
+  placeLabels(F, on, gateOn);
+}
+function segHit(ax, ay, bx, by, r) { /* does the segment touch rect r = [x0,y0,x1,y1] */
+  let t0 = 0, t1 = 1; const dx = bx - ax, dy = by - ay;
+  for (const [p, q] of [[-dx, ax - r[0]], [dx, r[2] - ax], [-dy, ay - r[1]], [dy, r[3] - ay]]) {
+    if (p === 0) { if (q < 0) return false; } else { const t = q / p; if (p < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
+  }
+  return true;
+}
+const over = (a, b, m = 0) => Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]) + m) * Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]) + m);
+function placeLabels(F, on, gateOn) {
+  const a = AX[st.axis], { W, H, L, R, T: Tp, B, x, y } = G, HH = 15;
+  const live = C.filter(c => shown(c) || c.id === st.sel);
+  const P = live.map(c => {
+    const strong = on.has(c.id) || c.id === st.sel, lab = labs[c.id], t = lab.querySelector('text');
+    lab.classList.toggle('strong', strong); t.textContent = c.live ? c.id + ' live' : c.id;
+    const key = t.textContent + strong; lab.style.display = '';
+    const w = (LW[key] = LW[key] || t.getComputedTextLength() || t.textContent.length * 8) + (c.live ? 16 : 0);
+    return { c, w, strong, px: x(c.speed), py: y(a.get(c)), rank: c.live ? 0 : c.id === st.sel ? 1 : on.has(c.id) ? 2 : 3 };
+  }).sort((p, q) => p.rank - q.rank);
+  for (const c of C) if (!live.includes(c)) labs[c.id].style.display = 'none';
+  const dots = live.map(c => { const X = x(c.speed), Y = y(a.get(c)), r = c.id === st.sel ? 13 : 8.5; return { id: c.id, r: [X - r, Y - r, X + r, Y + r] }; });
+  const bars = live.filter(c => c.abba).map(c => { const Y = y(a.get(c)), v = c.abba.runs.map(x); return [Math.min(...v) - 2, Y - 7, Math.max(...v) + 2, Y + 7]; });
+  const fseg = F.slice(1).map((c, i) => [x(F[i].speed), y(a.get(F[i])), x(c.speed), y(a.get(c))]);
+  const fixed = gateOn ? [[W - R - 150, Tp + 4, W - R, Tp + 24]] : [];
+  const cand = p => {
+    const out = [];
+    for (const d of [0, 10, 22, 36, 52, 70]) for (let i = 0; i < 16; i++) {
+      const t = i * Math.PI / 8, ux = Math.cos(t), uy = Math.sin(t), base = (p.c.id === st.sel ? 18 : 13) + d;
+      const cx = p.px + ux * (base + p.w / 2 * Math.abs(ux)), cy = p.py + uy * (base + HH / 2 * Math.abs(uy));
+      const r = [cx - p.w / 2, cy - HH / 2, cx + p.w / 2, cy + HH / 2];
+      if (r[0] < L + 2 || r[2] > W - 2 || r[1] < Tp - 8 || r[3] > H - B - 2) continue;
+      let cost = d * 1.1 + (i === 0 || i === 8 ? 0 : i % 4 === 0 ? 1 : 3);
+      for (const o of dots) if (over(r, o.r, 2)) cost += 900;
+      for (const o of bars) if (over(r, o, 1)) cost += 500;
+      for (const o of fixed) if (over(r, o)) cost += 900;
+      for (const f of fseg) if (segHit(...f, r)) cost += 45;
+      const e = [Math.max(r[0], Math.min(p.px, r[2])), Math.max(r[1], Math.min(p.py, r[3]))];
+      if (d >= 10) for (const o of dots) if (o.id !== p.c.id && segHit(p.px, p.py, ...e, o.r)) cost += 70;
+      out.push({ r, d, e, cost });
+    }
+    return out;
+  };
+  for (const p of P) p.cand = cand(p);
+  const pair = (p, k, q) => { const o = q.at; if (!o) return 0; let v = over(k.r, o.r, 3) ? 1500 : 0; if (o.d >= 10 && segHit(q.px, q.py, ...o.e, k.r)) v += 300; if (k.d >= 10 && segHit(p.px, p.py, ...k.e, o.r)) v += 300; return v; };
+  for (let round = 0; round < 10; round++) {
+    let moved = false;
+    for (const p of P) {
+      let best = null, bc = Infinity;
+      for (const k of p.cand) { let v = k.cost; if (v >= bc) continue; for (const q of P) if (q !== p) { v += pair(p, k, q); if (v >= bc) break; } if (v < bc) { bc = v; best = k; } }
+      if (best !== p.at) { p.at = best; moved = true; } p.total = bc;
+    }
+    if (!moved) break;
+  }
+  for (const p of [...P].reverse()) if (!p.at || (p.total >= 900 && p.rank > 1)) { labs[p.c.id].style.display = 'none'; p.at = null; }
+  for (const p of P) if (p.at) {
+    const g = labs[p.c.id], { r, d, e } = p.at, t = g.querySelector('text'), ln = g.querySelector('line'), star = g.querySelector('path');
+    g.style.transform = `translate(${r[0].toFixed(1)}px,${r[1].toFixed(1)}px)`;
+    t.setAttribute('x', p.c.live ? 16 : 0); t.setAttribute('y', 12);
+    if (star) star.setAttribute('transform', 'translate(0,1)');
+    if (d >= 10) { const dx = e[0] - p.px, dy = e[1] - p.py, l = Math.hypot(dx, dy) || 1; make(ln, { x1: p.px + dx / l * 9 - r[0], y1: p.py + dy / l * 9 - r[1], x2: e[0] - r[0], y2: e[1] - r[1] }); ln.style.display = ''; } else ln.style.display = 'none';
+  }
+}
+function showTip(c) {
+  const a = AX[st.axis], X = G.x(c.speed), Y = G.y(a.get(c));
+  tip.replaceChildren(h('b', {}, c.id + (c.live ? ', live' : '')), h('div', {}, `${c.speed.toFixed(2)} tok/s in the sweep`), ...(c.abba ? [h('div', {}, `${c.abba.mean.toFixed(2)} tok/s ABBA mean`)] : []), h('div', {}, `${c.kl.toFixed(5)} mean KL`), h('div', {}, `${c.top1.toFixed(2)}% top-1`), ...(st.axis === 'ppl' ? [h('div', {}, `${c.ppl.toFixed(4)} PPL ratio`)] : []), ...(st.axis === 'ssd' ? [h('div', {}, `${c.file.toFixed(1)}% SSD reads`)] : []));
+  tip.hidden = false;
+  const w = tip.offsetWidth, k = tip.offsetHeight;
+  tip.style.left = Math.max(0, Math.min(G.W - w, X - w / 2)) + 'px';
+  tip.style.top = (Y - k - 18 < 0 ? Y + 18 : Y - k - 18) + 'px';
+}
+function hideTip() { tip.hidden = true; }
+
+/* ---------- inspector ---------- */
+const none = t => h('span', { class: 'none' }, t || 'not recorded');
+function facts(title, rows) { return h('section', { class: 'facts' }, [h('h3', {}, title), h('dl', {}, rows.filter(Boolean).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]))]); }
+function sources(list) { return h('section', { class: 'facts' }, [h('h3', {}, 'Source'), h('ul', { class: 'srcs' }, list)]); }
+const ICON = { copy: 'M5.500 5.500V2.500H13.500V10.500H10.500M2.500 5.500H10.500V13.500H2.500Z', done: 'M3 8.500 6.500 12 13 4.500' };
+function copyBlock(title, label, text, hint) {
+  const pre = h('pre', { tabindex: 0 }, text), path = s('path', { d: ICON.copy }), word = h('span', {}, label);
+  const b = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { ok = legacyCopy(text); }
+    if (!ok) { const r = document.createRange(); r.selectNodeContents(pre); const g = getSelection(); g.removeAllRanges(); g.addRange(r); }
+    word.textContent = ok ? 'Copied' : 'Selected, press Ctrl or Cmd + C'; $('say').textContent = word.textContent; path.setAttribute('d', ok ? ICON.done : ICON.copy); b.classList.toggle('done', ok);
+    clearTimeout(b.t); b.t = setTimeout(() => { word.textContent = label; path.setAttribute('d', ICON.copy); b.classList.remove('done'); $('say').textContent = ''; }, 1800);
+  } }, [s('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' }, path), word]);
+  return h('section', { class: 'copy' }, [h('div', { class: 'bar' }, [h('h3', {}, title), b]), pre, hint ? h('p', {}, hint) : null]);
+}
+function legacyCopy(text) { const a = h('textarea', { style: 'position:fixed;opacity:0' }); a.value = text; document.body.append(a); a.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (e) { ok = false; } a.remove(); return ok; }
+function liveBadge() { return h('span', { class: 'live' }, [s('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' }, s('path', { d: STAR })), 'Live']); }
+function inspect() {
+  const c = byId[st.sel], ab = c.abba, f5 = v => v === null ? none() : v.toFixed(5), by = beatenBy(c), n3 = by.slice(0, 3).map(o => o.id);
+  const names = n3.length > 1 ? n3.slice(0, -1).join(', ') + ' and ' + n3[n3.length - 1] : n3[0];
+  $('insp').replaceChildren(
+    h('div', {}, [
+      h('div', { class: 'who' }, [h('h2', {}, c.id), c.live ? liveBadge() : null, h('span', { class: 'fam' }, FAM[c.fam].name)]),
+      h('dl', { class: 'top3' }, [['tok/s, sweep', c.speed.toFixed(2)], ['Mean KL', c.kl.toFixed(5)], ['Top-1', c.top1.toFixed(2) + '%']].map(([k, v]) => h('div', {}, [h('dt', {}, k), h('dd', {}, v)]))),
+      h('p', { class: 'note' }, c.note),
+      h('p', { class: 'beat' }, by.length ? `Slower with a higher mean KL than ${names}${by.length > 3 ? `, plus ${by.length - 3} more` : ''}.` : 'On the speed and mean KL frontier. No tested config beats it on both.'),
+    ]),
+    copyBlock('basalt_home.json', 'Copy JSON', JSON.stringify(c.cfg, null, 2), 'Put these keys in the DeepSeek entry under models. Remove any other route- keys first.'),
+    copyBlock('basalt flags', 'Copy flags', c.cli),
+    facts('Speed', [
+      ['Sweep', `${c.speed.toFixed(2)} tok/s`], ['Time per window', `${c.msw.toFixed(2)} ms`],
+      ['Conversation', c.w ? `${c.w[0].toFixed(2)} tok/s` : none()], ['Structured', c.w ? `${c.w[1].toFixed(2)} tok/s` : none()], ['Prose', c.w ? `${c.w[2].toFixed(2)} tok/s` : none()],
+      c.x === null ? null : ['Sweep against A0', c.x.toFixed(3) + 'x'],
+      ['ABBA mean', ab ? `${ab.mean.toFixed(2)} tok/s` : none('not run, single sweep only')], ab ? ['ABBA runs', ab.runs.map(v => v.toFixed(2)).join(' and ')] : null, ab && ab.x ? ['ABBA against A0', `${ab.x.toFixed(3)}x (A0 at ${ab.base.toFixed(2)})`] : null,
+    ]),
+    facts('Quality against exact', [
+      ['Mean KL', f5(c.kl)], c.klse === null ? null : ['Standard error', f5(c.klse)], ['Median KL', f5(c.med)], ['p95 KL', f5(c.p95)], ['p99 KL', f5(c.p99)], ['Top-1 agreement', c.top1.toFixed(2) + '%'], ['PPL ratio', c.ppl.toFixed(4)],
+    ]),
+    facts('Where experts ran', [
+      ['VRAM', c.vram.toFixed(1) + '%'], ['PCIe bus copy', c.bus.toFixed(1) + '%'], ['CPU', c.cpu.toFixed(1) + '%'], ['Read from SSD file', c.file.toFixed(1) + '%'],
+      ['SSD read count', c.reads === null ? none() : int(c.reads)], ['Dropped experts', int(c.drops)], c.drops ? ['Dropped from SSD', int(c.ssdDrops)] : null, c.warm && c.warm[1] ? ['Warm reads landed', `${int(c.warm[0])} of ${int(c.warm[1])}`] : null,
+      ['VRAM / RAM / SSD homes', c.homes], ['Vision', c.vision ? 'on' : 'off'], ['Build', h('code', {}, c.rev)],
+    ]),
+    sources(c.src.map(([k, f, r]) => h('li', {}, [k + ': ', h('a', { href: f }, f.split('/').slice(-1)[0]), ` (row ${r})`]))),
+  );
+}
+
+/* ---------- table ---------- */
+function drawTable() {
+  const col = COLS.find(c => c[0] === st.sort), rows = C.filter(shown).sort((a, b) => { const x = col[2](a), y = col[2](b); return x === null ? (y === null ? 0 : 1) : y === null ? -1 : (x - y) * st.dir || a.kl - b.kl; });
+  $('tl').textContent = `${rows.length === C.length ? 'All 19 configs' : rows.length + ' of 19 configs'}. Select a column heading to sort, or a row to inspect it.`;
+  $('tbody').replaceChildren(...rows.map(c => h('tr', { class: c.id === st.sel ? 'sel' : null, 'data-id': c.id, onclick: () => { select(c.id); if (NARROW.matches) $('side').scrollIntoView({ block: 'start' }); } }, COLS.map(([k, , get, , fmt]) => {
+    if (k === 'id') return h('td', {}, h('button', { type: 'button', 'aria-pressed': c.id === st.sel }, [swatch(c.fam), c.id, c.live ? liveBadge() : null]));
+    const v = get(c); return h('td', {}, v === null ? h('span', { class: 'none' }, 'n/a') : fmt(v));
+  }))));
+}
+for (const [k, name, , dir] of COLS) $('thead').append(h('th', { scope: 'col', 'data-k': k }, h('button', { type: 'button', onclick: () => { st.dir = st.sort === k ? -st.dir : dir; st.sort = k; sortHead(); drawTable(); } }, [name, s('svg', { viewBox: '0 0 10 10', 'aria-hidden': 'true' }, s('path', { d: 'M1 3H9L5 8Z' }))])));
+function sortHead() { for (const t of $('thead').children) t.dataset.k === st.sort ? t.setAttribute('aria-sort', st.dir > 0 ? 'ascending' : 'descending') : t.removeAttribute('aria-sort'); }
+
+/* ---------- tests ---------- */
+const pairs = t => t.kind === 'ABBA' ? [0, 1].map(i => (t.b[i] / t.a[i] - 1) * 100) : null;
+function drawTests() {
+  for (const [g, lo, hi, step] of [[1, -5, 35, 10], [2, -8, 4, 2]]) {
+    const at = v => ((v - lo) / (hi - lo) * 100).toFixed(2) + '%', wd = v => (Math.abs(v) / (hi - lo) * 100).toFixed(2) + '%', ticks = [];
+    for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) ticks.push(t);
+    const box = $('g' + g);
+    document.querySelector('.tests').append($('tside'));
+    box.replaceChildren(h('div', { class: 'rowx ax', 'aria-hidden': 'true' }, [h('b', {}), h('div', {}, ticks.map(t => h('span', { style: `left:${at(t)}` }, t === 0 ? '0%' : (t < 0 ? '\u2212' : '+') + Math.abs(t) + '%'))), h('b', {})]),
+      ...T.filter(t => t.g === g).map(t => {
+        const p = pairs(t), dec = { merged: 'merged', rejected: 'rejected', control: 'control' }[t.dec];
+        return h('button', { type: 'button', class: 'rowx', 'data-id': t.id, 'aria-pressed': t.id === st.test, onclick: () => { st.test = t.id; for (const b of document.querySelectorAll('button.rowx')) b.setAttribute('aria-pressed', b.dataset.id === t.id); inspectTest(); setHash('test-' + t.id); } }, [
+          h('span', { class: 'txt' }, [h('strong', {}, t.name), h('small', {}, `${t.on}, ${t.kind === 'ABBA' ? 'ABBA' : 'single run'}, ${dec}`)]),
+          h('span', { class: 'bars' }, [...ticks.map(v => h('i', { class: 'g' + (v === 0 ? ' z' : ''), style: `left:${at(v)}` })), h('i', { class: `b ${t.dec} ${t.kind} ${t.d < 0 ? 'l' : 'r'}`, style: `left:${at(Math.min(0, t.d))};width:${wd(t.d)}` }), p ? h('i', { class: 'w', style: `left:${at(Math.min(...p))};width:${wd(p[0] - p[1])}` }) : null]),
+          h('span', { class: 'val' }, sign(t.d, Math.abs(t.d) < .1 ? 3 : 2)),
+        ]);
+      }));
+  }
+}
+function inspectTest() {
+  const t = T.find(x => x.id === st.test), p = pairs(t), two = v => v.map(x => x.toFixed(2)).join(' and '), ms = t.msr;
+  $('tinsp').replaceChildren(
+    h('div', {}, [h('h2', {}, t.name), h('p', { class: 'fam' }, `${t.on}, ${t.kind === 'ABBA' ? '4-run ABBA' : 'single run'}`),
+      h('dl', { class: 'top3' }, [['Change in tok/s', sign(t.d, Math.abs(t.d) < .1 ? 3 : 2)], ['Decision', t.dec[0].toUpperCase() + t.dec.slice(1)]].map(([k, v]) => h('div', {}, [h('dt', {}, k), h('dd', {}, v)]))), h('p', { class: 'note' }, t.note)]),
+    facts('Decode speed (tok/s)', [[p ? 'Baseline mean' : 'Baseline', t.am.toFixed(2)], p ? ['Baseline runs', two(t.a)] : null, [p ? 'Candidate mean' : 'Candidate', t.bm.toFixed(2)], p ? ['Candidate runs', two(t.b)] : null, p ? ['First and second pair', p.map(v => sign(v)).join(' and ')] : ['Spread', none('not measured')]]),
+    facts('Time per window (ms)', ms ? [['Baseline runs', two(ms[0])], ['Candidate runs', two(ms[1])]] : [['Baseline', t.ms[0].toFixed(2)], ['Candidate', t.ms[1].toFixed(2)]]),
+    facts('Builds', [['Baseline', h('code', {}, t.rev[0])], ['Candidate', h('code', {}, t.rev[1])]]),
+    sources(t.src.map(f => h('li', {}, h('a', { href: f }, f.split('/').slice(-1)[0])))),
+  );
+  placeTest();
+}
+
+function placeTest() { /* one column: open the details under the chosen row */
+  const row = document.querySelector('button.rowx[aria-pressed=true]');
+  if (NARROW.matches && row) row.after($('tside')); else document.querySelector('.tests').append($('tside'));
+}
+NARROW.addEventListener('change', placeTest);
+
+/* ---------- state ---------- */
+function setHash(v) { try { history.replaceState(null, '', '#' + v); } catch (e) { /* some viewers block it */ } }
+function select(id) {
+  st.sel = id; drawChart(); inspect(); setHash(id); $('side').scrollTop = 0;
+  for (const r of $('tbody').children) { const on = r.dataset.id === id; r.classList.toggle('sel', on); r.querySelector('button').setAttribute('aria-pressed', on); }
+}
+function tab(which, focus) {
+  for (const k of ['r', 't']) { const on = k === which; $('tab-' + k).setAttribute('aria-selected', on); $('tab-' + k).tabIndex = on ? 0 : -1; $('view-' + k).hidden = !on; if (on && focus) $('tab-' + k).focus(); }
+  if (which === 'r') drawChart();
+}
+for (const k of ['r', 't']) { $('tab-' + k).addEventListener('click', () => { tab(k); setHash(k === 'r' ? st.sel : 'tests'); }); $('tab-' + k).addEventListener('keydown', e => { if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { const o = k === 'r' ? 't' : 'r'; tab(o, true); setHash(o === 'r' ? st.sel : 'tests'); } }); }
+for (const k in AX) $('axes').append(h('label', {}, [h('input', { type: 'radio', name: 'axis', value: k, checked: k === st.axis, onchange: () => { st.axis = k; $('gate').disabled = k !== 'kl'; $('gate-l').textContent = k === 'kl' ? 'Shade mean KL under 0.020' : 'KL shading works on the mean KL view'; hideTip(); drawChart(); } }), h('span', {}, AX[k].tab)]));
+for (const [k, name, range] of [['all', 'All', ''], ...['lp', 'q', 'p', 'base'].map(f => [f, FAM[f].name, FAM[f].range])]) $('fams').append(h('label', {}, [h('input', { type: 'radio', name: 'fam', value: k, checked: k === 'all', onchange: () => { st.fam = k; hideTip(); drawChart(); drawTable(); } }), h('span', {}, range ? `${name} (${range})` : name)]));
+$('gate').addEventListener('change', drawChart);
+$('key').append(...['lp', 'q', 'p', 'base'].map(f => h('li', {}, [swatch(f), FAM[f].name])),
+  h('li', {}, [s('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true' }, s('path', { d: 'M0 8H16', stroke: 'currentColor', 'stroke-width': 2 })), 'Frontier']),
+  h('li', {}, [s('svg', { viewBox: '-8 -8 16 16', 'aria-hidden': 'true' }, s('circle', { r: 5.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2 })), 'Hollow: beaten by another config']),
+  h('li', {}, [s('svg', { viewBox: '0 0 16 16', 'aria-hidden': 'true', stroke: 'currentColor' }, [s('path', { d: 'M1 8H15', 'stroke-width': 3, opacity: .55 }), s('path', { d: 'M8 2V14', 'stroke-width': 2 })]), 'ABBA range and mean']));
+function fromHash() {
+  const v = location.hash.slice(1);
+  if (byId[v]) { st.sel = v; tab('r'); } else if (v === 'tests' || (v.startsWith('test-') && T.some(t => 'test-' + t.id === v))) { if (v !== 'tests') st.test = v.slice(5); tab('t'); }
+}
+fromHash(); drawTests(); inspectTest(); sortHead(); drawTable(); drawChart(); inspect();
+addEventListener('hashchange', () => { fromHash(); drawTests(); inspectTest(); drawTable(); drawChart(); inspect(); });
+let lastW = 0; new ResizeObserver(() => { const w = plot.clientWidth; if (w && w !== lastW) { lastW = w; hideTip(); drawChart(); } }).observe(plot);
+</script>
+</body>
+</html>

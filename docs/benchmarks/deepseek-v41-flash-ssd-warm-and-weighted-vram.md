@@ -8,6 +8,8 @@ Paired 450 W RTX 4090 speed sweeps, consecutive 4-run ABBA confirmations, and fu
   - Campaign 1: [warm-speed.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-speed.csv), [warm-abba.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-abba.csv), [warm-quality.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-quality.csv), [warm-tiers.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/warm-tiers.csv)
   - Campaign 2: [weighted-speed.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-speed.csv), [weighted-abba.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-abba.csv), [weighted-tiers.csv](deepseek-v41-flash-ssd-warm-and-weighted-vram/weighted-tiers.csv)
 
+- **Interactive chart:** [config explorer](deepseek-v41-flash-explorer.html). **All benchmarks:** [index](README.md)
+
 ## Summary Verdicts
 
 1. **Zero-skip pure-prior `LP1` and `LP2` (already available on `7fe552aad` / `afeb62bf7` with zero code changes): Clear winner for sub-0.02 KL speed.**
@@ -44,7 +46,7 @@ All runs used `14` VRAM base homes expanding to flat `23` decode slots.
 | `A0_live` | `prior 0.10`, `tail-skip 4` | 0.01757 | 0.00211 | 94.03% | 1.0284 | 0 |
 | `LP2_warm` | `prior 0.45`, `prior-ram 0.18`, `warm` (no skip) | **0.01808** | 0.00200 | **94.03%** | **1.0304** | 0 |
 | `A0_cand_warm` | `A0` + `warm` | 0.01836 | 0.00210 | 94.24% | 1.0323 | 0 |
-| `Q2` | `0.30 / 0.12 / ssd-skip 0.18 / warm` | 0.03208 | 0.00458 | 92.39% | 1.0543 | 0 |
+| `Q2` | `0.28 / 0.12 / ssd-skip 0.25 / warm` | 0.03208 | 0.00458 | 92.39% | 1.0543 | 0 |
 | `Q4` | `0.40 / 0.16 / ssd-skip 0.25 / warm` | 0.03947 | 0.00598 | 92.18% | 1.0615 | 0 |
 
 ## Campaign 2: Weighted VRAM (`afeb62bf7` vs `ad2eae5f8`), `LP1`/`LP2`, and Worker Pool (450 W, `--vision`)

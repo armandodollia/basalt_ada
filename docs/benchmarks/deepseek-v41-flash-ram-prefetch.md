@@ -6,6 +6,8 @@ Paired 450 W benchmarks and full-vocabulary paired teacher-forced KL measurement
 - **Candidate revision (not merged):** `a3ff436bd88f81a93a96b653f6d5cd777d64664c` (`t3/deepseek-ram-prefetch`)
 - **Raw CSV data:** [speed.csv](deepseek-v41-flash-ram-prefetch/speed.csv), [abba.csv](deepseek-v41-flash-ram-prefetch/abba.csv), [quality.csv](deepseek-v41-flash-ram-prefetch/quality.csv), [tiers.csv](deepseek-v41-flash-ram-prefetch/tiers.csv)
 
+- **Interactive chart:** [config explorer](deepseek-v41-flash-explorer.html#tests). **All benchmarks:** [index](README.md)
+
 ## Verdict
 
 **Rejected for merge.** Despite achieving a 70% to 76% RAM-to-VRAM prediction hit rate and staying accuracy-neutral (all paired ΔKL 95% intervals include zero), `--prefetch-ram` regressed decode speed in dedicated 450 W ABBA on both `Q4` (**−6.20%**) and `A0 + warm` (**−4.09%**), while leaving `P2f` flat (**−0.01%** in single sweep).

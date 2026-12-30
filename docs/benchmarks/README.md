@@ -1,0 +1,45 @@
+# DeepSeek-V4.1-Flash benchmarks (RTX 4090)
+
+LP1 is the live config: 80.31 tok/s at 0.01246 mean KL. It is faster than the old `A0` baseline and closer to the exact model.
+
+**[Open the config explorer](deepseek-v41-flash-explorer.html)** to compare all 19 routing configs, see every measurement and copy the
+settings. It is one HTML file with no outside dependencies. GitHub shows its source, so open it from a local checkout in a browser.
+
+## Pick a config
+
+| Config | Use it for | Speed (tok/s) | Mean KL | Top-1 |
+|---|---|---:|---:|---:|
+| **`LP1` (live)** | Best quality. It never skips an expert | 80.31 | 0.01246 | 96.50% |
+| `LP2` | Most speed under 0.020 mean KL. It never skips an expert | 85.95 | 0.01808 | 94.03% |
+| `Q4` | More speed without dropping experts that are already in RAM | 91.12 sweep, 90.47 ABBA | 0.03947 | 92.18% |
+| `P2f` | Most speed before quality falls off | 100.53 sweep, 99.71 ABBA | 0.05600 | 90.74% |
+| `A0` | The old baseline, kept for comparison | 67.10 sweep, 66.44 ABBA | 0.01757 | 94.03% |
+
+Put the keys in the DeepSeek entry under `models` in `basalt_home.json`, and remove any other `route-` keys first.
+
+| Config | JSON keys |
+|---|---|
+| **`LP1` (live)** | `"route-prior": 0.35, "route-prior-ram": 0.14, "reasoning-effort": "high"` |
+| `LP2` | `"route-prior": 0.45, "route-prior-ram": 0.18` |
+| `Q4` | `"route-prior": 0.4, "route-prior-ram": 0.16, "route-ssd-skip": 0.25, "route-ssd-warm": true` |
+| `P2f` | `"route-prior": 0.5, "route-prior-ram": 0.24, "route-ssd-skip": 0.28, "route-ram-skip": 0.15, "route-ssd-warm": true` |
+| `A0` | `"route-prior": 0.1, "route-tail-skip": 4` |
+
+## How these were measured
+
+- **Speed:** a sweep is one run of the conversation, structured and prose prompts at 450 W. An ABBA number is the mean of that config's two runs in a
+  dedicated 4-run test. LP1 and LP2 have one run each and no ABBA yet. LP1's run was on the weighted VRAM test build, where LP2 differed by 0.085%.
+- **Vision:** the LP1 and LP2 runs and the `Q4` ABBA used `--vision`, which moved the VRAM base homes from 14 to 10. Decode slots stayed at 23. The
+  other numbers in the table are without vision.
+- **Quality:** 486 replayed positions compared with exact EXL3 over the full vocabulary. This is not the 100-chunk BF16 WikiText-2 test on the
+  [precision page](../precision/deepseek41.md), so the two sets of KL numbers can't be compared.
+- **LP2 and `A0`:** their mean KL is within one standard error (about 0.002), so treat their quality as equal.
+
+## Reports and raw data
+
+| Report | Result | Data |
+|---|---|---|
+| [Tier-aware routing](deepseek-v41-flash-tier-aware-routing.md) | 17 presets. `P2f` ran 1.501x as fast as `A0` in ABBA | [CSV folder](deepseek-v41-flash-tier-aware-routing/) |
+| [SSD warm-up, weighted VRAM, LP1 and LP2](deepseek-v41-flash-ssd-warm-and-weighted-vram.md) | LP1 and LP2 came from here. SSD warm-up on its own, weighted VRAM and fewer CPU workers were rejected | [CSV folder](deepseek-v41-flash-ssd-warm-and-weighted-vram/) |
+| [RAM-to-VRAM prefetch](deepseek-v41-flash-ram-prefetch.md) | Rejected. It cost 6.20% on `Q4` and 4.09% on `A0` with warm-up | [CSV folder](deepseek-v41-flash-ram-prefetch/) |
+| [Lossless speedups](deepseek-v41-flash-lossless-speedups.md) | Three changes merged, 31.98% faster together | [HTML report](deepseek-v41-flash-lossless-speedups.html), no CSVs |
