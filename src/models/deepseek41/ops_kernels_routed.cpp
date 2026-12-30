@@ -56,14 +56,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             while (u < nu && uniq[u] != e) ++u;
             if (u == nu) uniq[nu++] = e;
             uidx[t * K + k] = u;
-            if (e != -1) ++start[u + 1];   // --route-tail-skip dropped it: no rows (a token may drop several)
+            if (e >= 0) ++start[u + 1];   // route skip dropped it: no rows (a token may drop several)
         }
     for (int u = 0; u < nu; ++u) start[u + 1] += start[u];
     {
         int fill[core::ExpertTier::kMaxK];
         std::copy(start, start + nu, fill);
         for (int r = 0; r < T * K; ++r) {
-            if (h_ids_[r] == -1) continue;
+            if (h_ids_[r] < 0) continue;
             const int j = fill[uidx[r]]++;
             tok[j] = r / K;
             row[j] = r;

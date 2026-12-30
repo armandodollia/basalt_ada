@@ -511,6 +511,19 @@ class Precedence(unittest.TestCase):
         _, _, file_words, _ = parse([], {"engine": {"route-prior": 1.5}})
         self.assertEqual(file_words, ["--route-prior", "1.5"])
 
+    def test_route_tiered_config_words(self):
+        for key, value, words in (
+            ("route-prior-ram", 0.08, ["--route-prior-ram", "0.08"]),
+            ("route-prior-ram", True, ["--route-prior-ram"]),
+            ("route-ssd-skip", 0.2, ["--route-ssd-skip", "0.2"]),
+            ("route-ssd-skip", True, ["--route-ssd-skip"]),
+            ("route-ram-skip", 0.1, ["--route-ram-skip", "0.1"]),
+            ("route-ssd-warm", True, ["--route-ssd-warm"]),
+            ("route-ssd-warm", False, []),
+        ):
+            _, _, file_words, _ = parse([], {"engine": {key: value}})
+            self.assertEqual(file_words, words)
+
     def test_the_command_line_wins_over_the_file(self):
         # the engine reads its words in order and a later flag wins
         _, _, file_words, cli_words = parse(["--kv", "fp16"], {"engine": {"kv": "int8"}})
