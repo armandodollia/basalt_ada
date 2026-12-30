@@ -2,6 +2,7 @@
 // the counters route_tail_skip and a residency-biased router add to (basalt/kernels/route_lossy.hpp).
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>

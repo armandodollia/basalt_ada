@@ -59,6 +59,20 @@ int main() {
         CHECK(!reads.busy());
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
+    // FileReads::done() transitions from false to true on completion and lets wait() return cleanly with exact data.
+    {
+        std::vector<uint8_t> dblob((2u << 20) + 17, 0);
+        FileReads::ReadState dst_state{};
+        CHECK(reads.done());
+        reads.start({{123, dblob.size(), dblob.data(), &dst_state}});
+        CHECK(reads.busy());
+        while (!reads.done()) {}
+        CHECK(dst_state.load(std::memory_order_acquire) == FileReads::State::Ready);
+        CHECK(reads.wait(err));
+        CHECK(!reads.busy() && reads.done());
+        CHECK(std::memcmp(dblob.data(), data.data() + 123, dblob.size()) == 0);
+    }
+
     // a blob past the end of the file fails the batch, and the next batch works again
     std::vector<uint8_t> past(100);
     reads.start({{kBytes - 50, 100, past.data()}});

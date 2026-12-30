@@ -14,7 +14,7 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
+Opt-in flags on mixture-of-experts models trade accuracy for fewer off-GPU or file-backed experts. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 
@@ -26,6 +26,9 @@ refuses it.
   sigmoid one (DeepSeek, Hy4, ERNIE-5.5). The weights stay the router's own scores of the picked experts, normalised over the picks as the
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
+- `--route-prior-ram [LAMBDA]`, `--route-ssd-skip [THRESH]`, `--route-ram-skip [THRESH]`, `--route-ssd-warm` (DeepSeek):
+  tier-aware extensions that distinguish RAM-pinned experts from file-backed ones, drop rank >= 1 misses whose normalized router
+  weight share is below `THRESH`, and asynchronously warm repeat-skipped file-backed experts into RAM without stalling demand reads.
 
 "Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
 every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,

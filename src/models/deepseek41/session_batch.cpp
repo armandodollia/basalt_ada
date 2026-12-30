@@ -337,11 +337,15 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
             ra.prior_ram = lossy_->route_prior_ram();
+        } else {
+            ra.held = {};
+            ra.prior = 0.0f;
+            ra.prior_ram = 0.0f;
         }
         route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
         if (lossy_ && lossy_->route_skip_active())
             kernels::route_skip_tiered(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_skip_args(), g_.n_expert,
-                                       lossy_->route_counts(), st);
+                                       lossy_->route_counts(), st, kernels::kRouteTailSkipWide);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;

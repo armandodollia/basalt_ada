@@ -533,6 +533,16 @@ bool ExpertTier::held(int layer, int e) const {
     return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
 
+bool ExpertTier::ram_demoting(int layer, int e) const {
+    for (const Pending& p : pending_)
+        if (p.layer == layer && p.out == e && p.place >= 0) return true;
+    for (const Queued& q : queue_)
+        if (q.p.layer == layer && q.p.out == e && q.p.place >= 0) return true;
+    for (const PeerMove& m : peer_moves_)
+        if (m.layer == layer && m.out == e && m.place >= 0) return true;
+    return false;
+}
+
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
     const bool any_req = s_.route_tail_skip > 0 || s_.route_prior > 0.0f || s_.route_prior_ram > 0.0f ||
@@ -550,17 +560,36 @@ bool ExpertTier::open_route(std::string& err) {
         if (s_.route_ssd_warm) basalt::log::info(s_.area.c_str(), "route-ssd-warm is off: every expert is held by a GPU");
         return true;
     }
-    const bool spilling = reads_.is_open() && !direct_vram_ssd_;
-    const float prior_ram = spilling ? s_.route_prior_ram : 0.0f;
-    const float ssd_skip = spilling ? s_.route_ssd_skip : 0.0f;
-    const bool ssd_warm = spilling && s_.route_ssd_warm && (s_.route_tail_skip > 0 || ssd_skip > 0.0f);
-    if (!spilling) {
-        if (s_.route_prior_ram > 0.0f) basalt::log::info(s_.area.c_str(), "route-prior-ram is off: no experts spill to the file");
-        if (s_.route_ssd_skip > 0.0f) basalt::log::info(s_.area.c_str(), "route-ssd-skip is off: no experts spill to the file");
-        if (s_.route_ssd_warm) basalt::log::info(s_.area.c_str(), "route-ssd-warm is off: no experts spill to the file");
-    }
-    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f && prior_ram <= 0.0f && ssd_skip <= 0.0f && s_.route_ram_skip <= 0.0f)
+    const bool has_file = homes_.file > 0;
+    const bool has_ram = cover_ > 0;
+    const float prior_ram = (has_file && has_ram) ? s_.route_prior_ram : 0.0f;
+    const float ssd_skip = has_file ? s_.route_ssd_skip : 0.0f;
+    const float ram_skip = has_ram ? s_.route_ram_skip : 0.0f;
+    const bool has_ssd_drop = s_.route_tail_skip > 0 || ssd_skip > 0.0f;
+    const bool can_warm = has_file && has_ram && reads_.is_open() && !direct_vram_ssd_ && !visit_reads_ && !shared_held_;
+    bool ssd_warm = can_warm && s_.route_ssd_warm && has_ssd_drop;
+    if (s_.route_prior_ram > 0.0f && prior_ram <= 0.0f)
+        basalt::log::info(s_.area.c_str(), "route-prior-ram is off: %s",
+                          !has_file ? "no experts spill to the file" : "no experts are held in RAM");
+    if (s_.route_ssd_skip > 0.0f && ssd_skip <= 0.0f)
+        basalt::log::info(s_.area.c_str(), "route-ssd-skip is off: no experts spill to the file");
+    if (s_.route_ram_skip > 0.0f && ram_skip <= 0.0f)
+        basalt::log::info(s_.area.c_str(), "route-ram-skip is off: no experts are held in RAM");
+    if (s_.route_ssd_warm && !ssd_warm)
+        basalt::log::info(s_.area.c_str(), "route-ssd-warm is off: %s",
+                          !has_file ? "no experts spill to the file"
+                          : !has_ram ? "no experts are held in RAM"
+                          : !has_ssd_drop ? "needs --route-ssd-skip or --route-tail-skip"
+                                          : "async RAM cache reader is unavailable for this tier");
+    if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f && prior_ram <= 0.0f && ssd_skip <= 0.0f && ram_skip <= 0.0f)
         return true;
+    if (ssd_warm) {
+        std::string warm_err;
+        if (!warm_reads_.open(s_.path, s_.fd, warm_err, reads_cache_)) {
+            basalt::log::warn(s_.area.c_str(), "route-ssd-warm is off: %s", warm_err.c_str());
+            ssd_warm = false;
+        }
+    }
     const size_t n = (size_t) n_layers_ * n_expert_;
     if (cudaMalloc((void**) &held_dev_, n * 4) != cudaSuccess || cudaHostAlloc((void**) &held_pin_, n * 4, cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &route_counts_, 8 * 8) != cudaSuccess || cudaMemset(route_counts_, 0, 8 * 8) != cudaSuccess ||
@@ -575,7 +604,7 @@ bool ExpertTier::open_route(std::string& err) {
     route_prior_ = s_.route_prior;
     route_prior_ram_ = prior_ram;
     route_ssd_skip_ = ssd_skip;
-    route_ram_skip_ = s_.route_ram_skip;
+    route_ram_skip_ = ram_skip;
     route_ssd_warm_ = ssd_warm;
     return true;
 }
@@ -592,7 +621,9 @@ void ExpertTier::publish_held(cudaStream_t stream) {
             int32_t* pin = held_pin_ + (size_t) layer * ne;
             int32_t* pub = held_pub_.data() + (size_t) layer * ne;
             for (int e = 0; e < n_expert_; ++e) {
-                const int32_t v = held(layer, e) ? 0 : pinned(layer, e) ? kernels::kResidentRam : kernels::kResidentDisk;
+                const int32_t v = held(layer, e) ? 0
+                                : (pinned(layer, e) || ram_demoting(layer, e)) ? kernels::kResidentRam
+                                : kernels::kResidentDisk;
                 c |= v != pub[e];
                 pin[e] = pub[e] = v;
             }
@@ -614,7 +645,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     kernels::ResidentTabs t;
     if (held_dev_ != nullptr) {
         t.add(held_dev_ + (size_t) layer * n_expert_);
-        t.has_ram = cover_ > 0 || reads_.is_open();
+        t.has_ram = true;
     }
     return t;
 }
