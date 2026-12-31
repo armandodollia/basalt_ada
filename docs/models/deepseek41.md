@@ -90,7 +90,7 @@ slots beside them adapt. The engine logs which at the start; no flag.
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
-  rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
+  rows, and a chunk's Engram reads (for 16,384 tokens at start; the first longer chunk of a long read grows them once). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
   plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
   **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
@@ -152,7 +152,9 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory.
+- Chunks are 16,384 tokens, halved down to 256 to fit memory. A rest of at most 4,096 tokens after the full chunks is
+  spread over them (a call of 16,484 tokens reads as one chunk) when the larger workspace fits. Not for a call of at most 16,384
+  tokens, on a split run or beside a second card's experts.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
@@ -175,8 +177,14 @@ modes it runs.
   with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
   small-row rule. Read-ahead and decode use their own schedules.
-- Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
-  lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
+- On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
+  on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
+  a PCIe 4 x16 card.
+- When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
+  decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
+  experts in the pack the limit is 128, except where the CPU shares the experts (the item above). The last tail of a long
+  read that closed for other slots' windows also runs as windows: under 48 tokens, or under 128 with STQ or EXL3 experts.
 - Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache: a prompt goes
   through them once, and their copies in the cache would only cost CPU time and free RAM. Below the read-ahead threshold a
   layer's reads all start as soon as its routing is known.

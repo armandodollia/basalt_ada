@@ -39,6 +39,15 @@ int pair_type(int n, int window = 16) {
                                              : cpu::stq_pair_type_from_n(n);
 }
 
+// A hash of an output as the card wrote it: two builds whose lines match gave the same bits.
+template<class V>
+unsigned long long out_hash(const V& v) {
+    const uint8_t* b = (const uint8_t*) v.data();
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < v.size() * sizeof(v[0]); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
 void put_f16(uint8_t* p, float x) {
     uint32_t u;
     std::memcpy(&u, &x, 4);
@@ -239,6 +248,7 @@ int run_case(const CaseSpec& cs, uint32_t seed, cudaStream_t s) {
     CK(cudaMemcpyAsync(hv8.data(), d_v8, hv8.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaMemcpyAsync(hdev.data(), d_dev, hdev.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
+    std::printf("  output hashes: separate %016llx bundled %016llx device-planned %016llx\n", out_hash(href), out_hash(hv8), out_hash(hdev));
 
     int non_finite = 0;
     for (float v : hv8)
@@ -407,6 +417,7 @@ int check_double_and_invariance(const char* name, int h, int ff, int gu_n, int d
     CK(cudaMemcpyAsync(hrows.data(), d_out_rows, hrows.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaMemcpyAsync(hsm.data(), d_out_sm, hsm.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
+    std::printf("  output hashes: device-planned %016llx rows %016llx short %016llx\n", out_hash(hdev), out_hash(hrows), out_hash(hsm));
 
     if (!dev) hdev = hrows;   // the one-rate rows alone face the reference and the other widths
     const float* solo = hdev.data();
@@ -493,6 +504,13 @@ int main() {
     failures += check_double_and_invariance("ds41 mixed n46/n56", 5120, 2304, 46, 56, 405u, s, 16, 18);
     failures += check_double_and_invariance("qwen4 W18 n48/n64", 2560, 640, 48, 64, 406u, s, 18, 18);
     failures += check_double_and_invariance("qwen4 mixed n46/n48", 2560, 640, 46, 48, 407u, s, 16, 18);
+    // every other W18 rate through the rows kernels (below sm_90 they share one run-time loop)
+    failures += check_double_and_invariance("qwen4 W18 n44/n46", 2560, 640, 44, 46, 408u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n50/n52", 2560, 640, 50, 52, 409u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n54/n58", 2560, 640, 54, 58, 410u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n60/n62", 2560, 640, 60, 62, 411u, s, 18, 18);
+    failures += check_double_and_invariance("ds41 W18 n52/n60", 5120, 2304, 52, 60, 412u, s, 18, 18);
+    failures += check_double_and_invariance("ds41 W18 n58/n44", 5120, 2304, 58, 44, 413u, s, 18, 18);
 
     CK(cudaStreamDestroy(s));
     std::printf("%s\n", failures ? "FAILED" : "PASS");

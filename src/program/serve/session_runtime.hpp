@@ -112,6 +112,7 @@ public:
     double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
+    void vram_commit_sweep() override { sessions_[0]->vram_commit_sweep(); }
     void kv_ceiling_note() override;
     bool slot_logit_bias() override { return sessions_[0]->slot_logit_bias(); }
     uint64_t adapter_id(const std::string& name, bool& known) override { return sessions_[0]->adapter_id(name, known); }
@@ -188,12 +189,28 @@ public:
         return idle_park_refused_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_wall, now,
                                     kParkRetrySeconds);
     }
+    bool park_drop_due(int b, double now_busy) const {
+        if (b >= 0) {
+            const BSlot& sl = bs[(size_t) b];
+            return idle_park_drop_due_at(sl.idle_busy, sl.park_noted, sl.park_refusal, sl.park_refused_busy,
+                                         now_busy, kDropRefusedAfterBusy);
+        }
+        return idle_park_drop_due_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_busy,
+                                     now_busy, kDropRefusedAfterBusy);
+    }
     bool note_park_refusal(int b, double since, ParkRefusal kind, Clock::time_point now = Clock::now()) {
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         ParkRefusal& prev = b >= 0 ? bs[(size_t) b].park_refusal : solo_park_refusal;
         Clock::time_point& at = b >= 0 ? bs[(size_t) b].park_refused_wall : solo_park_refused_wall;
-        const bool log = noted != since || prev != kind;
+        double& at_busy = b >= 0 ? bs[(size_t) b].park_refused_busy : solo_park_refused_busy;
+        const bool same_spell = noted == since;
+        const bool log = !same_spell || prev != kind;
         noted = since;
+        if (kind == ParkRefusal::Permanent) {
+            if (!same_spell || prev != ParkRefusal::Permanent) at_busy = busy_now();
+        } else {
+            at_busy = -1.0;
+        }
         prev = kind;
         at = kind == ParkRefusal::HostRam ? now : Clock::time_point{};
         return log;
@@ -203,10 +220,12 @@ public:
             bs[(size_t) b].park_noted = -1;
             bs[(size_t) b].park_refusal = ParkRefusal::None;
             bs[(size_t) b].park_refused_wall = {};
+            bs[(size_t) b].park_refused_busy = -1.0;
         } else {
             solo_park_noted = -1;
             solo_park_refusal = ParkRefusal::None;
             solo_park_refused_wall = {};
+            solo_park_refused_busy = -1.0;
         }
     }
     uint64_t idle_kv_bytes(int slot) const;
@@ -446,6 +465,7 @@ private:
     void prompt_sfx_begin() override;
     void prompt_sfx_end() override;
     Flow prompt_end() override;
+    basalt::model::Result replay_lptune_at(int64_t pos) override { return rt_.session().replay_lptune(pos); }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;

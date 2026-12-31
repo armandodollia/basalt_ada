@@ -11,6 +11,9 @@ namespace basalt::models::mistral5 {
 inline constexpr int kPromptChunkFrom = 320;
 /// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
 inline constexpr int kPromptChunkFromPeer = 1024;
+/// The same where the experts are staged in slices: nearly all of them are off the card, and a sweep over them costs what windows take
+/// for about this many rows.
+inline constexpr int kPromptChunkFromSlices = 1024;
 inline constexpr int kPromptPeerMinGpuPercent = 75;
 inline constexpr int kPromptPeerMinHomesPercent = 25;
 
@@ -170,6 +173,13 @@ inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, b
     const uint64_t ext_b = (uint64_t) std::max<int64_t>(0, mapped_ext);
     const uint64_t base_b = (uint64_t) std::max<int64_t>(0, mapped_base);
     return {copies_only && partial_lend ? 0 : ext_b, copies_only && partial_lend ? base_b : 0};
+}
+
+/// staging_need for two blocks, taken the larger first, each from the loan while it fits there and else beside it.
+inline uint64_t blocks_need(uint64_t need, uint64_t avail, uint64_t loan, uint64_t floor, uint64_t a, uint64_t b) {
+    const uint64_t beside = avail > loan ? avail - loan : 0, out = beside + floor, large = std::max(a, b), small = std::min(a, b);
+    const uint64_t in_loan = out >= large + small ? 0 : out >= large ? small : out >= small ? large : large + small;
+    return std::max(need, beside + in_loan);
 }
 
 }  // namespace basalt::models::mistral5

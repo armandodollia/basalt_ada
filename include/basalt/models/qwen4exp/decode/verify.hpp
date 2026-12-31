@@ -159,9 +159,9 @@ public:
     /// head samples on (the last stage's); false with `err` when the memory cannot be had.
     bool reserve_wide_sampler(std::string& err);
     /// A wide list or a logit bias needs every logit: a two-stage head (exact only near the top,
-    /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's T columns, the
+    /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's columns, the
     /// plain kernel's bits.  Other heads, or a window whose head was exact: nothing.
-    bool exact_head_rows(int T, std::string& err);
+    bool exact_head_rows(std::string& err);
     /// Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t
     /// words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this
     /// draw when non-null), keeping penalties, filters and position draw. `pos0` is the window's first position; a
@@ -599,6 +599,7 @@ private:
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
     bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
     bool refresh_ar(std::string& err);
+    bool alone() const;   // every layer on this card, no other card with a part of them
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
     uint32_t* skip_ = nullptr;   // per group, the ring whose plan the device built (0: the host's)
@@ -734,6 +735,7 @@ private:
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
+    bool resident_read_ahead_on() const;   // a window reads the next half layer into L2 beside the one that runs
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags

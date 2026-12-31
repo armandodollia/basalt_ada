@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <new>
 #include <numeric>
 #include <type_traits>
 
@@ -36,7 +37,8 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
-bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const {
+bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream, float* to) const {
+    if (!to) to = hrows;
     const size_t count = tokens.size();
     if (count == 0) return true;
     if (count > (size_t) share_rows) return false;
@@ -44,7 +46,7 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     std::vector<const void*> src(count);
     std::vector<size_t> bytes(count, n * sizeof(float));
     for (size_t i = 0; i < count; ++i) {
-        dst[i] = hrows + i * n;
+        dst[i] = to + i * n;
         src[i] = x + (size_t) tokens[i] * n;
     }
     cudaMemcpyAttributes attr{};
@@ -62,7 +64,8 @@ PromptHost::~PromptHost() {
         if (p) cudaFreeHost(p);
     for (uint8_t* p : stage)
         if (p) cudaFreeHost(p);
-    platform::free_aligned(act);
+    if (act_pinned) cudaFreeHost(act);
+    else platform::free_aligned(act);
 }
 
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
@@ -93,11 +96,16 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     bool ok = pin(ring, (size_t) pieces * slot, kPortable);
     for (int i = 0; ok && i < (all_stq ? prefillp::kStqStages : 2); ++i) ok = pin(stage[i], stage_cap * slot, kPortable);
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
-    auto cpu_buffers = [&](int rows) {
+    // The CPU of an STQ pack takes the FP32 rows as they are: `fp32` page-locks act, for copies straight into it.
+    auto cpu_buffers = [&](int rows, bool fp32 = false) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
-            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            const size_t stride = fp32 ? n * sizeof(float) : (size_t) kernels::cpu::kNativeActBytes;
+            if (fp32) (void) pin(act, stride * (size_t) rows, kPortable);
+            else act = (uint8_t*) platform::alloc_aligned(stride * (size_t) rows, 64);
             if (act) {
                 share_rows = rows;
+                act_stride = stride;
+                act_pinned = fp32;
                 return true;
             }
             cudaFreeHost(hrows);
@@ -107,14 +115,15 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         cudaGetLastError();
         return false;
     };
-    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+    const bool stq_cpu = all_stq && m.cards() == 1 && m.tiers().gpus.cards.size() <= 1 && !core::any_integrated_device();
+    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) || (stq_cpu && cpu_buffers(prefillp::kShareRows, true)) ||
                  cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + (act_pinned ? 0 : act_stride * (size_t) share_rows);
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);
@@ -131,8 +140,12 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             return false;
         }
         bytes_ += rows_bytes;
-        engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
+        engram_row_ = cols * en.row_bytes;
+        engram_layers_ = en.layers.size();
+        engram_layer = (size_t) prefillp::kMaxChunk * engram_row_;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
+        // counted now, though reserve_engram allocates it later: the tier sizes from bytes() once, at open
+        bytes_ += 2 * (size_t) prefillp::kRideRows * engram_row_ * en.layers.size();
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
@@ -156,6 +169,20 @@ bool PromptHost::set_ring(int pieces, std::string& err) {
     ring_pieces = pieces;
     pinned_ += (uint64_t) pieces * slot;
     bytes_ += (uint64_t) pieces * slot;
+    return true;
+}
+
+bool PromptHost::reserve_engram(int rows) {
+    const size_t layer = (size_t) rows * engram_row_;
+    if (layer <= engram_layer) return true;
+    try {
+        // one at a time, so that one old buffer at most stands beside its successor; a failure between the two leaves
+        // the old stride, which the grown buffer holds too
+        for (std::vector<uint8_t>& r : engram_raw) std::vector<uint8_t>(layer * engram_layers_).swap(r);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    engram_layer = layer;
     return true;
 }
 

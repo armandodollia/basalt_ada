@@ -118,6 +118,11 @@ Flow Request::read_prompt() {
     }
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
+    // a continued reply starts from prefill state, which carries no edit, so it gets the LPTune edit at the reply boundary,
+    // once the prompt rows up to it are read. No checkpoint past the boundary is mounted (restore), and the read makes no
+    // stop there to take one: a later prompt would start from the edited state.
+    int64_t lptune_at = runtime_.o.lptune && req_reply > 0 && req_reply < n ? req_reply : -1;
+    lptune_stop_at = lptune_at;
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
     for (int64_t& cut : shared_at) {
         for (const auto& image : runtime_.req_imgs) {
@@ -143,6 +148,10 @@ Flow Request::read_prompt() {
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
+    if (lptune_at >= 0) {
+        stops.erase(std::remove_if(stops.begin(), stops.end(), [&](int64_t s) { return s > lptune_at && s < n - 1; }), stops.end());
+        stops.push_back(lptune_at);
+    }
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
     // Going on with a read given up part-way: no stop before the one it was read toward (another prompt's cut may be new).
@@ -181,6 +190,14 @@ Flow Request::read_prompt() {
             explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
             ~SfxSyncGuard() { self.prompt_sfx_end(); }
         } sfx_guard{*this};
+        const auto edit_reply = [&] {
+            if (lptune_at < 0 || at < lptune_at) return true;
+            const basalt::model::Result rr = replay_lptune_at(lptune_at);
+            lptune_at = lptune_stop_at = -1;
+            if (!rr.ok()) emit_engine_exit(rr.message);
+            return rr.ok();
+        };
+        if (!edit_reply()) return Flow::error;   // the read starts at the boundary: no stop below reaches it
         for (const int64_t to : stops) {
             if (to <= at) continue;
             if (!stride_checkpoint(at)) {
@@ -191,6 +208,7 @@ Flow Request::read_prompt() {
             const auto start = time_media ? Clock::now() : Clock::time_point{};
             const int64_t begin = at;
             const Flow flow = read_to(to);
+            if (!edit_reply()) return Flow::error;
             if (time_media && flow == Flow::proceed && at > begin) {
                 const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
                 const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);

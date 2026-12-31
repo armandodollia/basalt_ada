@@ -153,6 +153,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.n_tokens = T;
     d.pos = p;
     d.output_remaining = max_new - produced_n;
+    d.first_continuation = !first_window && produced_n == 1 && reply_drawn() == 0 && ppl == nullptr;
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
@@ -318,9 +319,13 @@ Flow SessionRequest::restore_image() {
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
-    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
-    for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    // The parked branch can extend past the admitted prompt. Only restore_cells backs the slot that far.
+    const size_t fixed = rt_.session().fixed_running_bytes();
+    const auto fits = [&](const ConvCheckpoint& c) {
+        return fixed ? c.state_a.size() == fixed : rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    };
+    bool sized = fits(incoming->live);
+    for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && fits(c);
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);

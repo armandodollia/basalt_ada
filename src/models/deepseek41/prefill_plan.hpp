@@ -21,6 +21,7 @@ constexpr int engram_stripe(int cap) {
 constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
 
 constexpr int kMaxChunk = 16384;
+constexpr int kRideRows = 4096;   // the longest rest a long read's full chunks take with them (ride_chunk)
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
@@ -170,6 +171,19 @@ struct EarlyExperts {
     }
 };
 
+// The batched attention's dense products: sub-chunks of kAttnSub tokens; with MXFP8 weights, wkv and wq_a run over
+// kAttnWideIn tokens at once and wo_b over kAttnWideOut.
+constexpr int kAttnSub = 1024, kAttnWideIn = 4 * kAttnSub, kAttnWideOut = 2 * kAttnSub;
+
+/// The tokens those products cover in a workspace of `cap` tokens.
+struct AttnPieces {
+    int in = kAttnSub, out = kAttnSub;
+};
+inline AttnPieces attn_pieces(bool wide_in, bool wide_out, int cap) {
+    const int most = std::max(cap, kAttnSub);
+    return {wide_in ? std::min(kAttnWideIn, most) : kAttnSub, wide_out ? std::min(kAttnWideOut, most) : kAttnSub};
+}
+
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;
@@ -177,6 +191,7 @@ struct Dims {
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
+    uint64_t attn_in_bytes = 0, attn_out_bytes = 0;   // ... more per token of a wide piece (0: no MXFP8 weights)
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
 };
@@ -193,6 +208,13 @@ inline uint64_t per_token_bytes(const Dims& d) {
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
+/// The chunk that reads `tokens` in as many chunks as it has full ones of kMaxChunk, the rest spread over them; 0 when
+/// there is no full chunk, no rest, or the rest is over kRideRows (then the usual plan stands).
+inline int ride_chunk(int tokens) {
+    const int k = tokens / kMaxChunk, r = tokens % kMaxChunk;
+    return k >= 1 && r > 0 && r <= kRideRows ? kMaxChunk + (r + k - 1) / k : 0;
+}
+
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
@@ -200,7 +222,9 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // at expert boundaries rather than halving the entire prompt chunk.
     if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
-    return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+    // a chunk over kMaxChunk (ride_chunk) raises the cap with it: one expert may take every token
+    const int64_t most = chunk > kStageRows ? chunk : kStageRows;
+    return rows < least ? least : rows > most ? most : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
@@ -210,8 +234,11 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
     const uint64_t stages = d.native_experts ? 2ull : (uint64_t) kStqStages;
+    const AttnPieces a = attn_pieces(d.attn_in_bytes != 0, d.attn_out_bytes != 0, chunk);
+    const uint64_t wide = d.attn_in_bytes * (uint64_t) (a.in - kAttnSub) + d.attn_out_bytes * (uint64_t) (a.out - kAttnSub) +
+                          4 * (uint64_t) (std::max(a.in, a.out) - kAttnSub);   // the row map
     const int extra = engram_scratch_rows(chunk) - chunk;
-    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + stages * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes + wide +
            d.stq_dq_bytes;
 }
 
@@ -232,6 +259,18 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+/// The KV pool's budget on a card: `free_bytes` less `keep` and one prompt chunk's workspaces. The chunk is the grid's, or
+/// halved down to the least while the pool would hold less than `need` (one conversation of the whole context).
+inline uint64_t pool_budget(const Dims& d, uint64_t free_bytes, uint64_t keep, uint64_t need) {
+    uint64_t budget = 0;
+    for (int c = kGridChunk; c >= kMinChunk; c /= 2) {
+        const uint64_t taken = keep + chunk_bytes(d, c, c) + kMargin;
+        budget = free_bytes > taken ? free_bytes - taken : 0;
+        if (budget >= need) break;
+    }
+    return budget;
 }
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
@@ -282,6 +321,24 @@ struct StqPeerItem {
     uint64_t bytes = 0;
     bool from_ram = true;  ///< false when offloading a main-VRAM expert to an idle split partner
 };
+
+/// How many of a short STQ read's experts the CPU takes, fewest rows first (`rows`: their row counts, ascending), out of
+/// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
+/// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
+/// while one expert is staged and computed on the card.
+constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.06;
+inline size_t stq_cpu_take(const std::vector<int>& rows, int off_card, int workers, int job_rows, int max_rows) {
+    double work = 0;
+    int total = 0;
+    size_t n = 0;
+    for (; n < rows.size(); ++n) {
+        const int r = rows[n];
+        work += (r + job_rows - 1) / job_rows + kStqRowWork * r;
+        total += r;
+        if (total > max_rows || work > kStqStagedWork * workers * (off_card - (int) n - 1)) break;
+    }
+    return n;
+}
 
 struct StqPeerSplit {
     bool peer_f16_ok = false;      ///< true when peer receives zero fused (<= fused_rows) experts and can copy FP16 x

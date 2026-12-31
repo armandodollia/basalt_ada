@@ -392,6 +392,10 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.lptune) {
+        lreq.lptune_strength = o.lptune_strength;
+        lreq.lptune_file = o.lptune_file;
+    }
     if (o.serve && !o.expert_profile_save.empty()) {
         if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
         lreq.expert_profile_save = o.expert_profile_save;
@@ -420,6 +424,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
+    lreq.draft_follow = !o.reproducible;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.reproducible = o.reproducible;
     lreq.kv_host_vmm = o.kv_host_vmm;

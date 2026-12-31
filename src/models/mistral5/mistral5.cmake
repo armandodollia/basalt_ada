@@ -12,7 +12,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/model_tp2.cpp
   src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_iq.cpp src/models/mistral5/prompt_file_ring.cpp
   src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
-  src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
+  src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_slices.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp
@@ -68,6 +68,9 @@ if(BUILD_TESTING)
   add_executable(mistral5_pass_plan_test src/models/mistral5/pass_plan_test.cpp)
   target_include_directories(mistral5_pass_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_pass_plan_test COMMAND mistral5_pass_plan_test)
+  add_executable(mistral5_prompt_experts_parity src/models/mistral5/prompt_experts_parity.cpp)
+  target_link_libraries(mistral5_prompt_experts_parity PRIVATE model_mistral5)
+  basalt_gpu_test(NAME mistral5_prompt_experts_parity COMMAND mistral5_prompt_experts_parity)
   add_executable(mistral5_gdp_tc_plan_test src/models/mistral5/gdp_tc_plan_test.cpp)
   target_include_directories(mistral5_gdp_tc_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mistral5_gdp_tc_plan_test PRIVATE warnings)

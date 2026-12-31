@@ -9,6 +9,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
@@ -368,6 +369,25 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         sp.max_blob_bytes = max_stq_blob;
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
     }
+    // Leave peer headroom for WDDM shared host VMM when default peer reserves would cap the RAM expert tier.
+    if (cards() == 1 && gpus_.cards.size() == 2 && !tiers_.peer_reserve_given && tiers_.peer_reserves_mib.empty() &&
+        tiers_.peer_reserve_mib == model::flag_default::peer_reserve_mib && !tiers_.resident_budget &&
+        diag_tier_ram_ < 0) {
+        uint64_t unit = 0, bytes = 0;
+        for (int l = lo; l < lo + n; ++l) {
+            const ExpertLayer& e = pack_.experts[(size_t) l];
+            unit += e.blob_bytes;
+            bytes += e.total_bytes(g.n_expert);
+        }
+        bytes += unit;   // one swap spare per layer
+        const uint64_t base_reserve = ((uint64_t) tiers_.peer_reserve_mib << 20) + s.peer_prefill_reserve_bytes;
+        const uint64_t extra = core::host_vmm_peer_reserve(gpus_.cards[1].device, base_reserve, bytes, unit);
+        if (extra) {
+            s.peer_prefill_reserve_bytes += extra;
+            basalt::log::info(s.area.c_str(), "peer headroom for host VMM: %.1f MiB extra",
+                              (double) extra / (1024.0 * 1024.0));
+        }
+    }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's
@@ -422,6 +442,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
+    attn_batch_wide_bytes(pack_, d.attn_in_bytes, d.attn_out_bytes);
     return d;
 }
 
@@ -858,7 +879,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
+    // the KV pool: what the weights and the session leave each card above the reserve and one chunk's prompt
     // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
     // way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
@@ -872,9 +893,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+        kv_pool_[(size_t) c].pool.set_budget(prefillp::pool_budget(prompt_dims(), free_b, (uint64_t) tiers_.vram_reserve_mib << 20,
+                                                                   kv_floor_shape(c).plan.conv(context())));
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)

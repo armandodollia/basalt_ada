@@ -9,6 +9,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/platform/vram_backing.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -381,9 +382,9 @@ int Engine::init_verify() {
     // pointers into stage_evicted, so it is sized here before the lambdas can call it
     stage_evicted.assign(stages.size(), {});
     for (int st = 1; st < n_stages; ++st) {
-        const int side = st;
+        const int side = split_same ? 0 : st;   // (one card: both stages in its cache)
         stage_ver(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
-        stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
+        if (pipe_batch_on) stage_verb(st).graph_room = [this, side](uint64_t bytes, std::string& e) { return graph_room_side(kv_side(side), bytes, e); };
     }
     // the pool the verify windows call: with a layer split, the wrapper that routes each layer to its stage
     win_pool_fn = n_stages > 1 ? &drive_pool_split : &drive_pool_multi;
@@ -419,6 +420,18 @@ int Engine::capture_windows() {
             basalt::log::error("basalt serve", "capturing the dmtp draft graphs failed: %s", err.c_str());
             return 1;
         }
+    }
+    if (o.release_vram_commit && basalt::platform::vram_backing_supported()) {
+        std::string why;
+        if (!basalt::platform::restore_vram_backing_on_suspend(why))
+            basalt::log::warn("basalt", "%s; a sleep may lose the VRAM", why.c_str());
+        const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) vram_sweep_used = total_b - free_b;
+        else (void) cudaGetLastError();
+        basalt::log::info("basalt serve", "VRAM commit: %.2f GiB of VRAM backing given back to the commit (%llu regions; "
+                          "%.2f GiB kept)", (double) sweep.released_bytes / 1073741824.0,
+                          (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds

@@ -68,8 +68,8 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/verify.cpp
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
+  src/models/qwen4exp/cli/loop_adapter.cpp
   src/models/qwen4exp/cli/options.cpp
-  src/models/qwen4exp/cli/refusal.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 if(BUILD_TESTING AND BASALT_MTP_SLOT_CHECKS)
@@ -499,6 +499,12 @@ if(BUILD_TESTING)
   add_executable(inkling2_window_plan_test src/models/inkling2/kernels/window_plan_test.cpp)
   target_include_directories(inkling2_window_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_window_plan_test COMMAND inkling2_window_plan_test)
+  # the prompt path's chunk carve at the model's geometry: the FP4 planes fit xq and xq stays clear of the normed rows
+  # at both chunk sizes; host-side arithmetic, no GPU needed
+  add_executable(inkling2_prompt_layout_test tests/models/inkling2/prompt_layout_test.cpp)
+  target_include_directories(inkling2_prompt_layout_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(inkling2_prompt_layout_test PRIVATE model_inkling2 ${_gpu_runtime_target})
+  basalt_cpu_test(NAME inkling2_prompt_layout_test COMMAND inkling2_prompt_layout_test)
   add_executable(inkling2_slices_test src/models/inkling2/kernels/slices_test.cpp)
   target_include_directories(inkling2_slices_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME inkling2_slices_test COMMAND inkling2_slices_test)
@@ -556,6 +562,11 @@ if(BUILD_TESTING)
   target_link_libraries(qwen35_checkpoint_round_trip PRIVATE model_qwen35 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen35_checkpoint_round_trip COMMAND qwen35_checkpoint_round_trip)
   set_tests_properties(qwen35_checkpoint_round_trip PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # a run of one-row windows keeps the GDN state: its greedy tokens are one window's picks (a 27B pack; skipped without)
+  add_executable(qwen35_one_row_state_test tests/models/qwen35/one_row_state_test.cpp)
+  target_link_libraries(qwen35_one_row_state_test PRIVATE model_qwen35 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen35_one_row_state_test COMMAND qwen35_one_row_state_test)
+  set_tests_properties(qwen35_one_row_state_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # a second card's prompt split leaves the session as a read on one card does (27B pack and two GPUs; skipped without)
   add_executable(qwen35_prompt_split_test tests/models/qwen35/prompt_split_test.cpp)
   target_link_libraries(qwen35_prompt_split_test PRIVATE model_qwen35 engine_session ${_gpu_runtime_target})

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,11 +60,17 @@ struct ExpertBufs {
 /// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
 /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
 /// [n_latent] (or, with `rw`, weighted scatter-add directly into out [rows][n_latent]). The buffers hold max_pairs pairs
-/// (rows * n_used at least) and size the products' grids.
+/// (rows * n_used at least) and size the products' grids. [e0, e1) limits the call to those experts (e1 < 0: all). The call
+/// with e0 = 0 sorts the pairs; the calls for the later experts read that sort from the buffers, so they follow it with the
+/// same ids, rows and buffers. With `rebase` the caller has sorted, max_pairs is what the hidden rows hold, and they are
+/// counted from expert e0's first pair (the range's pairs must not be more).
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr);
+                     const float* rw = nullptr, int e0 = 0, int e1 = -1, bool rebase = false);
+
+/// A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
+inline uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
 class PromptPath {
 public:
@@ -88,14 +95,21 @@ public:
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
+    /// Slices plan their passes over `left` rows, the read's rows to go (these included).
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
     /// block, so every chunk of the pass reads each layer's staged experts and those off the card are copied in once a
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
-    int pass_cap() const { return (int) pass_streams_.size(); }
+    int pass_cap() const { return (int) chunks_.size(); }
+    /// The experts in slices: a pass of several chunks then runs each MoE block in two halves around experts_pass (every
+    /// chunk's choices and latents first), so that one copy of a slice serves every chunk.
+    bool sliced() const { return sliced_; }
+    /// The routed experts of MoE layer `l` for a sliced pass's `rows` rows, its chunks end to end (only the last one short),
+    /// from the latents and choices route() left for each.
+    void experts_pass(int l, int rows, cudaStream_t st);
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const { return kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
@@ -226,9 +240,13 @@ private:
     int64_t chosen_n_ = 0, chosen_copied_ = 0, chosen_file_ = 0;
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, cudaStream_t st, std::string& err);
+    bool issue(int u, int rows, cudaStream_t st, std::string& err);   // stage_units_[u]'s copies into its bank
+    void release_unit(int u, int rows, cudaStream_t st);
+    bool can_slice() const;
+    bool plan_slices(int64_t read, int& pass, std::string& err);   // rows_, slice_ and the pass's chunks for a sliced read
+    bool open_pass(int n);                                         // the other buffers of a sliced pass of n chunks
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
-    cudaError_t alloc_all();
+    cudaError_t alloc_all(int n);   // for passes of n sliced chunks (1: any other)
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -245,6 +263,7 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    int cap_ = kMaxChunk;               // the widest a fresh read tries: less after a sliced chunk's buffers did not allocate
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
@@ -257,7 +276,28 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;
+    int stage_n_ = 0;       // the experts a bank holds
+    // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
+    // slice_ experts off the card, one bank a slice. A layer's experts are then never all on the card, so the chunks of a pass
+    // cannot run them in turn: every chunk chooses its experts first, then each slice serves all their rows (experts_pass).
+    static constexpr int kSlice = 64, kMinSlice = 16;
+    static constexpr int kSlicedChunks = 48;   // the chunks of a sliced pass at most: they are narrow
+    int slice_ = kSlice;                       // halved where that saves a pass over the read, or for want of room
+    int planned_ = 0;                          // the rows the open sliced plan counted its passes over
+    int limit_ = kSlicedChunks;                // fewer chunks after a sliced pass's buffers did not allocate
+    ExpertBufs pass_eb_;                       // a sliced pass's sorted pairs, and its latents' MXFP8 planes
+    void* pass_xq_ = nullptr;
+    float* pass_out_ = nullptr;                // its experts' rows, chunk after chunk
+    int64_t hidden_ = 0;                       // the pairs its hidden rows hold at a time
+    std::vector<int32_t> bounds_h_;            // its sort's bounds, read back
+    uint64_t slices_bytes_ = 0;                // what it takes beside chunk 0's own buffers
+    bool sliced_ = false;
+    struct Unit {
+        int l, k0, k1;   // its layer and its experts [k0, k1) of ram_[l]
+        int e0, e1;      // the experts it multiplies (those on the card among them)
+    };
+    std::vector<Unit> stage_units_;       // in layer order; a whole layer each unless sliced_
+    std::vector<int> first_unit_;   // [n_moe + 1]
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
@@ -267,7 +307,7 @@ private:
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
     struct Staged {
-        int k;
+        int k;                    // its slot in its unit's bank
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
@@ -303,10 +343,17 @@ private:
     bool file_asked_ = false;                        // open_files() ran
     bool file_on_ = false;                           // the open staging has such experts and the ring to read them through
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
+    // In a sliced pass of several also what lives from a block's first half to its second: chunk s's part of one run of memory
+    // each for the latents [rows_][n_latent], choices and weights [rows_][n_used] and the experts' rows (else null: the work's own).
+    struct Chunk {
+        float* streams = nullptr;
+        int32_t* io = nullptr;
+        float *lat = nullptr, *rw = nullptr, *ex_rows = nullptr;
+        int32_t* ids = nullptr;
+    };
     static constexpr int kMaxPass = 64;
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
-    std::vector<float*> pass_streams_;
-    std::vector<int32_t*> pass_io_;
+    std::vector<Chunk> chunks_;
     float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;

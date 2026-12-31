@@ -14,6 +14,19 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void stq_cpu_share() {
+    const std::vector<int> ones(100, 1);
+    CHECK(stq_cpu_take({}, 0, 16, 8, 2048) == 0);
+    CHECK(stq_cpu_take({1}, 1, 32, 8, 2048) == 0);   // nothing left on the bus to hide the work behind
+    CHECK(stq_cpu_take(ones, 100, 0, 8, 2048) == 0);
+    CHECK(stq_cpu_take(std::vector<int>(100, 16), 100, 16, 8, 2048) < stq_cpu_take(std::vector<int>(100, 16), 100, 16, 16, 2048));
+    CHECK(stq_cpu_take({1}, 8, 16, 8, 2048) == 1);
+    const size_t few = stq_cpu_take(ones, 100, 4, 8, 2048), many = stq_cpu_take(ones, 100, 16, 8, 2048);
+    CHECK(few > 0 && few < many && many < 100);      // more workers take more, the card keeps some
+    CHECK(stq_cpu_take(std::vector<int>(100, 24), 100, 16, 8, 2048) < many);
+    CHECK(stq_cpu_take(ones, 100, 16, 8, 10) == 10);
+}
+
 static void early_experts() {
     using Plan = EarlyExperts;
     constexpr int n = Plan::kSlots;
@@ -95,6 +108,7 @@ static void early_experts() {
 
 int main() {
     early_experts();
+    stq_cpu_share();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
@@ -173,6 +187,10 @@ int main() {
     CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
     CHECK(engram_scratch_rows(kGridChunk) == 5120);
     CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    // a rest of at most kRideRows is spread over the full chunks; a longer one, or no full chunk, keeps the plan
+    CHECK(ride_chunk(16384 + 100) == 16484 && ride_chunk(16384 + kRideRows) == 16384 + kRideRows);
+    CHECK(ride_chunk(16384 + kRideRows + 1) == 0 && ride_chunk(16384) == 0 && ride_chunk(9000) == 0);
+    CHECK(ride_chunk(3 * 16384 + 100) == 16384 + 34);
     CHECK(engram_stripe(kMinChunk) == kMinChunk);
     CHECK(engram_stripe(kHomeChunk) == 1024);
     CHECK(engram_stripe(kMaxChunk) == 3072);
@@ -181,6 +199,7 @@ int main() {
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    CHECK(stage_rows(6, kMaxChunk + kRideRows, 384) == kMaxChunk + kRideRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     {
@@ -211,6 +230,16 @@ int main() {
     CHECK(f.chunk == 0 && f.error.find("not enough free device memory") != std::string::npos);
     f = plan_chunk(d, 0, 0, kLong);
     CHECK(f.chunk == 0 && !f.error.empty());
+    // the KV pool's budget: the grid's chunk where the context fits beside it, else the largest smaller chunk that lets it
+    {
+        const uint64_t ctx = 1 * GiB, at = [&](int c) { return chunk_bytes(d, c, c) + kMargin; }(kGridChunk);
+        CHECK(pool_budget(d, 2 * GiB + at + ctx, 2 * GiB, ctx) == ctx);
+        const uint64_t half = chunk_bytes(d, kGridChunk / 2, kGridChunk / 2) + kMargin;
+        CHECK(half < at && pool_budget(d, 2 * GiB + at + ctx - 1, 2 * GiB, ctx) == at + ctx - 1 - half);
+        const uint64_t least = chunk_bytes(d, kMinChunk, kMinChunk) + kMargin;
+        CHECK(pool_budget(d, least + 5, 0, ctx) == 5);   // nothing holds the context: what the least chunk leaves
+        CHECK(pool_budget(d, least, 0, ctx) == 0);
+    }
     // an explicit range
     f = plan_chunk(d, 24 * GiB, kMargin, kLong, 1024, 512);
     CHECK(f.chunk == 1024);
