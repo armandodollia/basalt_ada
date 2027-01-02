@@ -329,24 +329,37 @@ moe_merge_combine_kernel(const int32_t* __restrict__ ids, const float* __restric
 
     __shared__ float s_w[kK];
     __shared__ uint32_t s_off_mask;
+    __shared__ int s_aborted;
     if (threadIdx.x == 0) {
         uint32_t mask = 0;
+        int aborted = 0;
         for (int j = 0; j < kK; ++j) {
             const int e = ids[(size_t) r * kK + j];
             if (e >= 0 && !tab[e]) mask |= 1u << j;
             s_w[j] = weights[(size_t) r * kK + j];
         }
-        if (mask && !bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8)) mask = 0;
+        if (mask && !bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8)) {
+            mask = 0;
+            aborted = 1;
+        }
         s_off_mask = mask;
+        s_aborted = aborted;
     }
     __syncthreads();
+    const int t = threadIdx.x;
+    if (s_aborted) {
+        bk::pdl_launch_dependents();
+        float* o = out + (size_t) r * kWidth;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) o[t + c * kRingThreads] = 0.f;
+        return;
+    }
     const uint32_t off_mask = s_off_mask;
 
     float wj[kK];
 #pragma unroll
     for (int j = 0; j < kK; ++j) wj[j] = s_w[j];
 
-    const int t = threadIdx.x;
     float saved[3];
     float ss = 0.f;
 #pragma unroll
@@ -423,7 +436,7 @@ void moe_merge_combine(const int32_t* ids, const float* weights, int rows, const
     if (rows > kBatchCap) basalt::throw_runtime("mistral5 moe_merge_combine: rows");
     int warmers = 0;
     if (warm.count > 0) {
-        const int cap = sm_count > rows ? sm_count - rows : kWarmBlocks;
+        const int cap = sm_count > 0 ? sm_count - rows : kWarmBlocks;
         warmers = cap < kWarmBlocks ? cap : kWarmBlocks;
         if (warmers < 1) warmers = 1;
     }

@@ -175,9 +175,10 @@ inline bool test_moe_ring() {
         std::atomic_ref<uint32_t>(ch->bell.done).store(7, std::memory_order_release);
 
         double max_abs_fp64 = 0.0, max_rel_fp64 = 0.0;
+        bool sep_ok = true;
         std::vector<float> row0_single;
         for (int r : {1, 4, 8, 16}) {
-            for (int mode = 0; mode < 3; ++mode) {   // 0: all resident, 1: mixed (some rows all resident), 2: all off-card
+            for (int mode = 0; mode < 3; ++mode) {   // 0: all resident, 1: mixed (some rows all resident + dropped -1), 2: all off-card
                 std::vector<int32_t> rids((size_t) r * K, 0);
                 for (int i = 0; i < r * K; ++i) {
                     const int row = i / K, slot = i % K;
@@ -185,6 +186,7 @@ inline bool test_moe_ring() {
                     else if (mode == 2) rids[(size_t) i] = 1;
                     else rids[(size_t) i] = (row % 3 == 2) ? 0 : (((row + slot) & 1) ? 1 : 0);
                 }
+                if (mode == 1 && r >= 4) rids[(size_t) (r - 1) * K] = -1;   // exercise e >= 0 guard in warmer and compute blocks
                 auto* dr = dev(rids);
                 cudaMemcpy(d_card_work, d_card_src, (size_t) r * K * W * sizeof(float), cudaMemcpyDeviceToDevice);
                 moe_merge(dr, r, K, d_tab, cd->host_rows, d_card_work, W, &cd->bell, d_seq, nullptr);
@@ -194,10 +196,26 @@ inline bool test_moe_ring() {
                 cudaDeviceSynchronize();
                 const auto ref = host(d_ref, (size_t) r * W);
                 const auto got = host(d_got, (size_t) r * W);
-                ok &= std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+                const bool eq = std::memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0;
+                sep_ok &= eq;
+                ok &= eq;
                 if (mode == 1) {
                     if (r == 1) row0_single = got;
                     else ok &= std::memcmp(row0_single.data(), got.data(), (size_t) W * sizeof(float)) == 0;
+                    // Row-position invariance: shift non-zero rows (mixed off-card and all-resident) to position 0.
+                    if (r == 16) {
+                        auto* d_one = zeros<float>(W);
+                        for (int off : {5, 8}) {
+                            moe_merge_combine(dr + (size_t) off * K, d_w + (size_t) off * K, 1, d_tab,
+                                              cd->host_rows + (size_t) off * K * W,
+                                              d_card_src + (size_t) off * K * W, d_norm, eps, d_one, &cd->bell, d_seq,
+                                              nullptr, WarmRanges{}, 70);
+                            cudaDeviceSynchronize();
+                            const auto one = host(d_one, W);
+                            ok &= std::memcmp(one.data(), got.data() + (size_t) off * W, (size_t) W * sizeof(float)) == 0;
+                        }
+                        cudaFree(d_one);
+                    }
                 }
                 std::vector<double> fp64((size_t) r * W);
                 for (int row = 0; row < r; ++row) {
@@ -206,7 +224,7 @@ inline bool test_moe_ring() {
                         double s = 0.0;
                         for (int j = 0; j < K; ++j) {
                             const size_t idx = ((size_t) row * K + j) * W + col;
-                            const double ev = rids[(size_t) row * K + j] ? (double) h_host[idx] : (double) h_card[idx];
+                            const double ev = rids[(size_t) row * K + j] > 0 ? (double) h_host[idx] : (double) h_card[idx];
                             s += (double) h_w[(size_t) row * K + j] * ev;
                         }
                         fp64[(size_t) row * W + col] = s;
@@ -236,16 +254,20 @@ inline bool test_moe_ring() {
                 cudaFree(dr);
             }
         }
-        std::printf("parity moe_merge_combine vs FP64 ref: max_abs %.2e, max_rel %.2e (vs sep: bit-exact)\n",
-                    max_abs_fp64, max_rel_fp64);
+        std::printf("parity moe_merge_combine vs FP64 ref: max_abs %.2e, max_rel %.2e (vs sep: %s)\n",
+                    max_abs_fp64, max_rel_fp64, sep_ok ? "bit-exact" : "MISMATCH");
         ok &= max_rel_fp64 < 1e-4;
-        // Abort path: unanswered bell with null host_rows must not fault and must fall back to card_rows.
+        // Abort path: unanswered bell with null host_rows and null card_rows must not fault and must zero out.
         std::atomic_ref<uint32_t>(ch->bell.done).store(0, std::memory_order_release);
         std::atomic_ref<uint32_t>(ch->bell.abort).store(1, std::memory_order_release);
+        const std::vector<float> ones(4 * W, 1.0f);
+        cudaMemcpy(d_got, ones.data(), ones.size() * sizeof(float), cudaMemcpyHostToDevice);
         auto* d_all_off = dev(std::vector<int32_t>(4 * K, 1));
-        moe_merge_combine(d_all_off, d_w, 4, d_tab, nullptr, d_card_src, d_norm, eps, d_got, &cd->bell, d_seq, nullptr,
+        moe_merge_combine(d_all_off, d_w, 4, d_tab, nullptr, nullptr, d_norm, eps, d_got, &cd->bell, d_seq, nullptr,
                           wr, 70);
         ok &= cudaDeviceSynchronize() == cudaSuccess;
+        const auto aborted_out = host(d_got, 4 * W);
+        for (float v : aborted_out) ok &= (v == 0.f);
         cudaFree(d_all_off);
         cudaFree(d_warm2), cudaFree(d_warm1), cudaFree(d_warm0);
         cudaFree(d_seq), cudaFree(d_tab), cudaFree(d_got), cudaFree(d_ref);
