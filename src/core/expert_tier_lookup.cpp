@@ -571,16 +571,48 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         int32_t slot = -1;
+        const uint64_t align_mask = platform::DirectFile::alignment() - 1;
+        const uint64_t want_align = blob_off_at(layer, e) & align_mask;
+        const auto align_matches = [&](int32_t s) {
+            return (reinterpret_cast<uintptr_t>(place_ptr(layer, s)) & align_mask) == want_align;
+        };
         if (tiered_ram(layer)) {
             slot = class_place(e);
             if (slot < 0) continue;
         } else {
-            if ((size_t) layer < vacant_ram_.size()) slot = take_from_places(layer, vacant_ram_[(size_t) layer], 0, false);
+            if ((size_t) layer < vacant_ram_.size() && !vacant_ram_[(size_t) layer].empty()) {
+                auto& vac = vacant_ram_[(size_t) layer];
+                auto it = std::find_if(vac.rbegin(), vac.rend(), align_matches);
+                if (it != vac.rend()) {
+                    slot = *it;
+                    vac.erase(std::next(it).base());
+                } else {
+                    slot = take_from_places(layer, vac, 0, false);
+                }
+            }
             if (slot < 0) slot = reclaim_card_copy(layer, 0, ids, k);
             if (slot < 0) {
-                const int v = looks
-                    ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                    : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+                // When blob sizes are not page-aligned, prefer a victim whose place shares the blob's
+                // page offset so middle O_DIRECT pieces land in place without staging copies.
+                int v = -1;
+                if (!has_place_off(layer) && (s_.layers[(size_t) layer].blob_bytes & align_mask) != 0) {
+                    const auto busy_free = [&](int cand) {
+                        for (int b = 0; b < k; ++b)
+                            if (ids[b] == cand) return false;
+                        return true;
+                    };
+                    const auto aligned_evictable = [&](int cand) {
+                        return busy_free(cand) && align_matches(ram_idx_[base + cand]);
+                    };
+                    v = core::policy::pick_fitting_victim_by_use(
+                        &ram_idx_[base], &used[base], looks, n_expert_, tick_, recent_span, 0,
+                        [](int32_t) { return uint64_t{0}; }, aligned_evictable);
+                }
+                if (v < 0) {
+                    v = looks
+                        ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                        : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+                }
                 if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
                 slot = std::exchange(ram_idx_[base + v], -1);
             }

@@ -6,6 +6,7 @@
 
 #include "basalt/core/loader.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_table.hpp"
@@ -16,6 +17,10 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+
+#define GGML_COMMON_DECL_CPP
+#include "basalt/ggml/ggml_common.h"   // block_iq2_s: the format the iq2_s conversion is checked against
+extern "C" void dequantize_row_iq2_s(const block_iq2_s* x, float* y, int64_t k);
 
 #include <cuda_runtime.h>
 
@@ -798,6 +803,57 @@ void page_cache_policy() {
 
 using namespace loader_test;
 
+// The dequantizing conversions: a file of random block bytes at an even offset, through the plan, lands as the
+// dequantized f32 values block for block, and nothing past them is touched. q8_0 is checked against the artifact
+// reader's transcription of the format; iq2_s against ggml's own function called block for block, which is what the
+// conversion adds: the wiring and the block geometry, not the format.
+void dequant_blocks(Conv conv) {
+    const bool q8 = conv == Conv::Q8_0ToF32;
+    const char* tag = q8 ? "q8_0" : "iq2_s";
+    const uint64_t bb = q8 ? sizeof(block_q8_0) : sizeof(block_iq2_s);   // bytes a block
+    const int per = q8 ? QK8_0 : QK_K;                                   // values a block
+    check(conv_unit(conv) == bb, "a dequant conversion's unit is its block");
+    const uint64_t blocks = (5ull << 20) / bb + 3;   // more than one read piece (a block boundary each) and a tail
+    const uint64_t off = 4098;
+    std::vector<uint8_t> raw(blocks * bb);
+    std::mt19937 rng(q8 ? 17 : 19);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& b : raw) b = (uint8_t) byte(rng);
+    const std::string path = (std::filesystem::current_path() / (std::string("loader_dequant_") + tag + "_test.bin")).string();
+    {
+        std::vector<uint8_t> pad(off, 0x5a);
+        std::FILE* fp = basalt::platform::open_file_utf8(path, "wb");
+        check(fp != nullptr, "open dequant test file");
+        if (fp == nullptr) return;
+        check(std::fwrite(pad.data(), 1, pad.size(), fp) == pad.size() &&
+                  std::fwrite(raw.data(), 1, raw.size(), fp) == raw.size(),
+              "write dequant test file");
+        std::fclose(fp);
+    }
+    std::vector<float> want(blocks * per);
+    for (uint64_t b = 0; b < blocks; ++b) {
+        if (q8) basalt::dequantize_q8_0(raw.data() + b * bb, want.data() + b * per);
+        else dequantize_row_iq2_s(reinterpret_cast<const block_iq2_s*>(raw.data() + b * bb), want.data() + b * per, per);
+    }
+    check(conv_out_bytes(conv, raw.size()) == want.size() * sizeof(float), "dequant output bytes");
+    std::vector<uint8_t> out(want.size() * sizeof(float) + 8, 0xEE);
+    LoadPlan plan;
+    LoadItem it;
+    it.file = plan.file(path);
+    it.off = off;
+    it.bytes = raw.size();
+    it.host = out.data();
+    it.conv = conv;
+    plan.add(it);
+    Loader loader;
+    std::string err;
+    check(loader.run(plan, err), "dequant run");
+    bool ok = std::memcmp(out.data(), want.data(), want.size() * sizeof(float)) == 0;
+    for (uint64_t i = want.size() * sizeof(float); i < out.size(); ++i) ok = ok && out[i] == 0xEE;
+    check(ok, "dequantized f32 lands block for block, nothing past it");
+    std::filesystem::remove(path);
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // FAIL lines survive a crash with stdout on a pipe
     TestFile f((size_t) 40 << 20 | 777);
@@ -812,6 +868,8 @@ int main() {
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
+    dequant_blocks(Conv::Q8_0ToF32);
+    dequant_blocks(Conv::Iq2SToF32);
     errors(f);
     host_aligned(f);
     adjacent_device_allocations();

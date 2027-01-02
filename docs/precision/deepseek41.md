@@ -46,6 +46,9 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
   An all-STQ pack's short prompt chunks compute experts with few rows on the CPU, so there the worker count can change a token too.
+  A long chunk's experts copied ahead of a layer follow the chunk before, and one copied ahead is computed on the card where the
+  CPU would have taken it. No clock enters: the split is the same for the same prompt in the same chunks with the same experts
+  on the card, the same room for the buffer and the workspace kept open between the chunks.
   On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
   With automatic placement on Flash 1017 UD-IQ1_M, this changed mean KLD against BF16 from 0.279737 to 0.280268
   (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
@@ -102,11 +105,15 @@ cached per model instance, format and active worker count. Recalibration can cha
 ### Prompt skip
 
 Past layer 20, a row reads only its own 127-position window and layer 20's compressed rows. A row more than 2,668 positions from the
-read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-prompt-skip` runs every row.
+read's end (20 × 127 + 128) therefore stops at layer 20's compressor. Each layer after it looks back one window less than the one before and starts
+127 rows later: the last one takes a read's last 255 rows. `--no-prompt-skip` runs every row.
 
-- The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
-- In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
-  chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
+- The math is the same. With one common start for the layers after 20, an 8K read matched a full read bit for bit in the layer outputs, the
+  last prompt token and 60 generated tokens.
+- In a real read the rounding moves. Scored logits against a full read, 12 prompts of 16.5K to 20K tokens with 128 scored tokens each
+  (STQ 1.75, 24 GB card, automatic placement): mean KL 0.0038 with the skip on, where a second full read gives 0.0034; the same top
+  token in 97.4 to 97.8% of positions in every arm. With one common start, the last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at
+  8K, 32K and 64K. Another chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
   that gave way sooner can go on only to that end or a later one.
 

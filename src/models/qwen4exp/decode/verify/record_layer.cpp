@@ -377,7 +377,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     // beside MoE(L-2) using layer L's frozen hc_attn + indexer.q_proj + INT8 Tensor Core scan over flushed blocks,
     // joining before GDN(L-1) so NVMe reads overlap across the full GDN(L-1) + MoE(L-1) + QSA(L) prelude window.
     // Layer L still performs exact FP32 selection and CLOCK resolution, so outputs stay bit-for-bit identical.
-    if (!v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr && n >= 2 && n <= kKvDiskPfMaxRows &&
+    if (!loop_adapter().loaded() && !v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr && n >= 2 && n <= kKvDiskPfMaxRows &&
         s.idx_dim == 128 && s.idx_n_head == 4 && v_.qs_[2] != nullptr && v_.head_mixed_ != nullptr &&
         v_.scores_ != nullptr && !is_qsa_layer(g, l) && l + 2 < v_.le_ && is_qsa_layer(g, l + 2) && !steered(l) &&
         !steered(l + 1)) {

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 from serve.config import build_parser, model_settings  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.handler import serve  # noqa: E402
+from serve.handler import CONTROL_PATHS, _serves, serve  # noqa: E402
 from serve.server import check_web_listener  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -25,7 +25,8 @@ TEMPLATE = ROOT / "serve" / "chat_template.jinja"
 def _request(port: int, path: str, method: str = "GET"):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, path)
+        conn.request(method, path, body=b"{}" if method == "POST" else None,
+                     headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         body = resp.read()
         return resp.status, body
@@ -67,7 +68,7 @@ class NoUiTests(unittest.TestCase):
         try:
             self.assertIsNone(getattr(httpd, "web", None))
             self.assertIsNone(getattr(httpd, "ui_state", None))
-            for path in ("/", "/web/index.html", "/api/monitor", "/status"):
+            for path in ("/", "/web/index.html", "/fonts/test", "/api/monitor", "/api/config", "/status"):
                 with self.subTest(web_path=path):
                     status, _ = _request(port, path)
                     self.assertEqual(status, 404)
@@ -75,6 +76,24 @@ class NoUiTests(unittest.TestCase):
                 with self.subTest(api_path=path):
                     status, _ = _request(port, path)
                     self.assertEqual(status, 200)
+            for path in ("/models/unload", "/v1/unload", "/pause"):
+                with self.subTest(control=path):
+                    status, body = _request(port, path, "POST")
+                    self.assertEqual(status, 200, body)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_split_api_keeps_controls_on_web_port(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(TEMPLATE))
+        httpd = serve(svc, host="127.0.0.1", port=0, web_host="127.0.0.1", web_port=0)
+        try:
+            for path in CONTROL_PATHS:
+                with self.subTest(control=path):
+                    self.assertTrue(_serves(path, "no_ui"))
+                    self.assertTrue(_serves(path, "web"))
+                    self.assertEqual(_request(httpd.server_address[1], path, "POST")[0], 404)
         finally:
             httpd.shutdown()
             httpd.server_close()

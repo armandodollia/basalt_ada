@@ -41,7 +41,7 @@ bool Verifier::WindowRecorder::run() {
                    !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
     const auto& la = loop_adapter();
     const bool looped = la.loaded();
-    cur_pending = step_lo > 0 && !steered(step_lo - 1);
+    cur_pending = step_lo > 0 && !steered(step_phys(step_lo - 1));
     for (int64_t step = step_lo; step < step_hi; ++step) {
         if (looped) {
             const auto& st = la.step(step);

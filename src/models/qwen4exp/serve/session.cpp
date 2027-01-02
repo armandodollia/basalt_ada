@@ -146,8 +146,8 @@ int Session::solo_series_rows(const SeriesHistory& h) const {
 }
 
 int Session::window_limit(int64_t) const {
-    // The first window may fall back to a segment if the slot cannot bind its solo graphs.
-    // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (const int rows = e_.lone_rows(); rows < e_.ver.solo_max_t()) return rows;
+    // Only a bound slot that runs alone can use the extra rows; a first window that cannot bind falls back to a segment.
     if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
     return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ && e_.adapter_of(b_) < 0 ? 0 : basalt::kernels::kSegMaxT;
 }
@@ -156,7 +156,7 @@ int Session::window_limit(int64_t) const {
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
     return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
-               ? std::min(e_.S, basalt::kernels::kSegMaxT)
+               ? std::min({e_.S, e_.lone_rows(), basalt::kernels::kSegMaxT})
                : 1;
 }
 bool Session::fold_read_tail(const int32_t* tokens, int rows) {

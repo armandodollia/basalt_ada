@@ -273,10 +273,11 @@ void test_flags() {
     const auto original = core::fixture::write_model(dir.path / "hy4.basalt",
         {{"meta", R"({"dfly2":{"layers":5}})"}, {"dfly", "weights"}});
     const auto target = core::fixture::write_model(dir.path / "target.basalt", {{"meta", "{}"}});
-    const auto window = [](const std::string& path, int lookup, int spec = -1) {
+    const auto window = [](const std::string& path, int lookup, int spec = -1, int ngram = 0) {
         program::CommonOptions o;
         o.model = path;
         o.suffix_draft = lookup;
+        o.ngram_draft = ngram;
         if (spec >= 0) { o.spec_given = true; o.spec = spec; }
         dfly_finish_flags(o);
         return o.spec;
@@ -288,6 +289,9 @@ void test_flags() {
     CHECK(window(original, 1) == 8);
     CHECK(window(current, 0, 4) == 4);
     CHECK(window(current, 0, 0) == 0);
+    // the n-gram pool opens a lookup window too: no --suffix-draft needed, and a given --spec stays with no drafter
+    CHECK(window(target, 0, -1, 24) == kDflyMaxWindow);
+    CHECK(window(target, 0, 4, 24) == 4);
 
     // no pack: with --suffix-draft 0 a given --spec without an oracle is dropped, none stays 0; with prompt lookup on it opens at kDflyMaxWindow
     program::CommonOptions p;
@@ -310,6 +314,13 @@ void test_flags() {
     r.spec_oracle = "t.txt";
     dfly_finish_flags(r);
     CHECK(r.spec == 6);
+    program::CommonOptions n;
+    n.spec = 6;
+    n.spec_given = true;
+    n.suffix_draft = 0;
+    n.ngram_draft = 24;
+    dfly_finish_flags(n);
+    CHECK(n.spec == 6);
 }
 
 // ---- exact verification --------------------------------------------------------------------------------------------------

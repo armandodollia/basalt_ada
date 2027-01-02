@@ -18,9 +18,12 @@ void SessionRequest::decode_state_begin() {
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
     sbuf_.assign((size_t) max_lookup_window(), 0);
+    nbuf_.assign((size_t) max_lookup_window(), 0);
+    ng_used_ = false;
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
+    if (rt_.ng && (!in_slot || solo_req)) rt_.ng->sync(ids32.data(), ids32.size());
 }
 
 void SessionRequest::decode_stats_begin() {
@@ -54,7 +57,8 @@ int64_t SessionRequest::most_rows() const {
 // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
-    if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
+    ng_used_ = false;
+    if (!rt_.lookup_on() || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room), widest = max_lookup_window();
     const int64_t available = std::min<int64_t>(room, max_new - produced_n);
@@ -63,7 +67,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     int copy_cap = 0, series_cap = 0;
     if ((!req_sp.greedy || constrained) && ppl == nullptr && widest > neural && available > neural) {
         int32_t next = 0;   // propose() names the match behind the tail, and answers the same when asked for more
-        if (rt_.sfx->propose(1, &next) > 0) copy_cap = wide_copy_.cap(max_window(), widest, rt_.sfx->last_match());
+        if (rt_.sfx && rt_.sfx->propose(1, &next) > 0) copy_cap = wide_copy_.cap(max_window(), widest, rt_.sfx->last_match());
         series_cap = wide_copy_.series_cap(max_window(), widest);
     }
     const auto rows = [&](int cap) {
@@ -74,7 +78,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
     const bool sampled_req = !greedy;
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
-    if (series_rows > neural) {
+    if (rt_.sfx && series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),
                                                   sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields,
@@ -85,18 +89,45 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             return;
         }
     }
-    const int k = rt_.sfx->propose(most - 1, sbuf_.data());
-    sfx_match = rt_.sfx->last_match();
-    const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
-    if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
-                      n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
     const bool sampled = sampled_copies();
-    const bool parts = !sampled_req && is_tree && !std::equal(sbuf_.begin(), sbuf_.begin() + std::min(k, n_draft_), drafts_.begin());
     const int neural_n = sampled_req ? std::min(n_draft_neural_, n_draft_) : n_draft_;
-    const basalt::spec::DraftPolicy::Pick pk = is_tree ? rt_.policy->choose(T, k, sfx_match, sampled, parts)
-                                                       : rt_.policy->choose_window(conf_.data(), neural_n, k, sfx_match, sampled, sampled_req);
-    if (pk.lookup) {
-        T = std::min(pk.t, most);
+    const auto pick = [&](int ck, int cmatch, const std::vector<int32_t>& cand) {
+        const bool parts = !sampled_req && is_tree && ck > 0 &&
+                           !std::equal(cand.begin(), cand.begin() + std::min(ck, n_draft_), drafts_.begin());
+        return is_tree ? rt_.policy->choose(T, ck, cmatch, sampled, parts)
+                       : rt_.policy->choose_window(conf_.data(), neural_n, ck, cmatch, sampled, sampled_req);
+    };
+    int win_t = 0;
+    if (rt_.sfx) {
+        const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+        sfx_match = rt_.sfx->last_match();
+        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+                                    (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+        if (k > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                         n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) {
+            const basalt::spec::DraftPolicy::Pick pk = pick(k, sfx_match, sbuf_);
+            if (pk.lookup) win_t = pk.t;
+        }
+    }
+    // the n-gram pool competes as a second lookup source: its proposal takes the window when the policy prefers it
+    if (rt_.ng) {
+        const int nk = rt_.ng->propose(most - 1, nbuf_.data());
+        const int nmatch = rt_.ng->last_match();
+        const bool ng_override = nmatch >= basalt::spec::SuffixDrafter::LONG_ORDER &&
+                                 (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+        if (nk > 0 && basalt::spec::SuffixDrafter::lookup_adopt_allowed(
+                          n_draft_, nbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, ng_override, sampled_req)) {
+            const basalt::spec::DraftPolicy::Pick pk = pick(nk, nmatch, nbuf_);
+            if (pk.lookup && pk.t > win_t) {
+                std::copy_n(nbuf_.data(), nk, sbuf_.data());
+                sfx_match = nmatch;
+                win_t = pk.t;
+                ng_used_ = true;
+            }
+        }
+    }
+    if (win_t > 0) {
+        T = std::min(win_t, most);
         from_sfx = true;
     }
 }
@@ -232,6 +263,7 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        if (from_sfx && ng_used_ && rt_.ng) rt_.ng->note_acceptance(T - 1, a);   // the drafts the window verified
     } else {
         if (T <= basalt::spec::DraftPolicy::kMaxT) rt_.policy->observe_cost(T, ms);   // a longer series says nothing about its cost
         if (!from_sfx && n_neural > 0 && (int) window_conf_.size() >= n_neural)
@@ -304,14 +336,20 @@ void SessionRequest::slot_init(BSlot& sl) {
     }
     // The slot's lookup history is the conversation followed by the first token.
     if (!rt_.lookup_on()) return;
-    if (!sl.sfx)
+    if (rt_.suffix_on() && !sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096,
                                                                rt_.lookup_fill_cap());
     sl.sbuf = std::move(sbuf_);
     sl.wide_copy = wide_copy_;
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
-    sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    if (sl.sfx) sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
+    if (rt_.ngram_on()) {
+        if (!sl.ng) sl.ng = std::make_unique<basalt::spec::NgramPool>(rt_.ngram_table, runtime_.o.ngram_draft);
+        sl.nbuf = std::move(nbuf_);
+        sl.ng->sync(runtime_.live.data(), runtime_.live.size());
+        sl.ng->append(x);
+    }
 }
 
 Flow SessionRequest::restore_image() {

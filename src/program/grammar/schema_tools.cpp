@@ -47,7 +47,7 @@ ToolForm g_tool_form;
 void set_tool_form(const ToolForm& form) { g_tool_form = form; }
 const ToolForm& tool_form() { return g_tool_form; }
 
-std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
+static std::string tool_call_gbnf_impl(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
     using namespace tool_params;
     const ToolForm& form = tool_form();
     if (form.call_open.empty()) {
@@ -424,13 +424,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         }
     }
     c.add_rule("root", root);
+    c.check_errors();
+    return c.format_grammar();
+}
+
+std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptions& opt, std::string& err) {
     try {
-        c.check_errors();
+        return tool_call_gbnf_impl(tools_json, opt, err);
     } catch (const std::exception& e) {
         err = std::string("tools: ") + e.what();
         return "";
     }
-    return c.format_grammar();
 }
 
 }  // namespace basalt::program::grammar

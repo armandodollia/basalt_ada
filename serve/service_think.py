@@ -33,26 +33,17 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     return pass_sampling, phase_thinking
 
 
-def periodic_loop(buf: list[int], limit: int, max_period: int = 32) -> int:
-    """The period p (2..max_period) of a block `buf` ends in repeating back to back over at least max(limit, 4*p)
-    tokens, else 0: a thinking loop on a phrase, which the one-token run check misses."""
-    if limit <= 0 or not buf:
-        return 0
-    n, last = len(buf), buf[-1]
-    for p in range(2, max_period + 1):
-        span = max(limit, 4 * p)
-        if n >= span and last == buf[n - 1 - p] and all(buf[n - 1 - i] == buf[n - 1 - p - i] for i in range(1, span - p)):
-            return p
-    return 0
+LOOP_PERIOD = 64    # the longest passage, in tokens, whose back-to-back repeats count as a loop
+LOOP_TIMES = 8      # a passage has to stand there this often as well: a long one needs more tokens than `thinking-loop-tokens`
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, a phrase repeated, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token or a few words repeated, or code blocks piling up."""
 
-    def __init__(self, loop_tokens: int = 0):
+    def __init__(self):
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
-        self.ids: list[int] = []                # the thinking's recent tokens, for the periodic loop check
-        self.keep = max(loop_tokens, 128) + 64
+        self.last: list = []                    # the thinking's last LOOP_PERIOD tokens
+        self.same = [0] * (LOOP_PERIOD + 1)     # [p]: how many tokens in a row equal the one p places before them
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
 
     def token(self, t, reasoning: bool) -> None:
@@ -60,15 +51,29 @@ class ThinkWatch:
         if reasoning:
             self.run_n = self.run_n + 1 if t == self.run_id else 1
             self.run_id = t
-            self.ids.append(t)
-            if len(self.ids) > self.keep:
-                del self.ids[:len(self.ids) - self.keep]
-        else:
+            last, same = self.last, self.same
+            for p, before in enumerate(reversed(last), 1):
+                same[p] = same[p] + 1 if before == t else 0
+            last.append(t)
+            if len(last) > LOOP_PERIOD:
+                del last[0]
+        elif self.run_n:
             self.run_n = 0
-            self.ids.clear()
+            self.last, self.same = [], [0] * (LOOP_PERIOD + 1)
 
-    def periodic(self, limit: int) -> int:
-        return periodic_loop(self.ids, limit)
+    def looping(self, limit: int) -> str:
+        """Why the thinking counts as a loop ("" when it does not, or with `limit` 0): one token `limit` times in a row, or
+        a passage of up to LOOP_PERIOD tokens, word for word and back to back, over `limit` tokens and LOOP_TIMES times."""
+        if not limit:
+            return ""
+        if self.run_n >= limit:
+            return f"repeated one token {self.run_n} times"
+        if max(self.same) >= limit // 2:        # no period is near its bar otherwise
+            for p in range(2, LOOP_PERIOD + 1):
+                n = self.same[p] + p            # the first passage counts too
+                if self.same[p] and n >= max(limit, LOOP_TIMES * p):
+                    return f"repeated a passage of {p} tokens {n // p} times"
+        return ""
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""

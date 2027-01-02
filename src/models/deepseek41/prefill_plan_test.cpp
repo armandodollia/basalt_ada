@@ -179,6 +179,49 @@ int main() {
         CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
         CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
+    // the layers' own starts (first_out): reads after one another, in chunks of any size, leave every layer's rows whole from one
+    // window before what may be saved or resumed on. A row's output is whole when its input and the rows its window reads are.
+    {
+        constexpr int kLayers = 40, kSkip = 20, kWin = 128;
+        for (const int chunk : {1, 100, 256, 1024, 8192})
+            for (const std::vector<int>& reads : {std::vector<int>{5000, 300, 200}, {3000, 700, 2600}, {130, 260, 6000}, {9000, 1, 1, 3000}}) {
+                int total = 0;
+                for (const int n : reads) total += n;
+                std::vector<std::vector<char>> kv((size_t) kLayers, std::vector<char>((size_t) total, 0));
+                int64_t at = 0;
+                int late = 0;
+                for (const int n : reads) {
+                    const int64_t stop = at + n;
+                    for (int64_t pos0 = at; pos0 < stop; pos0 += chunk) {
+                        const int T = (int) std::min<int64_t>(chunk, stop - pos0);
+                        const int cut = (int) std::clamp<int64_t>(far_below(stop, kLayers, kSkip, kWin) - pos0, 0, T);
+                        std::vector<char> in((size_t) T, 1);   // every row reaches the skip layer whole
+                        for (int il = kSkip, r = cut; il < kLayers && r < T; ++il) {
+                            std::vector<char>& own = kv[(size_t) il];
+                            for (int t = r; t < T; ++t) own[(size_t) (pos0 + t)] = in[(size_t) t];
+                            const int out = first_out(stop, kLayers, il, kWin, pos0, cut, T);
+                            CHECK(out >= r);   // the next layer starts no earlier than this one
+                            std::vector<char> next((size_t) T, 0);
+                            for (int t = out; t < T; ++t) {
+                                char ok = 1;
+                                for (int64_t p = std::max<int64_t>(0, pos0 + t - (kWin - 1)); p <= pos0 + t; ++p) ok &= own[(size_t) p];
+                                next[(size_t) t] = ok;
+                            }
+                            in = next;
+                            late += out > cut;
+                            r = out;
+                        }
+                    }
+                    for (int il = kSkip; il < kLayers; ++il)
+                        for (int64_t p = std::max<int64_t>(0, whole_from(stop, kWin) - (kWin - 1)); p < stop; ++p)
+                            CHECK(kv[(size_t) il][(size_t) p]);
+                    at = stop;
+                }
+                CHECK(late > 0);
+            }
+        CHECK(first_out(-1, kLayers, kLayers - 2, kWin, 0, 0, 500) == 0);       // a read that runs every row
+        CHECK(first_out(500, kLayers, kLayers - 2, kWin, 0, 364, 500) == 364);  // a cut later than any layer's start
+    }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
@@ -187,10 +230,18 @@ int main() {
     CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
     CHECK(engram_scratch_rows(kGridChunk) == 5120);
     CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
-    // a rest of at most kRideRows is spread over the full chunks; a longer one, or no full chunk, keeps the plan
-    CHECK(ride_chunk(16384 + 100) == 16484 && ride_chunk(16384 + kRideRows) == 16384 + kRideRows);
-    CHECK(ride_chunk(16384 + kRideRows + 1) == 0 && ride_chunk(16384) == 0 && ride_chunk(9000) == 0);
-    CHECK(ride_chunk(3 * 16384 + 100) == 16384 + 34);
+    // over kMaxChunk: the fewest chunks of at most kLongChunk, spread evenly
+    CHECK(ride_chunk(16384) == 0 && ride_chunk(9000) == 0 && ride_chunk(16385) == 16385);
+    CHECK(ride_chunk(kLongChunk) == kLongChunk && ride_chunk(kLongChunk + 1) == kLongChunk / 2 + 1);
+    CHECK(ride_chunk(61665) == 30833 && ride_chunk(4 * kLongChunk) == kLongChunk);
+    {
+        const uint64_t all = ~0ull, two = chunk_bytes(d, 30833, 61665) + kLongMargin;
+        CHECK(long_chunk(d, 32768, 1 << 30, all, 0) == 32768 && long_chunk(d, 16384, 1 << 30, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, two, kLongMargin) == 30833);
+        CHECK(long_chunk(d, 61665, 1 << 30, two - 1, kLongMargin) == 20555);
+        CHECK(long_chunk(d, 61665, 30833, all, 0) == 20555 && long_chunk(d, 61665, 20555, all, 0) == kMaxChunk);
+        CHECK(long_chunk(d, 61665, 1 << 30, 0, kLongMargin) == kMaxChunk);
+    }
     CHECK(engram_stripe(kMinChunk) == kMinChunk);
     CHECK(engram_stripe(kHomeChunk) == 1024);
     CHECK(engram_stripe(kMaxChunk) == 3072);
@@ -570,6 +621,38 @@ int main() {
         // 8. Invalid rates return 0 cleanly.
         CpuPrefillRates bad{};
         CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
+    }
+
+    {   // the copy-ahead choice of a layer and the bytes of its buffer
+        const std::vector<uint32_t> rows = {0, 5, 9, 5, 0, 0, 7, 0};          // experts 1..3 and 6 had rows last chunk
+        const std::vector<int> tier_order = {7, 6, 5, 4, 3, 2, 1, 0};         // the tier's order of use
+        const std::vector<uint8_t> ram = {1, 1, 0, 1, 1, 0, 1, 1};            // 2 is on a card, 5 on the file
+        const auto ram_only = [&](int e) { return ram[(size_t) e] != 0; };
+        const auto ranked = [&](int r) { return tier_order[(size_t) r]; };
+        // seen first, most rows first (2 is skipped: a card holds it), a tie to the lower id; then the tier's order
+        CHECK((stq_ahead_pick(rows, 8, ram_only, ranked) == std::vector<int>{6, 1, 3, 7, 4, 0}));
+        CHECK((stq_ahead_pick(rows, 2, ram_only, ranked) == std::vector<int>{6, 1}));      // the cap cuts the seen ones
+        CHECK((stq_ahead_pick(rows, 4, ram_only, ranked) == std::vector<int>{6, 1, 3, 7}));
+        CHECK(stq_ahead_pick(rows, 0, ram_only, ranked).empty());
+        CHECK(stq_ahead_pick(rows, 8, [](int) { return false; }, ranked).empty());       // nothing in RAM only
+        const std::vector<uint32_t> none(8, 0);                                            // a first chunk: the tier's order alone
+        CHECK((stq_ahead_pick(none, 3, ram_only, ranked) == std::vector<int>{7, 6, 4}));
+        CHECK((stq_ahead_pick(rows, 8, ram_only, [](int) { return 99; }) == std::vector<int>{6, 1, 3}));   // an id out of range is left
+        // the count: half the buffer on a prompt's first chunk, all of it after, an expert for every 32 rows at most
+        CHECK(stq_ahead_count(4096, false) == kStqAhead / 2 && stq_ahead_count(16384, false) == kStqAhead / 2);
+        CHECK(stq_ahead_count(16384, true) == kStqAhead && stq_ahead_count(4096, true) == kStqAhead);
+        CHECK(stq_ahead_count(2048, false) == 64 && stq_ahead_count(2048, true) == 64 && stq_ahead_count(3072, true) == 96);
+        CHECK(stq_ahead_count(kStqAheadFrom, true) == kStqAheadFrom / 32);
+        Dims sd;
+        sd.native_experts = false;
+        sd.stq_dq_bytes = 1;
+        sd.expert_blob_bytes = 7ull << 20;
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom) == (uint64_t) kStqAhead * sd.expert_blob_bytes);
+        CHECK(stq_ahead_bytes(sd, kStqAheadFrom - 1) == 0);   // a short workspace has none
+        Dims nd = sd;
+        nd.native_experts = true;                              // some layer runs the MMQ products: none
+        CHECK(stq_ahead_bytes(nd, kMaxChunk) == 0);
+        CHECK(workspace_bytes(sd, kMaxChunk) == fixed_bytes(sd, kMaxChunk) + per_token_bytes(sd) * (uint64_t) kMaxChunk);   // no plan counts the buffer
     }
 
     if (g_fail) return 1;

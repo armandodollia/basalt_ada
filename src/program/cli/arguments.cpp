@@ -317,7 +317,8 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
-    case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
+    case Flag::suffix_draft: o.suffix_draft = (int) v.number; o.suffix_draft_given = true; break;
+    case Flag::ngram_draft: o.ngram_draft = (int) v.number; break;
     case Flag::draft_log: basalt::core::diagnostic_names().draft_log = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;

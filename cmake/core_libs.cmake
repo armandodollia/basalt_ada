@@ -43,7 +43,8 @@ target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
 # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
-target_link_libraries(core PUBLIC core_host model_file artifact platform trace warnings ${_gpu_runtime_target})
+# ggml_quants (cpu_prefill_libs.cmake): the loader's Q8_0ToF32 / Iq2SToF32 conversions call ggml's dequantizers.
+target_link_libraries(core PUBLIC core_host model_file artifact platform trace warnings ${_gpu_runtime_target} ggml_quants)
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)

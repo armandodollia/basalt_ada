@@ -22,6 +22,15 @@
 #include <tuple>
 #include <utility>
 
+// ggml's own dequantizers: a block format's codebook is ggml's (iq2_s reads a grid of pair codes), so the loader
+// calls the function instead of transcribing the format. ggml_quants is linked through core.
+#define GGML_COMMON_DECL_CPP
+#include "basalt/ggml/ggml_common.h"
+extern "C" {
+void dequantize_row_q8_0(const block_q8_0* x, float* y, int64_t k);
+void dequantize_row_iq2_s(const block_iq2_s* x, float* y, int64_t k);
+}
+
 namespace basalt::core {
 
 namespace {
@@ -34,6 +43,15 @@ uint64_t round_up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 uint64_t scaled(uint64_t count, uint64_t x, uint64_t bytes) {
     if (x >= bytes) return count;
     return (uint64_t) ((long double) count * (long double) x / (long double) bytes);
+}
+
+/// A converted range is read in pieces of at most kChunk / 4 file bytes that are a whole number of its conversion's
+/// elements, so no piece boundary splits a block. kChunk / 4 is a multiple of 64, the bf16 block conversions' unit,
+/// and of no other block size.
+uint64_t piece_step(Conv conv) {
+    if (conv == Conv::Copy) return Loader::kChunk;
+    const uint64_t unit = conv_unit(conv);
+    return (Loader::kChunk / 4 + unit - 1) / unit * unit;
 }
 
 void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
@@ -82,8 +100,18 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::Q8_0ToF32:   // whole blocks: the plan rejects a range that is not a multiple of conv_unit
+            dequantize_row_q8_0(reinterpret_cast<const block_q8_0*>(src), reinterpret_cast<float*>(out),
+                                (int64_t) (n / sizeof(block_q8_0)) * QK8_0);
+            break;
+        case Conv::Iq2SToF32:
+            dequantize_row_iq2_s(reinterpret_cast<const block_iq2_s*>(src), reinterpret_cast<float*>(out),
+                                 (int64_t) (n / sizeof(block_iq2_s)) * QK_K);
+            break;
     }
 }
+
+}  // namespace
 
 uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, for a block format)
     switch (c) {
@@ -93,11 +121,11 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::Q8_0ToF32: return sizeof(block_q8_0);
+        case Conv::Iq2SToF32: return sizeof(block_iq2_s);
         default: return 1;
     }
 }
-
-}  // namespace
 
 uint64_t conv_out_bytes(Conv conv, uint64_t in) {
     switch (conv) {
@@ -107,6 +135,8 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::Q8_0ToF32: return in / sizeof(block_q8_0) * (QK8_0 * sizeof(float));
+        case Conv::Iq2SToF32: return in / sizeof(block_iq2_s) * (QK_K * sizeof(float));
         default: return in;
     }
 }
@@ -670,7 +700,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     for (size_t i = 0; i < items.size(); ++i) {
         if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        const uint64_t step = piece_step(items[i].conv);
         const bool from_file = items[i].from == nullptr;
         auto* pending = items[i].ready && from_file && items[i].host ? &remaining[items[i].ready.get()] : nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;

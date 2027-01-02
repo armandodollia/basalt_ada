@@ -855,10 +855,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         kv_host_vmm_ ? " (" + std::to_string(spilled) + " of " + std::to_string(globals) + " global layers in host NUMA VMM)" : std::string();
     if (host_embedding_bytes_ + host_weight_bytes_ > 0)
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB %s on card + %.2f GiB in mapped RAM; context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB, fmt, (double) (host_embedding_bytes_ + host_weight_bytes_) / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+                          (double) weight_bytes_ / (double) kGiB, fmt, (double) (host_embedding_bytes_ + host_weight_bytes_) / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, g.hierarchical ? "zha" : kv_name(kv_), kv_note.c_str());
     else
         basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV%s",
-                          (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_), kv_note.c_str());
+                          (double) weight_bytes_ / (double) kGiB, fmt, (long long) ctx_, (unsigned long long) n_sess, g.hierarchical ? "zha" : kv_name(kv_), kv_note.c_str());
     return {};
 }
 
@@ -1124,15 +1124,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
         }
     }
+    const uint64_t zha_b = g.hierarchical ? core::cuda_malloc_bytes(zha::scratch_bytes(false, g.n_kv, global_layers(g))) : 0;
     const auto need_with = [&](int alloc_slots) {
-        const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
+        const uint64_t sh = zha_b + shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
         return sh + c.reserve + c.kv_full;
     };
     core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
+    const uint64_t shared = zha_b + shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
     c.workspace = shared;
     const uint64_t need = shared + c.reserve + c.kv_full;
     const int globals = global_layers(g);
@@ -1170,6 +1171,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     p.host.pinned += n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
+    if (g.hierarchical)   // the page-locked INT8 leaves
+        p.host.pinned += 2ull * want * std::count(g.swa.begin(), g.swa.end(), false) * zha::row_bytes(false, g.n_kv);
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

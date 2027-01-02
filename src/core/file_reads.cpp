@@ -12,9 +12,9 @@
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
-constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
-constexpr int kReaders = 8;              // threads issuing the reads
+constexpr uint32_t kPiece = 512u << 10;  // larger direct pieces cut per-request overhead while still splitting a blob
+constexpr int kDepth = 64;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr int kReaders = 8;              // fallback threads issuing blocking reads when io_uring is unavailable
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
 

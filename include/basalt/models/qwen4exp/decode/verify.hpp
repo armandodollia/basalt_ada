@@ -272,9 +272,9 @@ public:
     // split's stages each get their own sessions, and run_slot_segs/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
-    /// Captures every window width's graph now (the solo windows, and the batch windows when slots exist), so no
-    /// request pays a capture while others decode.  After the verifier is configured.
-    bool warm_graphs(std::string& err);
+    /// Captures the solo windows' graphs of up to `rows` rows for the session of init now, so no request pays a capture
+    /// while others decode.  After the verifier is configured.
+    bool warm_graphs(int rows, std::string& err);
     /// A window of S segments: segment s feeds lens[s] tokens (concatenated in `tokens`, at most max_t in all) of
     /// slot slots[s] (distinct slots in any order) from position pos0[s]; out[r] = the pick after row r.  The slots
     /// not listed are not touched, so an idle slot keeps its state (a finished conversation it may continue later).

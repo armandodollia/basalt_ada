@@ -35,7 +35,9 @@ __device__ __forceinline__ float block_sum(float v, float* smem) {
     if (warp == 0) out = warp_sum(out);
     if (tid == 0) smem[0] = out;
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();   // guard smem[0] before a back-to-back block_sum overwrites it
+    return res;
 }
 
 __device__ __forceinline__ float sigmoidf_(float x) {

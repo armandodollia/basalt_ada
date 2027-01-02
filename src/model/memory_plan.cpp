@@ -298,9 +298,10 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
 
 std::string memory_null_json(const std::string& reason) { return "null,\"memory_reason\":" + quote(reason); }
 
-std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
+std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask, int* window) {
     MemoryPlan plan;
     adapter.plan_memory(ask, plan);
+    if (window != nullptr) *window = plan.window;
     if (!plan.reason.empty()) return memory_null_json(plan.reason);
     for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) {
         plan.cards[i].visible = ask.cards[i].visible;

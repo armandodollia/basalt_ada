@@ -4,7 +4,11 @@
 # the rows carry the table's SHA-256 and a table they were not written from stops the configure.
 set(_flag_table ${CMAKE_CURRENT_SOURCE_DIR}/data/flags.toml)
 set(_flag_rows ${CMAKE_CURRENT_SOURCE_DIR}/include/basalt/model/flag_table.inc)
-file(SHA256 ${_flag_table} _flag_table_sha)
+# the table is hashed as its LF text, the form the blob holds, so a CRLF checkout stamps the same hash
+file(READ ${_flag_table} _flag_table_text)
+string(REPLACE "\r\n" "\n" _flag_table_text "${_flag_table_text}")
+string(REPLACE "\r" "\n" _flag_table_text "${_flag_table_text}")
+string(SHA256 _flag_table_sha "${_flag_table_text}")
 file(STRINGS ${_flag_rows} _flag_rows_stamp REGEX "^// table sha256 " LIMIT_COUNT 1)
 if(NOT _flag_rows_stamp STREQUAL "// table sha256 ${_flag_table_sha}")
   message(FATAL_ERROR "include/basalt/model/flag_table.inc was not written from this data/flags.toml: "

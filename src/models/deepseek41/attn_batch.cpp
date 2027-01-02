@@ -84,6 +84,11 @@ public:
             cudaEventDestroy(pos_copied_);
         }
         if (h_pos_) cudaFreeHost(h_pos_);
+        for (Fixed& f : fixed_)
+            if (f.copied) {
+                if (f.live) cudaEventSynchronize(f.copied);
+                cudaEventDestroy(f.copied);
+            }
         for (void* p : allocs_) cudaFree(p);
         for (Fixed& f : fixed_)
             if (f.host) cudaFreeHost(f.host);
@@ -127,7 +132,7 @@ public:
             d_lim_[0] = d_n_ + C;
             d_lim_[1] = d_lim_[0] + C;
         }
-        // layer-independent index arrays of the full and the tail sub-chunk, uploaded once from pinned memory
+        // layer-independent index arrays of the full and the tail sub-chunk, uploaded from pinned memory (the tail again when its size changes)
         for (Fixed& f : fixed_) {
             f.dev = nullptr;
             ok = ok && alloc(&f.dev, z.fixed) && cudaMallocHost((void**) &f.host, z.fixed) == cudaSuccess;
@@ -146,7 +151,9 @@ public:
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        // a later layer may run only the chunk's last rows: they are read out of the chunk's arrays, and out of the picks its index source left
+        if (il == 0 || !holds(pos0, T)) upload_positions(pos0, T, st);
+        at_ = (int) (pos0 - chunk_pos0_);
         // MMQ (every other type) splits its tiles over all SMs by itself (stream-k)
         const auto wide = [&](const char* n) {
             const DevTensor* w = m_.tensor(il, n);
@@ -177,9 +184,10 @@ public:
             err = "deepseek41: the chunk exceeds the compressed cache capacity";
             return false;
         }
-        if (chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, (cudaStream_t) stream);
+        if (!holds(pos0, T)) upload_positions(pos0, T, (cudaStream_t) stream);
+        at_ = (int) (pos0 - chunk_pos0_);
         for (int s0 = 0; s0 < T; s0 += kSub)
-            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
+            if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + at_ + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
     }
 
@@ -196,12 +204,19 @@ public:
             cudaEventSynchronize(pos_copied_);
             pos_live_ = false;
         }
+        for (Fixed& f : fixed_)
+            if (f.live) {
+                cudaEventSynchronize(f.copied);
+                f.live = false;
+            }
         c_ = {};
         chunk_pos0_ = -1;
         chunk_n_ = 0;
     }
 
 private:
+    bool holds(int64_t pos0, int T) const { return chunk_n_ > 0 && pos0 >= chunk_pos0_ && pos0 + T <= chunk_pos0_ + chunk_n_; }
+
     // the steps of the conversation's adapter, behind the products that read x
     void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
         if (!c_.adapter || *c_.adapter < 0) return;
@@ -242,12 +257,17 @@ private:
     struct Fixed {
         int32_t *dev = nullptr, *host = nullptr;
         int S = -1;
+        cudaEvent_t copied = nullptr;   ///< after the last upload of `host`
+        bool live = false;
     };
 
-    // Points wo_ids_ / bounds_ at the arrays for S tokens, uploading them the first time S is seen.
+    // Points wo_ids_ / bounds_ at the arrays for S tokens, uploading them when S differs from the entry's last.
     void select_fixed(int S, void* stream) {
         Fixed& f = fixed_[S == kSub ? 0 : 1];
         if (f.S != S) {
+            // the layers past the skip layer each run fewer rows: the last upload must have read `host` before it changes
+            if (f.live) cudaEventSynchronize(f.copied);
+            f.live = false;
             f.S = S;
             int32_t* h = f.host;
             for (int g = 0; g < kAttnGroups; ++g)
@@ -257,6 +277,12 @@ private:
             bd[1] = S;
             for (int g = 0; g <= kAttnGroups; ++g) bd[2 + g] = g * S;
             cudaMemcpyAsync(f.dev, h, (size_t) (kAttnGroups * S + 16) * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+            if (!f.copied) cudaEventCreateWithFlags(&f.copied, cudaEventDisableTiming);
+            if (f.copied && cudaEventRecord(f.copied, (cudaStream_t) stream) == cudaSuccess) f.live = true;
+            else {   // no event: wait here, and leave no error for the next check to find
+                cudaStreamSynchronize((cudaStream_t) stream);
+                (void) cudaGetLastError();
+            }
         }
         wo_ids_ = f.dev;
         bounds_ = f.dev + (size_t) kAttnGroups * S;
@@ -322,7 +348,7 @@ private:
         mmq::quantize(qr, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
         adapt(il, {{At::Qb, q_}}, qr, S, stream);
-        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
+        rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + at_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
     }
@@ -411,8 +437,9 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        const int32_t *d_pos = d_pos_ + s0, *d_start = d_start_ + s0, *d_n = d_n_ + s0;
-        const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + s0 : nullptr;
+        const int ix = at_ + s0;   // the sub-chunk's first row in the arrays of the uploaded chunk
+        const int32_t *d_pos = d_pos_ + ix, *d_start = d_start_ + ix, *d_n = d_n_ + ix;
+        const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + ix : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
@@ -449,10 +476,10 @@ private:
                     ia.w_proj = (const uint16_t*) ipj->ptr;
                     ia.rope_freq = c_.freq[1];
                     ia.comp_ik = (*c_.comp_ik)[(size_t) ks];
-                    ia.cand_ids = cand_ + (size_t) (s0 + g0) * kMaxCandBlocks;
-                    ia.cand_n = cand_n_ + s0 + g0;
-                    ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
-                    ia.out_n = idn_ + s0 + g0;
+                    ia.cand_ids = cand_ + (size_t) (ix + g0) * kMaxCandBlocks;
+                    ia.cand_n = cand_n_ + ix + g0;
+                    ia.out_ids = ids_ + (size_t) (ix + g0) * kTopK;
+                    ia.out_n = idn_ + ix + g0;
                     indexer_select_batch(ia, qr + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
                                          stream);
                 }
@@ -473,7 +500,7 @@ private:
             if (ratio) {
                 a.comp = (*c_.comp_kv)[(size_t) kv_source(il)];
                 a.comp_type = c_.format == CacheFormat::Fp8 ? LatentType::Fp4 : LatentType::F16;
-                a.sel = ids_ + (size_t) (s0 + l0) * kTopK;
+                a.sel = ids_ + (size_t) (ix + l0) * kTopK;
                 a.n_sel = sel;
                 a.comp_limit = d_lim + l0;
             }
@@ -503,6 +530,7 @@ private:
     int cap_, max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
+    int at_ = 0;   ///< the running call's first row in the uploaded chunk
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;

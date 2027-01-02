@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::deepseek41::prefillp {
@@ -21,16 +22,20 @@ constexpr int engram_stripe(int cap) {
 constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
 
 constexpr int kMaxChunk = 16384;
-constexpr int kRideRows = 4096;   // the longest rest a long read's full chunks take with them (ride_chunk)
+constexpr int kLongChunk = 32768;   // the longest chunk of a long read, where the free memory carries it (ride_chunk)
+constexpr int kRideRows = kLongChunk - kMaxChunk;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
+constexpr uint64_t kLongMargin = 896ull << 20;      // ... and after a chunk over kMaxChunk's, which the free memory chooses (long_chunk)
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int kStqAhead = 128;                     // experts of the next layer an STQ read on one card copies ahead of it, at most
+constexpr int kStqAheadFrom = 1536;                // ... in chunks of at least this many tokens: shorter ones leave the link too little idle time
 constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
@@ -66,6 +71,13 @@ constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from 
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {
     return stop - (int64_t) (n_layers - skip_layer) * (window - 1) - window;
+}
+/// The first row of a chunk of `T` at `pos0` that layer `il`, at or past the skip layer, puts out: its own keys and values start
+/// at far_below(il), and a row's output is whole one window on, where the next layer's start. `cut`: the skip layer's first row,
+/// which none starts before. `stop` < 0: no layer starts later than that.
+inline int first_out(int64_t stop, int n_layers, int il, int window, int64_t pos0, int cut, int T) {
+    if (stop < 0) return cut;
+    return (int) std::clamp<int64_t>(far_below(stop, n_layers, il + 1, window) - pos0, cut, T);
 }
 /// Rows from here on hold what a full read would at every layer's window, for any token from here on: the state is saved or
 /// resumed only at a read's stop, and one window back from it at most.
@@ -208,11 +220,12 @@ inline uint64_t per_token_bytes(const Dims& d) {
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
-/// The chunk that reads `tokens` in as many chunks as it has full ones of kMaxChunk, the rest spread over them; 0 when
-/// there is no full chunk, no rest, or the rest is over kRideRows (then the usual plan stands).
+/// The chunk that reads `tokens` over kMaxChunk in the fewest chunks of at most kLongChunk, spread evenly; 0 when one
+/// kMaxChunk holds the prompt (then the usual plan stands).  Each expert is copied and decoded once a chunk.
 inline int ride_chunk(int tokens) {
-    const int k = tokens / kMaxChunk, r = tokens % kMaxChunk;
-    return k >= 1 && r > 0 && r <= kRideRows ? kMaxChunk + (r + k - 1) / k : 0;
+    if (tokens <= kMaxChunk) return 0;
+    const int k = (tokens + kLongChunk - 1) / kLongChunk;
+    return (tokens + k - 1) / k;
 }
 
 /// (token, slot) rows one expert launch of a chunk handles.
@@ -244,6 +257,44 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
 
 inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d, chunk) + per_token_bytes(d) * (uint64_t) chunk; }
 
+/// Device bytes of the buffer an all-STQ/EXL3 read on one card copies the next layer's experts ahead into. It is no part
+/// of workspace_bytes: no plan counts on it, a long prompt asks the tier to lend it too, and a workspace takes it only
+/// when it fits beside the margin (prefill_ffn.cpp), so it never costs a chunk its size.
+inline uint64_t stq_ahead_bytes(const Dims& d, int chunk) {
+    return d.native_experts || d.stq_dq_bytes == 0 || chunk < kStqAheadFrom ? 0 : (uint64_t) kStqAhead * d.expert_blob_bytes;
+}
+
+/// How many experts of a layer of `rows` tokens to copy ahead. The layer waits for all of them, so the count is what the
+/// time before it holds and what the pick is worth: kStqAhead where the prompt's last chunk ran the layer (`history`: the
+/// pick goes by its rows), half of that on a prompt's first chunk, where the pick is the tier's order of use alone and fewer
+/// of the copies are used; never more than an expert for every 32 rows, which a short chunk's time holds.
+inline int stq_ahead_count(int rows, bool history) {
+    return std::min(history ? kStqAhead : kStqAhead / 2, rows / 32);
+}
+
+/// The experts of a layer to copy ahead, at most `cap`, in the order they are copied: those the last chunk had rows for
+/// there (`rows_seen[e]`), most rows first and a tie to the lower id, then the rest in the tier's order of use
+/// (`ranked(r)`, r < n_expert). Only experts `ram_only(e)` holds are taken: one a card holds needs no copy and one on
+/// the file is read by the layer itself.
+template <class RamOnly, class Ranked>
+inline std::vector<int> stq_ahead_pick(const std::vector<uint32_t>& rows_seen, int cap, RamOnly&& ram_only, Ranked&& ranked) {
+    const int n_expert = (int) rows_seen.size();
+    std::vector<int> want;
+    std::vector<uint8_t> taken((size_t) n_expert, 0);
+    auto take = [&](int e) {
+        if ((int) want.size() >= cap || e < 0 || e >= n_expert || taken[(size_t) e]) return;
+        taken[(size_t) e] = 1;
+        if (ram_only(e)) want.push_back(e);
+    };
+    std::vector<std::pair<uint32_t, int>> seen;
+    for (int e = 0; e < n_expert; ++e)
+        if (rows_seen[(size_t) e]) seen.emplace_back(rows_seen[(size_t) e], e);
+    std::stable_sort(seen.begin(), seen.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& s : seen) take(s.second);
+    for (int r = 0; r < n_expert; ++r) take(ranked(r));
+    return want;
+}
+
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
@@ -259,6 +310,16 @@ struct Fit {
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+}
+
+/// The longest chunk over kMaxChunk and under `below` that a read of `tokens` spreads evenly over and whose chunk_bytes and
+/// `margin` fit in `free_bytes`; kMaxChunk when none does.
+inline int long_chunk(const Dims& d, int tokens, int below, uint64_t free_bytes, uint64_t margin) {
+    for (int k = (tokens + kLongChunk - 1) / kLongChunk; k * (int64_t) kMaxChunk < tokens; ++k) {
+        const int size = (tokens + k - 1) / k;
+        if (size < below && chunk_bytes(d, size, tokens) + margin <= free_bytes) return size;
+    }
+    return kMaxChunk;
 }
 
 /// The KV pool's budget on a card: `free_bytes` less `keep` and one prompt chunk's workspaces. The chunk is the grid's, or
@@ -326,7 +387,7 @@ struct StqPeerItem {
 /// `off_card` that are not on the card. It stops where the pool's work would outlast the copies of those left. A job of up
 /// to `job_rows` rows costs one decode of the weights plus a little a row; kStqStagedWork is what one worker does of that
 /// while one expert is staged and computed on the card.
-constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.06;
+constexpr double kStqRowWork = 0.15, kStqStagedWork = 0.04;
 inline size_t stq_cpu_take(const std::vector<int>& rows, int off_card, int workers, int job_rows, int max_rows) {
     double work = 0;
     int total = 0;

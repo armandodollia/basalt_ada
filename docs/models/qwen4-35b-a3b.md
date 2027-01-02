@@ -120,7 +120,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dmtp` when the pack has DMTP and MTP on one card or beside a peer, otherwise `dflash2` if present, then `mtp`. `--spec` defaults to 8 and `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `dmtp` when the pack has DMTP and MTP on one card or beside a peer, otherwise `dflash2` if present, then `mtp`. `--spec` defaults to 8, or up to 32 for a server built for sm_89 with DFlash 2 and prompt lookup, one card, one slot, the whole KV cache in VRAM, no adapter, no `--loop`, no `--mtp-max-t` and no `--expert-cache` count: the widest of 32, 24 and 16 rows that keeps every expert in VRAM, else 8; `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -179,9 +179,11 @@ releases it. Set the limit to zero to skip caching.
 
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DMTP drafter when it has one and runs on
-one card or beside a peer (below), else with its DFlash 2 block drafter when it has one, else with its MTP drafter. Greedy output is bitwise the same
-with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
+On by default (`--spec 0` turns it off): with the pack's DMTP drafter when it has one and runs on one card or beside a peer
+(below), else with its DFlash 2 block drafter when it has one, else with its MTP drafter. Greedy output is bitwise the same
+with drafting on or off.
+With `--spec 32` and DFlash 2, the default where the [table](#settings) says so, a greedy reply that repeats earlier text or continues a series is verified in windows of up to 32 tokens; a sampled reply or one under a grammar goes past 8 step by step, as long as its copies hold; the drafter's own windows stay at 8. These windows and their graphs take about 400 MiB more VRAM, so the default falls back to 24, 16 or 8 rows where 32 would leave experts out of VRAM once the conversation fills `--max-context`, and while experts are out of VRAM all the same (lent to a long prompt, for one) every new window stays at 8.
+A given `--spec 32` asks only whether they fit at the start: the windows stay wide, and a long conversation sends the first experts out about 400 MiB of KV earlier. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
 lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
 through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is

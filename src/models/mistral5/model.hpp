@@ -164,7 +164,7 @@ public:
     /// Whether short reads beside a peer stay on the decode windows up to kPromptChunkFromPeer rows (pass_plan.hpp). Decided once,
     /// from the placement the start ends with: experts that move later do not change which path a read takes.
     bool prompt_peer_windows() const { return prompt_peer_windows_; }
-    /// Whether chunks here mean slices (--prompt-tight-staging): reads of up to kPromptChunkFromSlices rows stay on the windows.
+    /// Whether a pass over every expert means slices here (--prompt-tight-staging): reads of up to kPromptChunkFromSlices rows take none.
     bool prompt_slices() const { return prompt_slices_; }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }

@@ -107,8 +107,8 @@ class Startup(unittest.TestCase):
         self.assertEqual(calls[0].args[2], "all")
         self.assertEqual(calls[0].args[4:], ("peer", None))                      # the mode and the shares go with the cards
         self.assertEqual((calls[1].args[2], calls[1].args[4:]), ("0,1", ("split", "3,1")))
-        self.assertEqual(calls[0].args[3], ["--pool-workers", "8", "--kv", "int8", "--max-context", "262144"])
-        self.assertEqual(calls[1].args[3], ["--pool-workers", "8", "--max-context", "1048576"])
+        self.assertEqual(calls[0].args[3], ["--serve", "--pool-workers", "8", "--kv", "int8", "--max-context", "262144"])
+        self.assertEqual(calls[1].args[3], ["--serve", "--pool-workers", "8", "--max-context", "1048576"])
 
     def test_a_flag_an_entry_refuses_leaves_that_model_out_and_the_others_serve(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
@@ -168,8 +168,8 @@ class Startup(unittest.TestCase):
         code, _, calls, _ = self.run_main({"engine": {"kv": "int8"}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan,
                                        refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--kv")
         self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--kv", "int8"])
-        self.assertEqual(calls[1].args[3], [])
+        self.assertEqual(calls[0].args[3], ["--serve", "--kv", "int8"])
+        self.assertEqual(calls[1].args[3], ["--serve"])
 
     def test_a_context_past_the_maximum_stops_the_start(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
@@ -183,8 +183,8 @@ class Startup(unittest.TestCase):
                                         "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]},
                                        refused=lambda bin_, path, group: path.endswith("b.basalt") and group[0] == "--spec")
         self.assertEqual(code, 0)
-        self.assertEqual(calls[0].args[3], ["--spec", "7"])
-        self.assertEqual(calls[1].args[3], [])
+        self.assertEqual(calls[0].args[3], ["--serve", "--spec", "7"])
+        self.assertEqual(calls[1].args[3], ["--serve"])
 
     def test_a_flag_no_model_has_stops_the_start(self):
         code, err, _, reg = self.run_main({"engine": {"spc": 7}, "models": [{"model": "a.basalt"}]})

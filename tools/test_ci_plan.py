@@ -421,11 +421,12 @@ def test_changed_files_lists_old_and_new_path_of_a_rename_and_odd_names(tmp_path
     git(tmp_path, "add", "-A")
     git(tmp_path, "commit", "-qm", "base")
     base = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    git(tmp_path, "mv", "old.cpp", "new name\n$(x).cpp")
+    name = "new name $(x).cpp" if sys.platform == "win32" else "new name\n$(x).cpp"
+    git(tmp_path, "mv", "old.cpp", name)
     git(tmp_path, "rm", "-q", "gone.cpp")
     git(tmp_path, "commit", "-qm", "head")
     head = subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-    assert sorted(cp.changed_files(base, head, tmp_path)) == sorted(["old.cpp", "gone.cpp", "new name\n$(x).cpp"])
+    assert sorted(cp.changed_files(base, head, tmp_path)) == sorted(["old.cpp", "gone.cpp", name])
 
 
 @pytest.mark.parametrize("sha", ["main", "--output=x", "abc", "a" * 39, ("a" * 40) + "; id"])

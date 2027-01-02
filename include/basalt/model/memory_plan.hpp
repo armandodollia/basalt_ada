@@ -117,6 +117,7 @@ struct MemoryPlan {
     int64_t longest = 0;           ///< the longest context the model takes (its trained one, or as the rope scaling stretches it)
     int64_t experts_total = 0;     ///< the model's routed experts (0: a dense model)
     uint64_t experts_total_bytes = 0;
+    int window = 0;                ///< the verify window a lone sequence keeps where the start narrows it for VRAM; 0: as planned
     std::vector<CardMemory> cards;
     HostMemory host;
     /// "fits": it starts and all routed experts stay on the cards through the whole context.
@@ -225,7 +226,8 @@ void settle(MemoryPlan& p);
 
 /// The plan for the asked flags, then for each of the model's KV formats the largest context that starts and the largest
 /// that keeps all routed experts on the cards: the "memory" object of the plan answer, or `null` with the reason.
-std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask);
+/// `window` (when given) takes the asked flags' MemoryPlan::window.
+std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask, int* window = nullptr);
 
 /// The "memory" value of a start with no dry run: `null`, and the reason beside it as "memory_reason".
 std::string memory_null_json(const std::string& reason);

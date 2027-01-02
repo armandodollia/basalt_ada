@@ -1,8 +1,10 @@
 #pragma once
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "models/qwen4exp/serve/pipe_gate.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -13,15 +15,17 @@ namespace basalt::models::qwen4exp::generate {
 template<class WindowBytes>
 inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
                             int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
-                            int64_t peer_expert_bytes = 0) {
+                            int64_t peer_expert_bytes = 0, int64_t taken_later = 0) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
-    // A single-sequence window above the fused ceilings (a wide --spec's lookup-filled rows) is opt-in: it is kept only
-    // while every expert stays resident beside it (a peer's expert tier counts as resident room); without that room the
-    // window keeps the ceilings' width (the default --spec cap), so a card whose experts already spill does not spend its
-    // cache on the wider arena.  A layer split budgets each stage's own card (its experts are that stage's layers).
+    // A single-sequence window above the fused ceilings (a wide --spec's lookup-filled rows) is kept only while every
+    // expert stays resident beside it (a peer's expert tier counts as resident room); without that room the window keeps
+    // the ceilings' width, so a card whose experts already spill does not spend its cache on the wider arena and its
+    // graphs.  `taken_later`: what the card still takes from the experts by the end of the context (room_after_rows), given
+    // for a width nobody asked for, so a default never sends an expert out that the ceilings' width would keep.  A layer split budgets
+    // each stage's own card (its experts are that stage's layers).
     if (batch <= 1 && !multi_gpu) {
-        const int64_t resident = avail_bytes + peer_expert_bytes;
+        const int64_t resident = avail_bytes + peer_expert_bytes - taken_later;
         if (want > kGlueMaxT) {
             if (resident - (int64_t) window_b(want) >= expert_total_bytes) return want;
             // then the glue tile's whole multiples (24 before 16): a window above the fused ceiling need not be a segment
@@ -63,6 +67,24 @@ inline int explicit_partial_window_rows(bool serve, bool one_card, int batch, in
     if (spec > kVerifyHostMaxT || batch > kVerifyHostMaxT) return 0;
     const int want = verify_window_rows(batch, spec);
     return want > kVerifyHostMaxT ? kVerifyHostMaxT : 0;
+}
+
+/// Whether a lone sequence's --spec follows the `rows` its cache was sized with (auto_window_rows), which came out below it.
+inline bool narrows_window(int batch, int spec, int rows) { return batch <= 1 && rows < spec; }
+
+/// The verify window a lone sequence starts with where narrows_window, else 0. Only a cache sized from the free memory
+/// (`expert_cache` 0 or -1) narrows it.
+inline int narrowed_window(int batch, int spec, int rows, int64_t expert_cache) {
+    return expert_cache <= 0 && narrows_window(batch, spec, rows) ? rows : 0;
+}
+
+/// The rows a lone sequence's next window may hold where the verifier has `rows`. A width nobody asked for (`asked`: --spec
+/// was given) is priced with every expert resident, so while one is out of VRAM (`res`, the residency table: lent to a
+/// prompt, or given up to other memory) its windows end at one glue tile. The window whose own cells take the first expert's
+/// place is packed before that and runs at its width, as a batch window does.
+inline int lone_window_rows(int rows, bool asked, const std::vector<int32_t>& res) {
+    using basalt::kernels::kGlueMaxT;
+    return rows <= kGlueMaxT || asked || serve::experts_home(res, 0, (int64_t) res.size()) ? rows : kGlueMaxT;
 }
 
 /// The rows a round packs into one batch window of a verifier of `max_t` rows. Every expert resident (the zero-doorbell

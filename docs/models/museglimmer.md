@@ -163,6 +163,12 @@ When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
 
+Prompt lookup (`--suffix-draft N`, or `--ngram-draft N` off by default: the tokens that followed the last N tokens in
+one flat table shared by every slot) opens a window on its own too: `--spec N` with either lookup on verifies its
+copies with no drafter loaded, greedy output unchanged, and an explicit lookup flag runs the pack lookup-only with its
+DFlash 2 weights and rings left out of VRAM. Both lookup flags are served only: direct generation has no lookup
+producer and refuses them.
+
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and

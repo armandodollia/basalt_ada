@@ -289,6 +289,21 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, Fi
     return finish_open(path, err, workers);
 }
 
+bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
+    close();
+    if (!valid_workers(workers, err)) return false;
+    if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
+    const DWORD flags = (other.impl_->no_buffering ? FILE_FLAG_NO_BUFFERING : 0) | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+    impl_->file = ReOpenFile(other.impl_->file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+    if (impl_->file == INVALID_HANDLE_VALUE) {
+        err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
+        return false;
+    }
+    impl_->no_buffering = other.impl_->no_buffering;
+    impl_->writable = false;
+    return finish_open(path, err, workers);
+}
+
 bool DirectFile::create_rw(const std::string& path, std::string& err, int workers) {
     return create_rw_body(path, err, workers, /*exclusive=*/false);
 }

@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include "../load/window_rows.hpp"
 
 #include <utility>
 
@@ -16,6 +17,8 @@ namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+
+int Engine::lone_rows() const { return generate::lone_window_rows(ver.solo_max_t(), o.spec_given, host_res); }
 
 bool Engine::solo_enter(int b, int64_t pos) {
     if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid())) return false;   // (a peer's share of a solo window has no adapter)
@@ -55,15 +58,19 @@ bool Engine::solo_enter(int b, int64_t pos) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
             // The first set's views and runtime take a little more than one graph's bytes: ask for that
-            // headroom too, not just the graph. (The window arena is already allocated by init_verify.)
-            const int64_t need = (int64_t) kSoloGraphBytes + (sets == 0 ? (32ll << 20) : 0);
+            // headroom too, not just the graph; the charge of a set with wider windows holds it already. (The window
+            // arena is already allocated by init_verify.)
+            const int64_t first = sets == 0 ? (int64_t) kSoloGraphBytes + (32ll << 20) : 0;
+            const int64_t need = std::max((int64_t) solo_graph_bytes(ver.solo_max_t(*view)), first);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
-            fresh = (kv_floor > 0 || (int64_t) fb >= keep + need) && graph_room((uint64_t) need, e);
+            // a K/V without batch kernels has no other windows to run: wide widths do not hold its first set back
+            const int64_t least = sets == 0 && turns ? first : need;
+            fresh = (kv_floor > 0 || (int64_t) fb >= keep + least) && graph_room((uint64_t) need, e);
             if (!fresh && sets == 0 && e.empty() && !solo_short_noted_) {   // (graph_room names its own refusal)
                 solo_short_noted_ = true;
                 e = "no room for their graphs (" + std::to_string(fb >> 20) + " MiB of VRAM free, they take " +
-                    std::to_string(need >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
+                    std::to_string(least >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
         if ((!fresh && alike == 0) || !ver.warm_session(view, e, fresh) ||

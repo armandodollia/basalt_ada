@@ -250,7 +250,7 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
         const uint64_t avail_pool = pool_free + m_.idle_kept_bytes(this);
         if (grow > avail_pool && (!have_idle || idle_pool > 0)) return grow - avail_pool;
     }
-    // Short prompts run through decode windows rather than PromptPath::begin().
+    // Short prompts use only the room there is, whichever way they run: they ask for none.
     if (prompt_tokens <= read_from()) return 0;
     if (have_idle && idle_vram == 0) return 0;
     core::ExpertTier* const t = m_.tier();
@@ -483,11 +483,11 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 // The caller has settled the window or completed a whole prompt pass on this stream.
-void Session::running_view(core::RunningState& st) const {
+void Session::running_view(core::RunningState& st, bool marked) const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, conv});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    st.regions.push_back({marked ? gs_win_ : gs_, gs_floats_ * 4});
+    st.regions.push_back({marked ? rec_in_ : gconv_, conv});
+    if (m_.mtp()) st.regions.push_back({marked ? tap_ : h_last_, (size_t) g_.n_embd * 4});
     st.stream = stream_;
     if (m_.tp2()) {
         st.head = {'T', 'P', '2', 1};

@@ -99,6 +99,20 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "engine": {"ram-reserve-mib": 0, "conversation-cache-slots": 4},
                                      "models": [{"model": "m"}]}), [])
 
+    def test_an_engine_integer_without_its_value_is_refused(self):
+        # Required values reject booleans before grouping. A second flag leaves the first bare.
+        for key, value in (("max-context", True), ("max-context", False), ("max-context", "--kv"),
+                           ("ram-reserve-mib", True)):
+            for where, doc in (("engine", {"engine": {key: value}, "models": [{"model": "m"}]}),
+                               ("models[0]", {"models": [{"model": "m", key: value}]})):
+                with self.subTest(key=key, value=value, where=where):
+                    errors = self.check({"version": 2, **doc})
+                    expected = ((f"{where}.{key}", "takes a value (N), not true or false")
+                                if isinstance(value, bool) else (where, f"--{key} needs a value"))
+                    self.assertEqual([(e["path"], e["message"]) for e in errors], [expected])
+        self.assertEqual(self.check({"version": 2, "engine": {"route-prior": True},
+                                     "models": [{"model": "m"}]}), [])
+
     def pack(self, arch):
         path = self.here / f"{arch}.basalt"
         writer = ModelWriter(str(path))

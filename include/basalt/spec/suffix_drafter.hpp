@@ -56,13 +56,17 @@ public:
     /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up
     /// to the drafter's fill cap. The cap is LONG_ORDER unless the model raises it (ModelSession::lookup_fill_cap): a
     /// model with a per-token side table fills its window's whole room, every other model asks at most LONG_ORDER's.
-    int fill_tokens(int window) const { return window - 1 < fill_cap_ ? window - 1 : fill_cap_; }
+    static int fill_tokens(int window, int fill_cap) { return window - 1 < fill_cap ? window - 1 : fill_cap; }
+    int fill_tokens(int window) const { return fill_tokens(window, fill_cap_); }
 
     /// Whether a lookup proposal may replace this round's drafter launch: a long match behind the tail, proposals that
     /// fill the window (fill_tokens), and a policy that trusts the lookup. A request whose grammar is on never skips:
     /// the grammar may prune every lookup proposal, and the launch is what leaves the neural drafts behind them.
+    static bool replaces_launch_with(int match, int proposals, int window, int fill_cap, bool policy_trusts, bool grammar) {
+        return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window, fill_cap);
+    }
     bool replaces_launch(int match, int proposals, int window, bool policy_trusts, bool grammar) const {
-        return window >= 2 && !grammar && policy_trusts && match >= 2 * LONG_ORDER && proposals >= fill_tokens(window);
+        return replaces_launch_with(match, proposals, window, fill_cap_, policy_trusts, grammar);
     }
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19,

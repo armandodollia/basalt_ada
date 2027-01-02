@@ -252,14 +252,14 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     return ok;
 }
 
-bool Verifier::warm_graphs(std::string& err) {
+bool Verifier::warm_graphs(int rows, std::string& err) {
     {
         const OnDevice on_device(device_);
         if (!refresh_ar(err)) return false;
-        for (int T = 1; T <= solo_max_t(); ++T)
+        for (int T = 1; T <= std::min(rows, solo_max_t()); ++T)
             if (!capture(T, err)) return false;
     }
-    if (tp_peer_ != nullptr && !tp_peer_->warm_graphs(err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->warm_graphs(rows, err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
     // from the expert cache then, so a start holds none of them
     return true;

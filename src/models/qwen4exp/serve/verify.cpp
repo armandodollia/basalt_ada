@@ -183,7 +183,7 @@ int Engine::init_verify() {
     // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
-    const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
+    const int single = cli::solo_graph_rows(o, df_on);
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     if (tp.active) {
@@ -397,7 +397,7 @@ int Engine::capture_windows() {
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    if (o.serve && stages.empty() && !ver.warm_graphs(home_graph_rows(o.batch, ver.solo_max_t()), err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

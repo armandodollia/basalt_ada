@@ -77,7 +77,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
-  both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  both end together. Where the card has no room for the read's buffers beside a staging of two halves of 128 experts, halves of
+  64 are tried before the read is left to a pass. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
@@ -88,6 +89,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
   that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
   log gives the reason whenever they do.
+  A read of 320 rows or fewer that would be a routed one does not wait for the decode windows either: it runs as a chunk above 900 rows
+  times the share of the experts on the card, at least 64 rows, as the windows slow down with every expert the card lacks. It stays in
+  windows while other slots decode, whose expert copies it would borrow, behind a longer read whose buffers are still open, and after
+  a short read found no room for its buffers, until a longer read that is not in slices finds room.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -99,7 +104,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
   copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
-  A card that starts without room for two layers' staging reads up to 1,024 rows as windows then: a sweep over the experts costs more.
+  A read of up to 1,024 rows is never sliced, as a sweep over the experts costs more than its windows: it runs routed where that
+  fits, else as windows.
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the

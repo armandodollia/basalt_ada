@@ -126,14 +126,16 @@ public:
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err, true);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
+        // either prompt lookup on (suffix or n-gram pool) opens a lookup window with no drafter
+        const bool lookup = o.suffix_draft > 0 || o.ngram_draft > 0;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place
         if (!o.spec_given) {
-            o.spec = drafter ? (o.suffix_draft > 0 ? kMaxT : kDsparkBlock + 1) : (o.suffix_draft > 0 ? kMaxT : 0);
+            o.spec = drafter ? (lookup ? kMaxT : kDsparkBlock + 1) : (lookup ? kMaxT : 0);
             if (opened && !drafter)
                 basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && !lookup) {
             basalt::log::warn("basalt deepseek41", "--spec %d off: the pack has no dspark/gguf section", o.spec);
             o.spec = 0;
         }

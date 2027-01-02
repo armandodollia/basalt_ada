@@ -36,6 +36,7 @@
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/program/tokenizer.hpp"
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/ngram_pool.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cuda_runtime.h>
@@ -588,6 +589,9 @@ public:
         int n_dr_neural = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
+        // the n-gram pool lookup (--ngram-draft): this slot's history in the shared table, and its proposal buffer
+        std::unique_ptr<basalt::spec::NgramPool> ng;
+        std::vector<int32_t> nbuf;
         basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE

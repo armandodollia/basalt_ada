@@ -90,7 +90,7 @@ slots beside them adapt. The engine logs which at the start; no flag.
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
-  rows, and a chunk's Engram reads (for 16,384 tokens at start; the first longer chunk of a long read grows them once). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
+  rows, and a chunk's Engram reads (for 16,384 tokens at start; on one card the first longer chunk of a long read grows them once, to at most 32,768). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
   plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
   **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
@@ -152,9 +152,9 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory. A rest of at most 4,096 tokens after the full chunks is
-  spread over them (a call of 16,484 tokens reads as one chunk) when the larger workspace fits. Not for a call of at most 16,384
-  tokens, on a split run or beside a second card's experts.
+- Chunks are 16,384 tokens, halved down to 256 to fit memory. A call of more than 16,384 tokens reads in the fewest chunks
+  of at most 32,768 whose workspace fits, spread evenly (61,665 tokens read as two, or three where two do not fit): each expert is copied and
+  decoded once a chunk. A long chunk leaves 896 MiB of card memory free, or `--vram-reserve-mib` when larger. Not on a split run or beside a second card's experts.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
@@ -179,8 +179,16 @@ modes it runs.
   small-row rule. Read-ahead and decode use their own schedules.
 - On one card with a pack whose experts are all STQ, a prompt chunk below the prefetch size keeps experts with up to 24 rows
   on the CPU (`prefillp::stq_cpu_take`): the pool computes them while the card copies and computes the others. For
-  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant fits 16 workers beside
-  a PCIe 4 x16 card.
+  the same experts on the card, row counts and the worker count decide, not timings. The rule's constant was measured with 16 and 32
+  workers beside a PCIe 4 x16 card.
+- On one card with an all-STQ pack whose off-card experts are all in RAM, a prompt chunk of at least 1,536 tokens copies experts
+  of the next layer to the card while that layer's attention runs: the ones the last chunk routed most rows to, then the
+  expert profile's order (expert number order without a profile). 64 where the layer has no last chunk to go by, 128 where it
+  has, never more than one for every 32 tokens of the chunk (`prefillp::stq_ahead_count`). The last chunk counts while the
+  prompt's workspace stays open: a read that gives way to other slots' windows between chunks, or continues after a picture,
+  starts again at 64. The buffer (128 expert blobs) is taken last, only when it fits beside the margin a prompt leaves free:
+  then the log says `copies ahead`, and `no copies ahead` when it did not fit. An expert copied ahead is computed on the card,
+  not by the CPU rule above. Not with a peer card, and not while the pack's experts are read from the file.
 - When the short-prompt workspace does not fit beside the expert tier (a long context), a prompt under 48 tokens runs through
   decode windows without lending the tier; a longer one borrows the tier's memory and is read as a chunk. With STQ or EXL3
   experts in the pack the limit is 128, except where the CPU shares the experts (the item above). The last tail of a long
@@ -189,7 +197,7 @@ modes it runs.
   through them once, and their copies in the cache would only cost CPU time and free RAM. Below the read-ahead threshold a
   layer's reads all start as soon as its routing is known.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
-  at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
+  at layer 20, and each layer after it starts 127 rows later than the one before, down to the last 255 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
   request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
   the `done` line shows how many tokens were kept.

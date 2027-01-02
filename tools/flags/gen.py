@@ -18,8 +18,12 @@ from tools.flags.table import built_in_models, problems  # noqa: E402
 
 
 def table_stamp(path: Path = PATH) -> str:
-    """The table's SHA-256, which cmake/flag_table.cmake compares with the one in flag_table.inc."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """The table's SHA-256, which cmake/flag_table.cmake compares with the one in flag_table.inc.
+
+    Hashed over the LF-normalized text, which is what the committed blob holds: a CRLF checkout (Windows with
+    core.autocrlf) then stamps the same hash as the LF one.
+    """
+    return hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
 
 
 def outputs(table: dict, root: Path) -> dict[str, str]:

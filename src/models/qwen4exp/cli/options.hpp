@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace basalt::core { struct Json; }
+namespace basalt::core { struct Json; struct ModelSources; }
 namespace basalt::models::qwen4exp { struct Options; }
 namespace basalt::kernels { struct RopeScaling; struct SamplerParams; }
 
@@ -19,8 +19,31 @@ std::string profile_key(const basalt::core::Json& meta);
 // The file names under data/profiles the engine ships for the pack `key` names; empty for any other pack.
 std::vector<std::string> shipped_profiles(const std::string& key);
 
-// Resolve defaults after the model's sections and GPU roles are known.
-std::optional<int> resolve_model_options(Options& o, bool multi_gpu);
+// The drafter a start takes from the pack's sections, --drafter and the cards' mode. `dmtp` and `block` are never both set;
+// with neither the MTP drafts where the pack has one.
+struct PackDrafter {
+    bool has_mtp = false;
+    bool dmtp = false;    // the MTP's first token, then the dmtp section's block
+    bool block = false;   // the plain block drafter (dflash2)
+};
+PackDrafter pack_drafter(const Options& o, const basalt::core::ModelSources& srcs);
+
+// The verify window of a start that names none. Where BASALT_CUDA_CC is below 90, a server fills the verifier's whole width
+// from repeated text for a lone request: for Qwen4-35B-A3B alone (`key`: the pack's profile_key), with the block drafter
+// over ranked experts (block_drafter) beside prompt lookup, on one card, with one slot, no adapter, no looped layers, the
+// whole K/V in VRAM and an expert cache it sizes itself, which narrows the window again where some expert would be out of
+// VRAM with the context full. Any other start keeps one glue tile.
+int default_spec(const Options& o, bool block_drafter, const std::string& key);
+
+// A lone request's windows may hold more than one segment's rows, filled from repeated text: the block drafter beside prompt
+// lookup, on one card, the whole K/V in VRAM.
+bool wide_lookup(const Options& o, bool block_drafter);
+// The rows of the widest window a lone sequence runs, one graph a width: the verifier takes them and the memory terms charge
+// them. A slot run without wide_lookup stays within one segment.
+int solo_graph_rows(const Options& o, bool block_drafter);
+
+// Resolve defaults after the model's sections and GPU roles are known (`key`: the pack's profile_key).
+std::optional<int> resolve_model_options(Options& o, bool multi_gpu, const std::string& key);
 
 // Supply the server's seed prompt and check the token input, PLE options and KV format.
 std::optional<int> prepare_input_options(Options& o);

@@ -231,6 +231,7 @@ public:
     void between_requests() override;
     void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
+    bool checkpoints_inside() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -349,7 +350,7 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
-    void running_view(core::RunningState& st) const;
+    void running_view(core::RunningState& st, bool marked = false) const;   // `marked`: the state kept at mark_, in a window's buffers
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
@@ -399,13 +400,13 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
-    /// The same for the rows still to read before a pass begins; a pass under way takes a shorter tail along (chunk_from()).
+    /// The rows up to which a read asks no idle conversation for its room: in slices' place it runs routed in what is free, or as windows.
     int read_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
-    /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer, a sliced
-    /// pass takes up to `left`, the rows to go).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows, std::string& err,
+    /// Up to `rows` rows through the prompt path, a tail of up to `from` in windows; `rows` comes back as those taken (the path's buffers may
+    /// hold fewer, a sliced pass takes up to `left`, the rows to go).
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, int from, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
@@ -563,6 +564,10 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
+    // the position inside the read in hand whose state is copied on the way (prefill_chunk only; -1: none, or it is taken),
+    // and in a prompt pass the rows of the chunk in hand up to it (0: it lies in another chunk)
+    int64_t mark_ = -1;
+    int mark_rows_ = 0;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

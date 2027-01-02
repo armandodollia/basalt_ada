@@ -30,6 +30,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include "block_device_linux.hpp"
 #if defined(__NR_io_uring_setup) && defined(__NR_io_uring_enter) && defined(__NR_io_uring_register) && \
     defined(IO_URING_OP_SUPPORTED)
 #define BASALT_HAS_IO_URING 1
@@ -350,8 +351,10 @@ struct DirectFile::Impl {
     static constexpr uint32_t kShardDepth = 64;
     static constexpr size_t kOwnDepth = 16;              // reads in flight up to which the caller's own ring takes them:
                                                          // a shard costs a thread switch, a long one on a busy machine
+    static constexpr size_t kPhysicalOwnDepth = 256;     // the same where a completion decrypts nothing
     static constexpr size_t kShardBatch = 8;             // fewer small reads than this are not worth another shard
-    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself
+    static constexpr uint32_t kLargeRead = 256u << 10;   // a read this long is worth a shard by itself where completions may decrypt
+    size_t own_depth = kOwnDepth;
     std::vector<std::unique_ptr<Shard>> shards;          // started by the first load that wants them
     bool shards_tried = false;
     size_t next_shard = 0;
@@ -423,6 +426,7 @@ struct DirectFile::Impl {
         shards_tried = false;
         next_shard = 0;
         outstanding = 0;
+        own_depth = kOwnDepth;
         uring.close_ring(no_buffering);
     }
 
@@ -436,8 +440,9 @@ struct DirectFile::Impl {
 
     /// Hands the reads to the shards when that is the faster way. False: they are the caller's ring's.
     bool submit_to_shards(const ReadRequest* reqs, size_t count) {
-        const bool large = std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
-        if (!large && outstanding + count <= kOwnDepth) return false;
+        const bool large = own_depth < kPhysicalOwnDepth &&
+                           std::any_of(reqs, reqs + count, [](const ReadRequest& r) { return r.length >= kLargeRead; });
+        if (!large && outstanding + count <= own_depth) return false;
         start_shards();
         Shard* s = live_shard();
         if (s == nullptr) return false;
@@ -569,11 +574,19 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     return finish_open(path, err, workers == 0 ? 64 : workers);
 }
 
+bool DirectFile::open_again(const DirectFile& other, const std::string& path, std::string& err, int workers) {
+    if (!other.is_open()) { err = "DirectFile: not open: " + path; return false; }
+    // without io_uring a lone file has 256 issuing threads; one of several on the same file has a quarter of them
+    const FileCache cache = other.impl_->no_buffering ? FileCache::Bypass : FileCache::Use;
+    return open(path, err, workers == 0 ? 64 : workers, cache, other.impl_->fd);
+}
+
 bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
+    impl_->own_depth = detail::reads_skip_decryption(st.st_dev) ? Impl::kPhysicalOwnDepth : Impl::kOwnDepth;
     if (impl_->uring.init(512)) return true;
 #endif
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue

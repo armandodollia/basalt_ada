@@ -145,7 +145,9 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         engram_layer = (size_t) prefillp::kMaxChunk * engram_row_;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
         // counted now, though reserve_engram allocates it later: the tier sizes from bytes() once, at open
-        bytes_ += 2 * (size_t) prefillp::kRideRows * engram_row_ * en.layers.size();
+        engram_long_ = prefillp::kMaxChunk;   // no long chunk with a second card, nor past the context
+        if (m.cards() == 1 && m.tiers().gpus.cards.size() <= 1) engram_long_ = (int) std::clamp<int64_t>(m.context(), prefillp::kMaxChunk, prefillp::kLongChunk);
+        bytes_ += 2 * (size_t) (engram_long_ - prefillp::kMaxChunk) * engram_row_ * en.layers.size();
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
@@ -173,12 +175,13 @@ bool PromptHost::set_ring(int pieces, std::string& err) {
 }
 
 bool PromptHost::reserve_engram(int rows) {
-    const size_t layer = (size_t) rows * engram_row_;
-    if (layer <= engram_layer) return true;
+    if ((size_t) rows * engram_row_ <= engram_layer) return true;
+    const size_t layer = (size_t) std::max(rows, engram_long_) * engram_row_;   // all of it, once
     try {
         // one at a time, so that one old buffer at most stands beside its successor; a failure between the two leaves
         // the old stride, which the grown buffer holds too
-        for (std::vector<uint8_t>& r : engram_raw) std::vector<uint8_t>(layer * engram_layers_).swap(r);
+        for (std::vector<uint8_t>& r : engram_raw)
+            if (r.size() < layer * engram_layers_) std::vector<uint8_t>(layer * engram_layers_).swap(r);   // a retry keeps the grown one
     } catch (const std::bad_alloc&) {
         return false;
     }

@@ -96,7 +96,7 @@ public:
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
     /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// Slices plan their passes over `left` rows, the read's rows to go (these included).
-    /// On a memory shortage, restore the tier and set windows for the rest of this read.
+    /// On a memory shortage, restore the tier and set windows for the rest of this read. A short rest of a sliced read sets windows too.
     bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0, int left = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
@@ -191,10 +191,13 @@ public:
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
     static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
+    static constexpr int kRoutedStageMin = 64;  // and the half a card without room for that is asked for before the read is given up
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.
     void judge_routed() { judged_rows_ = -1; }
+    /// Whether a read of `rows` rows, few enough for decode windows, is better a routed read (a window: `window_rows`).
+    bool short_routed(int rows, int window_rows);
     /// The start's last step, after every buffer it cannot do without: the routed reads' host room. It stays, as the experts in RAM do,
     /// until the model is unloaded. Where the system refuses it every read is a pass. False when the card no longer answers after it.
     bool start_routed(std::string& err);
@@ -277,6 +280,7 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;       // the experts a bank holds
+    int routed_stage_ = kRoutedStage;   // the experts a routed read's staging half holds in this read
     // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
     // slice_ experts off the card, one bank a slice. A layer's experts are then never all on the card, so the chunks of a pass
     // cannot run them in turn: every chunk chooses its experts first, then each slice serves all their rows (experts_pass).
@@ -431,6 +435,7 @@ private:
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
     RoutedChoices choices_;
+    bool short_room_ = true;                        // no short read lacked room for its buffers since the last that began
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;
     bool small_ = false;                            // the path was opened for a routed read: a pass opens it again

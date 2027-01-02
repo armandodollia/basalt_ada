@@ -79,7 +79,12 @@ checkpoint, greedy picks, full float logits and native logprob bits. Outputs are
 shared head buffers. The report names both cases and the maximum logprob difference; an unavailable native logprob hook
 fails this phase. A mode without positional copies reports that the phase did not run.
 
-Adapters implementing `copies_cells()` share prefixes directly across slots with no extra flag. For adapters or modes that cannot copy directly (for example host-streamed cells or models without direct slot copy), enabling `--conversation-cache-mib` lets the RAM tier capture an active checkpoint once and share that image.
+Adapters implementing `copies_cells()` share prefixes directly across slots with no extra flag. Muse Glimmer copies
+the global layers' keys and values into the receiving slot and restores its sliding windows from the matching
+checkpoint. Each slot retains its own storage. A matching token count alone cannot restore the windows. The
+hierarchical ZHA layout does not use this copy path.
+
+For adapters or modes that cannot copy directly (for example host-streamed cells or models without direct slot copy), enabling `--conversation-cache-mib` lets the RAM tier capture an active checkpoint once and share that image.
 Parallel restores return borrowed RAM images, including deepest-checkpoint and live matches. The return uses the usual
 global byte budget and slot accounting; an existing image replaces the loan only if it covers every restorable boundary.
 Returning a loan preserves displaced branches sharing only a shallow root. New captures still remove superseded turns.

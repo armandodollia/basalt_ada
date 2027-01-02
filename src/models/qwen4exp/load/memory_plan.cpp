@@ -6,6 +6,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -352,7 +353,7 @@ struct PlanPack {
     engine_local::LayerSplit::DenseBytes split_dense;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
-    bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
+    bool dflash2 = false;   // the block drafter runs (run_engine)
     core::Dflash2Config dc;
     uint64_t dflash2_book = 0, dflash2_all = 0;
     core::ModelGeometry draft;   // the MTP drafter's, where the block drafter does not run
@@ -471,7 +472,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
         if (o.gpus.mode != program::GpuMode::Tensor)
-            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+            k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, basalt::kernels::verify_window_rows(o.batch, o.plan_spec),
+                                                             k.srcs.dflash2.bytes, head);
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
@@ -601,7 +603,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // drafter's windows are the planned ones (planned_spec)
     Options r = o;
     if (r.expert_profile.empty()) r.expert_profile = k.profile;
-    if (cli::resolve_model_options(r, split) && tensor) {
+    if (cli::resolve_model_options(r, split, cli::profile_key(k.mf.meta())) && tensor) {
         p.reason = "invalid tensor load options";
         return;
     }
@@ -634,7 +636,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     const bool a3b = shape_of(g) == kA3bShape && !platform::gpu_memory_pages();
     const program::VramReserve reserve = program::resolve_vram_reserve(
-        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib, 0);
+        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib,
+        program::serve::vram_floor_mib());   // a small one is raised as at the start (engine_run)
     c.reserve = (uint64_t) reserve.mib * kMiB;
 
     // the weights the start lays out before the cache (read_pack), and the adapters' factors
@@ -720,7 +723,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // an explicit partial cache on one card gives them (explicit_partial_window_rows)
     const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
-    generate::LateAsk la;
+    generate::LateAsk la(r, cli::pack_drafter(r, k.srcs).block);
     la.g = &g;
     la.head = &head_form;
     la.n_vocab = n_vocab;
@@ -742,15 +745,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.peer_prompt = peer_prompt.main;
     // the free memory the start sizes its cache from: after the prompt path's handle and the windows' kernel tables
     const int64_t sizing_free = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + serve::kPromptHandleBytes);
-    const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
+    const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_room(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
+    const uint64_t paged = platform::gpu_memory_pages() ? core::paged_full_loss(c.free, c.free, c.total, c.reserve) : 0;
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
-                                                (int64_t) experts_bytes, window_b);
+                                                (int64_t) experts_bytes, window_b, 0,
+                                                generate::room_after_rows(r, (c.kv_full - c.kv) * (uint64_t) sessions, slot_windows,
+                                                                          experts_bytes, bare.checkpoint, paged));
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
+    // cache_size narrows --spec to them; beside a peer it counts room that is not known here, so the plan keeps --spec
+    if (n_cards == 1) p.window = generate::narrowed_window(o.batch, spec, rows, r.expert_cache);
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
     // what the slots' first use takes that a cache without the elastic KV's tail leaves out for them (cache_size)

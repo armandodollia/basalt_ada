@@ -18,10 +18,8 @@ namespace {
 
 constexpr uint32_t kMaxRepetition = 2000;
 constexpr int kMaxParseDepth = 200;
-constexpr size_t kMaxGrammarRules = 262144;   // kMaxGrammarElements bounds the memory, and is met first by most grammars
 constexpr size_t kMaxGrammarElements = 500000;
 constexpr size_t kMaxBuiltElements = 20000000;   // in groups and repetitions as written, shared or dropped ones too: bounds the time
-constexpr size_t kMaxGrammarBytes = 4u << 20;
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 bool is_word(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || is_digit(c); }

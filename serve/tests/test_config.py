@@ -282,6 +282,23 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(second["args"], "--max-running"), "8")
         self.assertEqual(cfg["args"], ["--kv", "int8", "--max-running", "16"])   # the shared words are left as they were
 
+    def test_pool_replicas_name_their_own_window(self):
+        from serve import server
+        asked = []
+        def plan(engine_bin, model, gpu, words, *_):
+            asked.append((gpu, flag_value(words, "--max-running")))
+            return {"devices": gpu, "cards": [{"smi": int(gpu), "visible": int(gpu)}], "visible_count": 2,
+                    "spec": 32 if asked[-1][1] == "1" else 8}
+        for gpu in ("0,1", "all"):
+            asked.clear()
+            with mock.patch.object(server, "model_plan", plan):
+                plans = server.pool_plans("engine", "a.basalt", gpu, ["--serve", "--max-running", "8"], [1, 8])
+            self.assertEqual(asked, [("0", "1"), ("1", "8")])
+            cfg = {"args": ["--max-running", "8"], "log": "engine.log", "items": ["kv=int8"], "pool_plans": plans,
+                   "max_running_cards": [1, 8]}
+            self.assertEqual([c["items"][:2] for c in server.replica_configs(cfg)],
+                             [["kv=int8", "verify-window=32"], ["kv=int8", "verify-window=8"]])
+
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
             "version": 2,

@@ -30,6 +30,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 // that take what the context leaves, 1 GiB kept free
 class Planner final : public ModelAdapter {
 public:
+    int window = 0;   // the lone sequence's window a start narrows to
     const char* arch() const override { return "made-up"; }
     std::string validate(const basalt::GgufFile&) const override { return {}; }
     ModelDesc describe(const basalt::GgufFile&) const override { return {}; }
@@ -48,6 +49,7 @@ public:
         p.kv = ask.kv;
         p.context = ask.context;
         p.longest = 262144;
+        p.window = ask.context > 65536 ? window : 0;
         p.experts_total = 64;
         p.experts_total_bytes = 64 * 32 * kMiB;
         CardMemory c;
@@ -332,6 +334,16 @@ int main() {
         const std::string j = memory_json(planner, ask("fp16", 98304));
         CHECK(has(j, "\"verdict\":\"ram\""));
         CHECK(has(j, "\"host\":{\"experts\":32,\"expert_bytes\":1073741824"));
+    }
+    // the window a start narrows for the asked context, not one the largest-context search tried
+    {
+        Planner p;
+        p.window = 16;
+        int got = -1;
+        memory_json(p, ask("fp16", 98304), &got);
+        CHECK(got == 16);
+        memory_json(p, ask("fp16", 32768), &got);
+        CHECK(got == 0);
     }
     // memory a start replaces counted free: half the card held by a running server plans as the free card does, and each
     // card says what it counted, up to its total

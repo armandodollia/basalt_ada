@@ -54,6 +54,10 @@ public:
     /// open the file it already refers to and use `path` for diagnostics.
     bool open(const std::string& path, std::string& err, int workers = 0, FileCache cache = FileCache::Bypass,
               int backing_fd = -1);
+    /// Opens the file `other` has open for reading once more, with requests of its own; `path` is for diagnostics.
+    /// `workers` 0 is the default of a file opened again, which shares the drive with `other`: the platform's, or on
+    /// Linux without io_uring a quarter of it.
+    bool open_again(const DirectFile& other, const std::string& path, std::string& err, int workers = 0);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

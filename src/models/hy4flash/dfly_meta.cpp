@@ -196,17 +196,18 @@ void dfly_finish_flags(program::CommonOptions& o) {
     const bool opened = !o.model.empty() && file.open(o.model, err);
     const bool drafter = opened && file.find("dfly") != nullptr;
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
-    // prompt lookup (suffix_draft) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
+    // prompt lookup (suffix_draft or the n-gram pool) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
+    const bool lookup = o.suffix_draft > 0 || o.ngram_draft > 0;
     if (!o.spec_given) {
-        o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : 0;
-        if (drafter && o.suffix_draft <= 0) {
+        o.spec = lookup ? kDflyMaxWindow : 0;
+        if (drafter && !lookup) {
             const Json* meta = file.load_meta(err) ? file.meta().get("dfly2") : nullptr;
             o.spec = meta && meta->get("logit_correction_rank") ? kDflyMaxDrafts + 1 : kDflyBlock;
         }
         if (opened && !drafter)
             basalt::log::info("basalt hy4flash", "no dfly section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
     }
-    if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
+    if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && !lookup) {
         basalt::log::warn("basalt hy4flash", "--spec %d off: the pack has no dfly section", o.spec);
         o.spec = 0;
     }

@@ -14,6 +14,7 @@ using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
 using basalt::models::mistral5::prompt_borrowable_bytes;
 using basalt::models::mistral5::prompt_chunk_from;
+using basalt::models::mistral5::prompt_chunk_from_routed;
 using basalt::models::mistral5::prompt_need;
 using basalt::models::mistral5::prompt_peer_resident;
 using basalt::models::mistral5::prompt_room_shortfall;
@@ -68,6 +69,10 @@ int main() {
     expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
     expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");
     expect(prompt_chunk_from(false, true, W), 1024, "a peer placement with most experts on the cards");
+    expect(prompt_chunk_from_routed(21, 512, W), 4 * W, "a routed read where the card holds few experts");
+    expect(prompt_chunk_from_routed(128, 512, W), 225, "a quarter of them");
+    expect(prompt_chunk_from_routed(29 * 128, 29 * 512, W), 225, "the same with the drafter's layer on both sides");
+    expect(prompt_chunk_from_routed(256, 512, W), 320, "half of them: as any read");
     // 14,336 experts, 512 a layer
     expect(prompt_peer_resident(10752, 14336, 128, 512), true, "75% on the cards, 25% of a layer on the peers");
     expect(prompt_peer_resident(10751, 14336, 128, 512), false, "one expert short on the cards");

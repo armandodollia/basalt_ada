@@ -98,7 +98,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
             const uint64_t sync_b = generate::tensor_sync_vram_bytes(min_chunk, g.n_embd, g.n_expert_used, rows, false);
             prompt_min = pf_b + sync_b;
         }
-        generate::LateAsk a;
+        generate::LateAsk a(o, k.dflash2);
         a.g = &g;
         a.head = rank ? nullptr : &k.head_form;
         a.n_vocab = rank ? 0 : k.n_vocab; // the second rank's logits are in its head allocation
@@ -128,7 +128,7 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
             sizing.pinned = 0;
             const auto bare = generate::late_bytes(sizing, 0, 0, false);
             const int64_t left = available - (int64_t) (bare.held() + bare.first) - (int64_t) prompt_min;
-            const auto window = [&](int n) { return (int64_t) generate::window_bytes(sizing, n); };
+            const auto window = [&](int n) { return (int64_t) generate::window_room(sizing, n); };
             window_rows = generate::auto_window_rows(o.batch, o.spec, a.k, batch_windows, false, left,
                                                       (int64_t) layout.total, window);
             graphs = generate::batch_graph_budget(window_rows, left - window(window_rows) - (int64_t) layout.total,

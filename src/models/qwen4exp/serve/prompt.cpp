@@ -252,7 +252,7 @@ int Engine::init_prompt() {
             int64_t post0 = o.post_prompt_bytes;
             if (post0 <= 0 && o.serve) {
                 const basalt::core::NativeHead::Form hf = native_head.loaded() ? native_head.form() : basalt::core::NativeHead::Form{};
-                generate::LateAsk a0;
+                generate::LateAsk a0(o, df_on);
                 a0.g = &g;
                 a0.head = native_head.loaded() ? &hf : nullptr;
                 a0.n_vocab = n_vocab;
@@ -274,7 +274,7 @@ int Engine::init_prompt() {
             tp_keep0 = generate::tensor_prompt_headroom(kHeadroom, (int64_t) o.vram_reserve_mib << 20, post0);
             int64_t post1 = 0;
             if (o.serve) {
-                generate::LateAsk a1;
+                generate::LateAsk a1(o, df_on);
                 a1.g = &g;
                 a1.k = tp.ss.k;
                 a1.max_cells = tp.ss.qsa_states[tp.ss.qsa_primary()].max_cells;

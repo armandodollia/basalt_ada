@@ -39,10 +39,15 @@ enum class Conv : uint8_t {
     Bf16ToF32,   ///< bf16 -> f32, exact
     Bf16ToQ8_0,  ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
+    Q8_0ToF32,   ///< ggml's block_q8_0 (34 bytes per 32 elements) -> f32, as ggml's dequantize_row_q8_0
+    Iq2SToF32,   ///< ggml's block_iq2_s (82 bytes per 256 elements) -> f32, as ggml's dequantize_row_iq2_s
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
 uint64_t conv_out_bytes(Conv conv, uint64_t in);
+
+/// The bytes of one source element of a conversion: a block, for a block format; 4 for an f32 input; 1 for Copy.
+uint64_t conv_unit(Conv conv);
 
 /// `n` bf16 values (a multiple of 32) -> ggml's block_q8_0, rounded as ggml's reference quantizer does: per 32 values
 /// d = amax / 127 stored as fp16, q = round(x / d).

@@ -427,7 +427,10 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
-inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
+inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) {
+    if (g.hierarchical && !window) return zha::summary_step(g.n_kv);   // --kv zha keeps a global layer's summaries here
+    return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd);
+}
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer
 /// over `cells` positions. It makes them only while they leave kPrefetchKeep (or the card's spare, if larger) free, and
 /// otherwise reads the host cells directly, which is slower.

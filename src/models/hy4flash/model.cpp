@@ -4,6 +4,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "models/hy4flash/f32_read_matrices.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -547,6 +548,20 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
+        // A pack may store a matrix F() reads as f32 in a block format (f32_read_matrices.hpp lists them): F() would
+        // hand the kernel the raw blob, shorter than the f32 it is read as. Dequantize it on its way to the device; a
+        // type with no conversion fails closed here instead of over-reading.
+        const auto fr = f32_read::decide(name, t.type);
+        if (fr.unsupported)
+            return {model::Status::Error, "hy4flash: " + name + " is stored as type " + std::to_string(t.type) + ", which the f32 path cannot read"};
+        if (fr.conv != core::Conv::Copy) {
+            uint64_t values = 1;
+            for (uint64_t dim : t.shape) values *= dim;
+            d.bytes = core::conv_out_bytes(fr.conv, t.bytes);
+            if (values == 0 || t.bytes % core::conv_unit(fr.conv) != 0 || d.bytes != values * 4)
+                return {model::Status::Error, "hy4flash: " + name + " is not whole blocks of its type for its shape"};
+            d.type = kTypeF32;
+        }
         // Only BF16 heads need conversion. The target and DFly2.1 share native quantized rows.
         const bool head_q8 = name == "output.weight" && t.type == kTypeBF16;
         if (name == "output.weight") {
@@ -591,6 +606,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         it.device = d.device;
         if (head_q8) it.conv = core::Conv::Bf16ToQ8_0;
         if (router_bf16) it.conv = core::Conv::Bf16High;
+        if (fr.conv != core::Conv::Copy) it.conv = fr.conv;
         reads.add(it);
         dense += d.bytes;
         dev_.emplace(name, std::move(d));

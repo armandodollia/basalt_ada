@@ -12,6 +12,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     const int cap = m_.verify_rows();
     for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
@@ -35,6 +36,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
+    if (cells_valid_ == r.pos) cells_valid_ += r.n_tokens;
     return {};
 }
 
@@ -77,6 +79,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!forward(tok, N, r.pos, N, err, pos, true)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
@@ -138,7 +141,10 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
-    else res = {};
+    else {
+        if (cells_valid_ == r.pos) cells_valid_ += L;
+        res = {};
+    }
     return true;
 }
 
@@ -158,6 +164,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = b.message;
         return false;
     }
+    cells_valid_ = std::min(cells_valid_, r.pos);
     return true;
 }
 
@@ -264,6 +271,9 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
             }
         }
     }
+    if (ok)
+        for (const auto& [session, end] : batch_cells_) session->cells_valid_ = end;
+    batch_cells_.clear();
     return ok;
 }
 
@@ -282,12 +292,13 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const core::OnDevice on0(m_.device_of(0));
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-    const Session* lead = static_cast<const Session*>(v.ss[0]);
+    Session* lead = static_cast<Session*>(v.ss[0]);
     const float* blog = lead->active_blog_ ? lead->active_blog_ : sh_->blog;
     const int h = v.head[i];
     const int64_t V = g_.n_vocab;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
+    if (cells_valid_ == r.pos) lead->batch_cells_.emplace_back(this, r.pos + r.n_tokens);
     if (ds_) {
         if (no_context(v)) draft_reset(r.pos + r.n_tokens);   // a rewind can put these missing rows inside the old ring
         else note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
@@ -381,7 +392,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 // the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+    return std::string("kv=") + (g_.hierarchical ? "zha" : kv_name(m_.kv_type())) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
            " host_weight_bytes=" + std::to_string(m_.host_weight_bytes()) + " host_embedding_bytes=" + std::to_string(m_.host_embedding_bytes()) + " " +
            program::spill_words({});
 }
@@ -412,6 +423,7 @@ model::Result Session::copy_logits(int row, float* out) {
 
 model::Result Session::set_history(const int32_t* tokens, int64_t n) {
     keep_before(n);
+    cells_valid_ = std::min(cells_valid_, n);
     hist_.assign(tokens, tokens + n);
     return {};
 }

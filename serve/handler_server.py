@@ -107,7 +107,7 @@ def serve_http(target: Service | Router, *, make_handler, api_origin_script,
     if router.services:                                 # with models still to register, they start it
         router.start_telemetry()
     if no_ui:
-        httpd = _server((host, port), make_handler(router, surface="api"), sock)
+        httpd = _server((host, port), make_handler(router, surface="no_ui"), sock)
     elif not split:
         httpd = _server((host, port), make_handler(router), sock)
         httpd.ui_state = UIState(router)

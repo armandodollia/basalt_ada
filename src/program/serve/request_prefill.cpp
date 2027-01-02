@@ -145,9 +145,21 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::vector<int64_t> stops{document_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
+    // The end of the system prompt needs no stop of its own where the model saves its state on the way. Rows few enough to
+    // be read as decode windows keep the stop, and so does a request that tunes its prompt (its stops are cut at lptune_at).
+    int64_t part = at;
+    for (const int64_t s : stops)
+        if (s <= root_at) part = std::max(part, s);   // a stop at the root itself: the read stops there anyway
+    const auto& reader = runtime_.slot_session(0);
+    root_inside = root_at - part > kWindowReadMax && root_at < (turn_at > 0 ? turn_at : n - 1) && ppl == nullptr && lptune_at < 0 &&
+                          !runtime_.o.reproducible && runtime_.req_imgs.empty() && reader.checkpoints_inside() &&
+                          !reader.prefill_yieldable()
+                      ? root_at
+                      : -1;
+    if (root_inside < 0) stops.push_back(root_at);
     if (lptune_at >= 0) {
         stops.erase(std::remove_if(stops.begin(), stops.end(), [&](int64_t s) { return s > lptune_at && s < n - 1; }), stops.end());
         stops.push_back(lptune_at);

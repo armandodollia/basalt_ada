@@ -344,7 +344,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     const bool spilling = reads_.is_open();
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
     // with the RAM tier caching the file the bus stays with the reads and the promotions unless fetch_spill_hits
-    // can stage ready RAM hits into non-evicting fetch scratch without evicting warm VRAM slots
+    // can stage ready RAM hits into fetch scratch or copy slots
     if (spilling && (!s_.fetch_spill_hits || !use_scratch)) return 0;
     int np = 0, nf = 0;
     // Without scratch a fetch needs a permanent slot. The read-ahead path chooses those fetches by use,
@@ -454,7 +454,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch
                                ? true
-                               : ((spilling || defer_home_promo)
+                               : (defer_home_promo
                                       ? false
                                       : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
                                                              : (!protect_lru || earns_slot(i))));

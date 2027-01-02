@@ -107,14 +107,17 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # listener answers 404 for the client APIs. The model controls (/load, /v1/load, /sleep, /wake, ...) belong to the
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
-WEB_PATHS = frozenset({
+WEB_UI_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
+})
+CONTROL_PATHS = frozenset({
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trim", "/v1/trace", "/v1/cache/clear",
 })
+WEB_PATHS = WEB_UI_PATHS | CONTROL_PATHS
 WEB_PREFIXES = ("/web/", "/fonts/")
 BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/redoc"})
 
@@ -126,6 +129,8 @@ def _serves(path: str, surface) -> bool:
         return False
     if surface is None or path in BOTH_PATHS:
         return True
+    if surface == "no_ui":
+        return path not in WEB_UI_PATHS and not path.startswith(WEB_PREFIXES)
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
     return web if surface == "web" else not web
 

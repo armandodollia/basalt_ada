@@ -53,6 +53,16 @@ int main() {
           "a peer's expert tier counts as resident room for the wide solo spec");
     check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 7 * GiB) == 16,
           "a peer's expert tier shrinks the solo wide spec only as far as every expert still fits");
+    // a default counts the K/V a full context adds; the room at the start alone is for a width that was asked for
+    check(auto_window_rows(0, 32, 8, false, false, 21 * GiB, 19 * GiB, wb, 0, 1 * GiB) == 32,
+          "a default keeps 32 rows with room for the full K/V");
+    check(auto_window_rows(0, 32, 8, false, false, 21 * GiB, 19 * GiB, wb, 0, 2 * GiB - 50 * MiB) == 24,
+          "a default steps down so that no expert leaves as the K/V grows");
+    check(auto_window_rows(0, 32, 8, false, false, 21 * GiB, 19 * GiB, wb, 0, 3 * GiB) == 8,
+          "a default keeps one glue tile where the full K/V takes experts out anyway");
+    check(auto_window_rows(0, 32, 8, false, false, 21 * GiB, 19 * GiB, wb) == 32, "a given width asks for the room at the start");
+    check(auto_window_rows(0, 8, 8, false, false, 21 * GiB, 19 * GiB, wb, 0, 3 * GiB) == 8,
+          "one glue tile stays, whatever the K/V takes");
     check(auto_window_rows(1, 32, 8, false, true, 11 * GiB, 18 * GiB, wb) == 32,
           "a layer split keeps the wide solo spec (its per-stage cache is budgeted separately)");
 
@@ -90,6 +100,27 @@ int main() {
     check(auto_window_rows(4, 0, 8, true, false, 11 * GiB, 18 * GiB, wb) == 4, "spec=0 keeps 1 row/slot");
     check(auto_window_rows(4, 1, 8, true, false, 11 * GiB, 18 * GiB, wb) == 4, "spec=1 keeps 1 row/slot");
     check(auto_window_rows(3, 4, 8, true, false, 11 * GiB, 18 * GiB, wb) == 12, "3 slots x spec=4 caps at 12 rows");
+
+    // The narrower window the memory plan names, as cache_size narrows --spec
+    using basalt::models::qwen4exp::generate::narrowed_window;
+    check(narrowed_window(0, 32, 8, 0) == 8 && narrowed_window(1, 32, 24, -1) == 24, "an automatic cache narrows, given as 0 or as -1");
+    check(narrowed_window(0, 32, 32, 0) == 0 && narrowed_window(4, 32, 16, 0) == 0 && narrowed_window(0, 32, 8, 6144) == 0,
+          "not a window that fits, several slots or a given cache");
+
+    // A lone sequence's windows while experts are out of VRAM
+    {
+        using basalt::models::qwen4exp::generate::lone_window_rows;
+        std::vector<int32_t> res(64);
+        for (size_t i = 0; i < res.size(); ++i) res[i] = (int32_t) i;
+        check(lone_window_rows(32, false, res) == 32 && lone_window_rows(24, false, res) == 24, "every expert resident: the start's rows");
+        res.back() = -1;   // the last slot is lent
+        check(lone_window_rows(32, false, res) == 8 && lone_window_rows(16, false, res) == 8, "one expert out: rows nobody asked for end at one tile");
+        check(lone_window_rows(32, true, res) == 32, "a given --spec keeps its rows");
+        check(lone_window_rows(8, false, res) == 8 && lone_window_rows(1, false, res) == 1, "one tile or less is never cut");
+        res.back() = 63;
+        check(lone_window_rows(32, false, res) == 32, "back in VRAM: wide again");
+        check(lone_window_rows(32, false, {}) == 32, "a dense model has no expert to miss");
+    }
 
     // Tight VRAM guard: counts extra arena bytes against remaining expert-cache VRAM at min_floor
     check(auto_window_rows(4, 8, 8, true, false, 500 * MiB, 18 * GiB, wb) == 16,

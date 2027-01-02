@@ -11,8 +11,8 @@ namespace basalt::models::mistral5 {
 inline constexpr int kPromptChunkFrom = 320;
 /// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
 inline constexpr int kPromptChunkFromPeer = 1024;
-/// The same where the experts are staged in slices: nearly all of them are off the card, and a sweep over them costs what windows take
-/// for about this many rows.
+/// A read of up to this many rows is never staged in slices: a sweep over all experts costs what windows take for about as many. It
+/// runs routed where that fits, else as windows.
 inline constexpr int kPromptChunkFromSlices = 1024;
 inline constexpr int kPromptPeerMinGpuPercent = 75;
 inline constexpr int kPromptPeerMinHomesPercent = 25;
@@ -29,6 +29,12 @@ inline bool prompt_peer_resident(int64_t gpu_slots, int64_t experts, int peer_ho
 inline int prompt_chunk_from(bool tensor_resident, bool peer_windows, int window_rows) {
     if (tensor_resident) return 2 * window_rows;
     return peer_windows ? kPromptChunkFromPeer : kPromptChunkFrom;
+}
+
+/// The same for a read in one call that would be a routed one (routed_split.hpp), with `on_card` of the `experts` on the card: windows slow
+/// down with every expert the card lacks, a routed read hardly does.
+inline int prompt_chunk_from_routed(int64_t on_card, int64_t experts, int window_rows) {
+    return (int) std::clamp<int64_t>(900 * on_card / std::max<int64_t>(experts, 1), 4 * window_rows, kPromptChunkFrom);
 }
 
 /// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what

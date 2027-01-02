@@ -45,8 +45,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   `tanhf` followed by `quantize_tokens`). In a routed
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
   FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
-  times, as the split of the experts does. Short reads run as decode windows, how short depends on the placement
-  ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
+  times, as the split of the experts does. Where the card has room only for staging halves of 64 experts, more of a routed
+  read's experts are the CPU's: on an 8 GB card, prompts of 2,450 to 3,000 tokens read that way against the same prompts read as
+  sliced passes (1,651 scored tokens) gave a mean KL of 0.0075 to 0.0081 where two runs of the passes gave 0.0037, the true
+  token's log-prob within 0.006 either way, and the same top token in 97.0% of positions (97.9% between the two runs). Short reads run as decode windows, how short depends on the placement
+  and on whether they would be routed reads ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
   the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
   products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
@@ -100,9 +103,14 @@ unfrozen high-residency peer placement (the eligible window path; promotions act
 mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B
 +0.000051 ± 0.000019), top-1 agreement 97.3030 ± 0.0609% against 97.3034 ± 0.0601% (paired difference +0.0004 ± 0.0097
 percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. KLD is lower and top-1 is the same within the
-paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
-mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
-output does not change.
+paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; that cutoff left the
+output of single card, tensor mode, `--diag-tier-frozen` and low-residency peer placements as it was.
+
+Reads of 320 rows or fewer that run as routed reads were scored paired against the build that reads them in windows: the 167
+conversations of the suite whose first turn has 65 to 320 tokens and that have at most 1,300 tokens (57,315 assistant rows), one 8 GB
+card, all experts off it in RAM, `--kv fp8`. Mean KLD is higher, 0.004357 ± 0.000182 against 0.003758 ± 0.000159 (paired difference +0.000599 ±
+0.000065), top-1 agreement 97.953 ± 0.084% against 98.006 ± 0.093% (paired −0.052 ± 0.051 percentage points). A longer read's chunks
+round the same way.
 
 ## Tight staging
 
@@ -119,8 +127,23 @@ with slices for every read over 320 rows:
 | Top-1 agreement | 97.89 ± 0.14 % | 97.66 ± 0.17 % |
 | PPL ratio | 1.0043 ± 0.0004 | 1.0057 ± 0.0006 |
 
-Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. On a card without room
-for two layers' staging, reads of up to 1,024 rows run as decode windows since then ([prompt](../models/mistral5.md#prompt-and-decode)).
+Paired, with the flag against without: mean KLD +0.00132 ± 0.00027, top-1 −0.23 ± 0.08 points. Since then reads
+of up to 1,024 rows are not sliced ([prompt](../models/mistral5.md#prompt-and-decode)): with the flag they run routed where
+that fits, as they do without it, and no longer as decode windows. Scored on the same card, f0a841c90
+against 3c1651bee, 206 prompts of 325 to 1,019 tokens and the 96 tokens after each (19,776 rows), against full-precision
+reference probabilities:
+
+| | flag, decode windows (before) | flag, routed | no flag, routed |
+|---|---:|---:|---:|
+| Mean KLD | 0.0059 | 0.0078 | 0.0081 |
+| Top-1 agreement | 97.15 % | 96.79 % | 96.82 % |
+| NLL of the true token | 0.2707 | 0.2752 | 0.2756 |
+
+In each routed column 205 of the 206 prompts were read routed; the scores cover all 206.
+
+Paired, routed against the windows before, 95% intervals: mean KLD +0.0019 (0.0015 to 0.0023), top-1 −0.35 points (−0.60 to
+−0.11), NLL +0.0045 (0.0032 to 0.0058), a PPL ratio of 1.0045. With the flag against without: KLD −0.0003 (−0.0007 to
++0.0001), top-1 −0.03 points (−0.27 to +0.21).
 
 ## Tensor mode
 

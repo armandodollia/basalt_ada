@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "grammar_internal.hpp"
 #include "schema_internal.hpp"
 
 namespace basalt::program::grammar {
@@ -126,12 +127,14 @@ struct SchemaConverter::Impl {
     int visit_depth_ = 0;
     size_t grammar_bytes_ = 0;
     static constexpr int kMaxConvertDepth = 200;
-    static constexpr size_t kMaxGrammarRules = 16384;
-    static constexpr size_t kMaxGrammarBytes = 2u << 20;
     std::vector<uint32_t> excl_tag_pts;
     std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 
-    explicit Impl(bool d) : dotall(d) { rules["space"] = kSpaceRule; }
+    explicit Impl(bool d) : dotall(d) {
+        constexpr std::string_view kSpaceName = "space";
+        rules[std::string(kSpaceName)] = kSpaceRule;
+        grammar_bytes_ = kSpaceName.size() + std::string_view(kSpaceRule).size() + 6;
+    }
 
     static bool is_excl_prim_name(const std::string& name) {
         return name == "string" || name == "object" || name == "array" || name == "value";

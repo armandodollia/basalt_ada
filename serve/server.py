@@ -150,17 +150,29 @@ def check_web_listener(a) -> str:
     return web_host
 
 
-def pool_plans(engine_bin, model, gpu, words) -> list[dict]:
+def own_slots(words: list[str], counts, i: int) -> list[str]:
+    """The engine words with card `i`'s own slot count (`counts`, one per pool card) in place of the shared (largest) one."""
+    if not counts or i >= len(counts):
+        return words
+    words = list(words)
+    if "--max-running" in words:
+        words[words.index("--max-running") + 1] = str(counts[i])
+        return words
+    return words + ["--max-running", str(counts[i])]
+
+
+def pool_plans(engine_bin, model, gpu, words, counts=None) -> list[dict]:
     """Resolve each replica as a single-GPU engine, including CUDA visibility and model flag validation."""
     requested = gpu_text(gpu)
     if requested == "all":
-        first = model_plan(engine_bin, model, "0", words)
+        first = model_plan(engine_bin, model, "0", own_slots(words, counts, 0))
         count = first.get("visible_count", 0)
         if count < 2:
             raise ValueError("gpu-mode pool: gpu all needs two or more visible GPUs")
-        plans = [first] + [model_plan(engine_bin, model, str(i), words) for i in range(1, count)]
+        plans = [first] + [model_plan(engine_bin, model, str(i), own_slots(words, counts, i)) for i in range(1, count)]
     else:
-        plans = [model_plan(engine_bin, model, card.strip(), words) for card in requested.split(",")]
+        plans = [model_plan(engine_bin, model, card.strip(), own_slots(words, counts, i))
+                 for i, card in enumerate(requested.split(","))]
     cards = [plan["cards"][0] for plan in plans]
     identities = [card["smi"] if card["smi"] >= 0 else card["token"] for card in cards]
     if len(set(identities)) != len(cards):
@@ -179,14 +191,7 @@ def replica_configs(cfg: dict) -> list[dict]:
         card = plan["cards"][0]
         suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
         log = Path(cfg["log"])
-        args = cfg["args"] + ["--gpu", "0"]
-        if cards:
-            # this card's own slot count in place of the shared (largest) one
-            args = list(args)
-            if "--max-running" in args:
-                args[args.index("--max-running") + 1] = str(cards[i])
-            else:
-                args += ["--max-running", str(cards[i])]
+        args = own_slots(cfg["args"] + ["--gpu", "0"], cards, i)
         where = flag_value(args, "--conversation-cache-dir")
         if where:
             args += ["--conversation-cache-dir", str(Path(where) / suffix)]
@@ -194,7 +199,7 @@ def replica_configs(cfg: dict) -> list[dict]:
                          "ram_table_share": share,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
-                         "items": [*cfg["items"], f"pool replica {suffix}"]})
+                         "items": [*with_spec(cfg["items"], plan.get("spec")), f"pool replica {suffix}"]})
     return replicas
 
 
@@ -203,10 +208,11 @@ def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     ask. It runs the engine, so the models' plans are asked for at once."""
     if not pack_model(a) or a.mock_engine:
         return None
+    words = ["--serve", *file_engine, *cli_engine]      # as the engine starts: a default may be a server's
     try:
         if gpu_text(a.gpu_mode) == "pool":
-            return pool_plans(a.engine_bin, a.model, a.gpu, file_engine + cli_engine)
-        return model_plan(a.engine_bin, a.model, a.gpu, file_engine + cli_engine, a.gpu_mode, a.gpu_share)
+            return pool_plans(a.engine_bin, a.model, a.gpu, words, getattr(a, "max_running_cards", None))
+        return model_plan(a.engine_bin, a.model, a.gpu, words, a.gpu_mode, a.gpu_share)
     except ValueError as e:
         return e
 
@@ -301,7 +307,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         lines.append(tagged("engine", f"{flag[2:]} from the top level: this model has no such flag, skipped"))
     cfg["items"] = start_items(file_engine, cli_engine,
                                grammar_entry(a.grammar, sys.argv[1:], used_argv), a.debug) if pack and not a.mock_engine else []
-    cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
+    if "pool_plans" not in cfg:                         # a replica names its own card's window
+        cfg["items"] = with_spec(cfg["items"], cfg.get("spec"))
     if a.alias and not pack:
         cfg["model_name"] = a.alias
     if not cfg.get("model_name") and a.model:

@@ -236,7 +236,7 @@ struct PrefillRequest : PrefillCallbacks {
     /// Optional, for a model with checkpoints_inside(): the running state after this position, inside the tokens and not at
     /// their end, goes to `checkpoint` on the calling thread before prefill_chunk returns; the read does not stop there.
     int64_t checkpoint_at = -1;
-    /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
+    /// Optional, without checkpoint_at: at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
 };
@@ -437,6 +437,9 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether prefill_chunk takes a checkpoint inside its tokens (PrefillRequest::checkpoint_at). Such a model never reads
+    /// beside running windows on another thread (prefill_beside_rows).
+    virtual bool checkpoints_inside() const { return false; }
     /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
     virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
@@ -761,9 +764,11 @@ public:
     virtual bool kv_resident_auto() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
+    /// Whether the drafter the pack carries is loaded. A model whose explicit lookup flags replace the drafter turns it
+    /// off there: the verify window then runs on copied proposals alone, with no drafter weights or rings.
+    virtual bool loads_drafter(const program::CommonOptions& o) const { (void) o; return true; }
     /// False when --route-tail-skip cannot run on more than one card.
     virtual bool route_tail_skip_multi_card() const { return true; }
-    virtual bool checkpoints_inside() const { return false; }
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
     /// The widest window the gate scores on this model; 0 takes what the request asks.

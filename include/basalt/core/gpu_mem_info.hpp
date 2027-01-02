@@ -82,6 +82,16 @@ inline constexpr size_t kPagedRuntimeFloor = size_t(256) << 20;
 size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve,
                                 size_t runtime_floor = kPagedRuntimeFloor);
 
+/// How far WDDM's `runtime_free` falls beyond what is allocated once the card fills up, rounded up. A reading on a card with
+/// room does not show it yet.
+inline constexpr size_t kPagedFullDrop = size_t(512) << 20;
+
+/// What of `paged_free_after_reserve` that fall takes: 0 when `reserve` covers it.
+size_t paged_full_loss(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve);
+
+/// `paged_full_loss` on the current device; 0 where the driver does not page.
+size_t gpu_mem_full_loss(size_t reserve);
+
 /// Device memory available for allocations after setting aside `reserve` bytes of unallocated headroom.
 /// On non-paging platforms, integrated GPUs, or without NVML this is `gpu_mem_info()` minus `reserve`.
 cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_bytes, size_t* total_bytes);

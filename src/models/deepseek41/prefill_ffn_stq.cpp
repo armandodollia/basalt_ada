@@ -55,7 +55,7 @@ bool PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::ve
         const auto& rows = by[(size_t) e];
         if (rows.empty()) continue;
         const core::ExpertTier::Source src = tier_->locate(tl, e);
-        if (src.dev) continue;
+        if (src.dev || (nx_layer_ == il && nx_slot_[(size_t) e] >= 0)) continue;   // on the card, or copied ahead to it
         ++off_card;
         if (!src.pinned || rows.size() > (size_t) kStqCpuRows) continue;
         const kernels::cpu::NativeFmt& fe = tier_->fmt(tl, e);   // one batch takes one kernel family
@@ -89,6 +89,7 @@ bool PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::ve
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
                                cudaStream_t st, std::string& err) {
+    if (!nx_tried_ && T >= prefillp::kStqAheadFrom) take_ahead();
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
@@ -133,6 +134,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         bool peer_on_main = false;
         bool from_ram = true;
     };
+    bool any_nx = false;
     std::vector<ActiveExp> res_small, other, peer_list, ram_list;
     double main_bytes = 0;
     for (int e = 0; e < NE; ++e) {
@@ -148,6 +150,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             return false;
         }
         if (tier_) ae.src = tier_->locate(tl, e);
+        bool nx = false;   // copied ahead: read where it landed, as a staged expert is (a small one by a launch of its own)
+        if (nx_layer_ == il && !ae.src.dev && nx_slot_[(size_t) e] >= 0) {
+            ae.src.dev = nx_buf_ + slot_ * (size_t) nx_slot_[(size_t) e];
+            any_nx = nx = true;
+        }
         if (sp) {
             if (ae.src.peer) {   // the second card's own experts
                 peer_list.push_back(ae);
@@ -176,10 +183,18 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             other.push_back(ae);
             continue;
         }
-        if (ae.src.dev && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
+        if (ae.src.dev && !nx && ae.ne <= kStqFusedRows && stq_v8_max_rows_ >= kStqFusedRows)
             res_small.push_back(ae);
         else
             other.push_back(ae);
+    }
+    if (nx_buf_) {
+        for (int e = 0; e < NE; ++e) rows_seen_[(size_t) tl][(size_t) e] = (uint32_t) by[(size_t) e].size();
+        if (any_nx) {   // the copies ahead have landed before anything reads them
+            cudaStreamWaitEvent(st, nx_ready_, 0);
+            if (dq_st_) cudaStreamWaitEvent(dq_st_, nx_ready_, 0);
+        }
+        nx_layer_ = -1;
     }
     int32_t tok_n = 0;
     auto assign_rows = [&](std::vector<ActiveExp>& list) {
@@ -627,12 +642,49 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         if (!ok) { err = "deepseek41: prompt expert transfer failed"; return false; }
     }
     cudaEventRecord(h_done_[buf], st);
+    if (nx_buf_ && T >= prefillp::kStqAheadFrom) stq_copy_ahead(il, st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         cudaStreamSynchronize(copy_);
         cudaStreamSynchronize(dq_st_);
     }
     weighted_sum_tokens(rows_, map_, w, T, K, n, out, st, peer_acc_dev);
     return true;
+}
+
+// Queues, behind this layer's own copies, the experts of layer il + 1 that only RAM holds: those the last chunk routed
+// there, most rows first, then the tier's order of use, up to the buffer's slots. They cross the bus while the next
+// layer's attention runs, and that layer reads them where they landed.
+void PrefillFfnImpl::stq_copy_ahead(int il, cudaStream_t st) {
+    const int tl = il + 1 - tier_lo_;
+    if (!tier_ || tl >= run_layers_ || (size_t) il + 1 >= m_.pack().experts.size()) return;
+    const std::vector<uint32_t>& seen = rows_seen_[(size_t) tl];
+    const bool history = std::any_of(seen.begin(), seen.end(), [](uint32_t r) { return r != 0; });
+    const int rows = (size_t) tl < layer_tokens_.size() ? layer_tokens_[(size_t) tl] : 0;
+    const std::vector<int> want = prefillp::stq_ahead_pick(
+        seen, prefillp::stq_ahead_count(rows, history),
+        [&](int e) {
+            const core::ExpertTier::Source s = tier_->locate(tl, e);
+            return !s.dev && !s.peer && s.pinned;
+        },
+        [&](int r) { return tier_->ranked(tl, r); });
+    std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
+    if (want.empty()) return;
+    // A call that fails leaves the layer without copies ahead: it stages its experts itself, as before.
+    // this layer's products have read the buffer
+    bool ok = cudaEventRecord(nx_free_, st) == cudaSuccess && cudaStreamWaitEvent(copy_, nx_free_, 0) == cudaSuccess;
+    const ExpertLayer& next = m_.pack().experts[(size_t) il + 1];
+    for (size_t i = 0; ok && i < want.size(); ++i) {
+        const int e = want[i];
+        ok = cudaMemcpyAsync(nx_buf_ + slot_ * i, tier_->locate(tl, e).pinned, (size_t) next.blob_size(e), cudaMemcpyHostToDevice,
+                             copy_) == cudaSuccess;
+        nx_slot_[(size_t) e] = (int16_t) i;
+    }
+    if (!ok || cudaEventRecord(nx_ready_, copy_) != cudaSuccess) {
+        cudaGetLastError();
+        std::fill(nx_slot_.begin(), nx_slot_.end(), (int16_t) -1);
+        return;
+    }
+    nx_layer_ = il + 1;
 }
 
 }  // namespace basalt::models::deepseek41

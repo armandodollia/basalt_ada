@@ -67,6 +67,7 @@ public:
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][rows * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
+    int engram_long_ = 0;               ///< the rows reserve_engram grows it to, counted in bytes() from open
     /// engram_raw holds kMaxChunk rows from open; a longer chunk (ride_chunk) grows it here, the first time one is
     /// planned, so a session that never reads one keeps the smaller buffers. No Engram read may be in flight.
     bool reserve_engram(int rows);

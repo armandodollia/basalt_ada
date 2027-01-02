@@ -94,8 +94,9 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;
-        if (choice.error.empty() && adapter != nullptr && take_cards(true))
-            memory = generate::memory_plan_json(o, *adapter);
+        const bool taken = choice.error.empty() && adapter != nullptr && take_cards(true);
+        if (adapter != nullptr) o.plan_spec = adapter->planned_spec(o);   // the window may follow the cards' mode
+        if (taken) memory = generate::memory_plan_json(o, *adapter);
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;
         std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,

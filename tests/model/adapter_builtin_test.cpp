@@ -178,6 +178,14 @@ int main(int argc, char** argv) {
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
         check(!ds->finish_flags(*o) && o->lossy.empty(), "deepseek41 with no flag is not lossy");
+        {
+            const auto g = ds->make_options();
+            g->spec = 8;
+            g->spec_given = true;
+            g->suffix_draft = 0;
+            g->ngram_draft = 24;
+            check(!ds->finish_flags(*g) && g->spec == 8, "deepseek41 keeps a lookup window with --ngram-draft alone");
+        }
         // the drafter's ranking ranks its own 3 x 128 experts: one file for every pack, one with experts removed too
         const std::string ranking = "deepseek41-dspark-3x128.prof";
         check(ds->shipped_profiles("deepseek41-40x384") == std::vector<std::string>{"deepseek41-40x384.prof", ranking},
@@ -312,6 +320,12 @@ int main(int argc, char** argv) {
         check(rf.think_open == "<ernie:think>" && rf.think_close == "</ernie:think>" &&
                   rf.header.empty() && rf.answer_open.empty(),
               "ernie55 reply_form uses <ernie:think> / </ernie:think>");
+        const auto g = e->make_options();
+        g->spec = 8;
+        g->spec_given = true;
+        g->suffix_draft = 0;
+        g->ngram_draft = 24;
+        check(!e->finish_flags(*g) && g->spec == 8, "ernie55 keeps a lookup window with --ngram-draft alone");
     }
     if (const model::ModelAdapter* mt = model::find_adapter("mistral5")) {
         const program::GpuModes gm = mt->gpu_modes();

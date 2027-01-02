@@ -105,6 +105,23 @@ size_t paged_free_after_reserve(size_t runtime_free, size_t nvml_free, size_t to
     return std::min({after_rt, after_reserve, total});
 }
 
+size_t paged_full_loss(size_t runtime_free, size_t nvml_free, size_t total, size_t reserve) {
+    // the lower figure falls: another process may hold memory that the runtime does not see yet
+    const size_t low = std::min(runtime_free, nvml_free);
+    const size_t full = low > kPagedFullDrop ? low - kPagedFullDrop : 0;
+    return paged_free_after_reserve(runtime_free, nvml_free, total, reserve) -
+           paged_free_after_reserve(full, nvml_free, total, reserve);
+}
+
+size_t gpu_mem_full_loss(size_t reserve) {
+    if (!basalt::platform::gpu_memory_pages() || current_device_integrated()) return 0;
+    size_t rt_free = 0, total = 0, nvml_free = 0, nvml_total = 0;
+    if (cudaMemGetInfo(&rt_free, &total) != cudaSuccess) return 0;
+    // without NVML the whole reserve comes off the runtime's figure (gpu_mem_info_after_reserve), and covers none of the fall
+    if (!nvml_device_memory(nvml_free, nvml_total)) return std::min(rt_free, kPagedFullDrop);
+    return paged_full_loss(rt_free, nvml_free, total, reserve);
+}
+
 cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_bytes, size_t* total_bytes) {
     size_t rt_free = 0, total = 0;
     if (basalt::platform::gpu_memory_pages() && !current_device_integrated()) {

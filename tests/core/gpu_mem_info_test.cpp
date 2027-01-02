@@ -136,6 +136,45 @@ int main() {
     // reserve larger than card free: clamps to 0 without underflow
     check(paged_free_after_reserve(rt_free, (size_t) gib(0.5), card_total, res_700) == 0,
           "WDDM reserve above nvml_free clamps to 0");
+    // the runtime's figure falls once the card is full: what is left then and what is counted for it make up the first reading
+    {
+        const size_t mib = size_t(1) << 20, sized = 20480 * mib, all = 24576 * mib;
+        bool whole = true, needed = true;
+        for (size_t reserve = 0; reserve <= 1024 * mib; reserve += 4 * mib)
+            for (int beside = -1536; beside <= 1024; beside += 64) {   // the card's figure against the runtime's
+                const size_t on_card = (size_t) ((int64_t) sized + beside * (int64_t) mib);
+                const size_t first = paged_free_after_reserve(sized, on_card, all, reserve);
+                const size_t loss = paged_full_loss(sized, on_card, all, reserve);
+                // memory another process holds shows on the card alone at first, and in both figures at the end
+                const size_t end = std::min(sized, on_card) - kPagedFullDrop;
+                whole = whole && first - loss <= paged_free_after_reserve(end, on_card, all, reserve);
+                needed = needed && loss <= kPagedFullDrop && (loss == 0 || first - loss == end - std::min(reserve, kPagedRuntimeFloor));
+            }
+        check(whole, "WDDM full card: the fall is counted at every reserve");
+        check(needed, "WDDM full card: no more than the fall is counted");
+        check(paged_full_loss(sized, sized, all, 256 * mib) == 512 * mib && paged_full_loss(sized, sized, all, 700 * mib) == 68 * mib &&
+                  paged_full_loss(sized, sized, all, 768 * mib) == 0,
+              "WDDM full card: a larger reserve covers it");
+        check(paged_full_loss(sized, sized + 377 * mib, all, 700 * mib) == 445 * mib,
+              "WDDM full card: an idle card's own room is not the runtime's");
+        check(paged_full_loss(100 * mib, 100 * mib, all, 0) == 100 * mib, "WDDM full card: no less than nothing is left");
+        // readings (MiB) before and after a cache was mapped: the runtime's, the card's, then both again
+        const double read[][4] = {{20014.0, 19774.7, 2224.7, 2490.7},   // other programs hold more than the driver withholds
+                                  {20014.0, 20007.3, 2224.7, 2723.3},   // about as much
+                                  {20014.0, 19345.3, 1552.7, 2061.3},   // a second process, which the runtime sees only at the end
+                                  {20014.0, 18641.6, 848.7, 1357.6}};
+        const double cache = 17280, stray = 5;   // what the card's figure loses beside the cache
+        bool measured = true;
+        for (const auto& r : read)
+            for (size_t reserve : {0, 128, 256, 512, 700, 1024}) {
+                const auto left = [&](double runtime, double card) {
+                    return (double) paged_free_after_reserve((size_t) (runtime * mib), (size_t) (card * mib), all, reserve * mib) / mib;
+                };
+                const double loss = (double) paged_full_loss((size_t) (r[0] * mib), (size_t) (r[1] * mib), all, reserve * mib) / mib;
+                measured = measured && left(r[0], r[1]) - cache - loss <= left(r[2], r[3]) + stray;
+            }
+        check(measured, "WDDM full card: the readings leave what was counted");
+    }
     // nvml_free above total: clamped to total before subtracting reserve
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");

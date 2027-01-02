@@ -176,9 +176,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     CommonOptions& o = *out;
     // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
-    if (adapter != nullptr && o.gpu_plan) {
-        o.plan_spec = adapter->planned_spec(o);
-    } else if (adapter != nullptr) {
+    if (adapter != nullptr && !o.gpu_plan) {
         // The pre-scan can see a different path when a flag consumes a model-looking argument.
         std::string ferr;
         if (file.path() != o.model && (!file.open(o.model, ferr, true) || !file.load_meta(ferr))) {
@@ -196,8 +194,8 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     }
     // Batched serving reads a prompt on its own thread while verify windows run.  A lazy kernel load on that thread
     // synchronizes the context and can wait on a window kernel that waits on the load, so batched serving of a model that
-    // reads beside windows loads every kernel up front.  An explicit CUDA_MODULE_LOADING wins.
-    if (o.serve && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set) {
+    // reads beside windows loads every kernel up front; the dry run reads none.  An explicit CUDA_MODULE_LOADING wins.
+    if (o.serve && !o.gpu_plan && o.batch >= 2 && (adapter == nullptr || adapter->reads_beside(o)) && !module_loading_set) {
         basalt::platform::set_env("CUDA_MODULE_LOADING", "EAGER");
         // CUDA otherwise finalizes the engine and cuBLAS binaries on one CPU thread. Bound the work
         // to the process's physical cores and stop at eight, where startup stopped improving.

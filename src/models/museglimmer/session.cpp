@@ -289,7 +289,7 @@ bool Session::init(std::string& err) {
             }
         }
         if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err, false)) == 0) return false;
-        size_t full_next = 0, ring_next = 0;
+        size_t full_next = 0, ring_next = 0, dev_next = 0;
         for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
             SegKv& c = caches_[(size_t) l];
             if (g_.swa[(size_t) l]) {
@@ -301,9 +301,22 @@ bool Session::init(std::string& err) {
                 const int64_t cb = (int64_t) full[full_next];
                 c.cap = m_.context();
                 if (g_.hierarchical) {
+                    // a chunk's summaries are contiguous, so the stride is that of the block they are cut from: a layer in
+                    // host memory has two columns of its own, one on the card shares the interleaved cells
                     const int step = zha::summary_step(g_.n_kv);
-                    auto* ks = static_cast<uint8_t*>(full_at.front()) + full_next * step * zha::chunk;
-                    const auto& a = m_.hierarchy().bind(l, ks, ks + step * zha::chunk, (int) full_cs);
+                    const bool host = m_.layer_host_vmm(l);
+                    uint8_t *ks, *vs;
+                    int64_t cs = step;
+                    if (host) {
+                        ks = static_cast<uint8_t*>(full_at[full_next]);
+                        vs = static_cast<uint8_t*>(full_at[full_next + 1]);
+                    } else {
+                        cs = full_cs ? full_cs : dev_cs;
+                        ks = static_cast<uint8_t*>(full_cs ? full_at.front() : dev_at.front()) + dev_next * step * zha::chunk;
+                        vs = ks + step * zha::chunk;
+                        dev_next += 2;
+                    }
+                    const auto& a = m_.hierarchy().bind(l, ks, vs, (int) cs);
                     c.k = a.k, c.v = a.v, c.cs = c.vcs = a.stride;
                     full_next += 2;
                 } else {

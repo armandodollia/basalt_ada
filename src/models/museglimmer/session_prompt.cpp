@@ -54,6 +54,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     mirrored_ = std::min<int64_t>(mirrored_, r.pos);
+    cells_valid_ = std::min(cells_valid_, r.pos);
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     if (ds_) ds_->rewind(r.pos);   // even an interrupted read supersedes the last offer
@@ -73,7 +74,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         m_.pair_encoder().release();
     }
     std::vector<PromptPath::PictureRows> pics;    // the piece's
-    for (int t0 = 0; t0 < r.n_tokens;) {
+    int t0 = 0;
+    while (t0 < r.n_tokens) {
         // Drain a chunk already started on the first card, but never start another after a stop.
         const bool stop = r.stop && r.stop();
         if (stop && !staged) break;
@@ -123,13 +125,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         t0 += n;
         if (r.progress && (n > kRows || windows % 64 == 0 || t0 == r.n_tokens)) {
-            cudaStreamSynchronize(stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             r.progress(t0);
         }
         if (stop) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     if (m_.kv_host_vmm()) sh_->prompt.free_kv_prefetch();
+    if (cells_valid_ == r.pos) cells_valid_ += t0;
     stale_ = false;
     return {};
 }
@@ -493,6 +496,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
     m_.pair_encoder().release();
     mirrored_ = std::min<int64_t>(mirrored_, pos);
+    cells_valid_ = std::min(cells_valid_, pos);
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     stale_ = true;   // until the rows are in
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
@@ -516,6 +520,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     }
     head_rows_ = 0;   // no logits for these rows
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the picture failed"};
+    if (cells_valid_ == pos) cells_valid_ += n_rows;
     stale_ = false;
     return {};
 }

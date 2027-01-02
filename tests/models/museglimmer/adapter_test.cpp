@@ -66,15 +66,56 @@ int main(int argc, char** argv) {
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
-        program::CommonOptions o;   // no pack: no drafter, so --spec falls back to plain decode
+        program::CommonOptions o;   // no pack: no drafter, so a lookup window opens when either lookup is on
         o.spec = 16, o.spec_given = true;
-        check(!a->finish_flags(o).has_value() && o.spec == 0, "--spec 16 without a drafter turns off");
+        check(!a->finish_flags(o).has_value() && o.spec == 16 && a->planned_spec(o) == 16,
+              "--spec 16 without a drafter keeps a prompt-lookup window (suffix lookup on by default)");
+        program::CommonOptions p;   // --suffix-draft 0 and --ngram-draft 0: no lookup, so --spec off
+        p.spec = 16, p.spec_given = true, p.suffix_draft = 0, p.ngram_draft = 0;
+        check(!a->finish_flags(p).has_value() && p.spec == 0 && a->planned_spec(p) == 0,
+              "--spec 16 without a drafter and both lookups 0 turns off");
+        program::CommonOptions n;   // --ngram-draft 24 --spec 8: the n-gram lookup opens the window without --suffix-draft
+        n.spec = 8, n.spec_given = true, n.suffix_draft = 0, n.ngram_draft = 24, n.serve = true;
+        check(!a->finish_flags(n).has_value() && n.spec == 8 && a->planned_spec(n) == 8,
+              "--spec 8 with --ngram-draft 24 and no drafter keeps the lookup window without --suffix-draft");
+        program::CommonOptions q;
+        q.spec = 1, q.spec_given = true;
+        check(!a->finish_flags(q).has_value() && q.spec == 1 && a->planned_spec(q) == 0,
+              "--spec 1 stays plain decode");
         o.kv = "nvfp4";
         check(!a->finish_flags(o).has_value() && o.kv == "nvfp4", "--kv nvfp4 is taken");
         o.kv = "k8v5";
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
+    }
+    {
+        program::CommonOptions d;   // an explicit lookup flag runs lookup-only: the drafter the pack carries is not loaded
+        d.spec = 16, d.spec_given = true;
+        check(a->loads_drafter(d), "--spec 16 alone keeps the pack's drafter");
+        d.ngram_draft = 24;
+        check(!a->loads_drafter(d), "--ngram-draft 24 runs lookup-only, no drafter loaded");
+        program::CommonOptions d2;
+        d2.spec = 16, d2.spec_given = true, d2.suffix_draft_given = true, d2.suffix_draft = 3;
+        check(!a->loads_drafter(d2), "--suffix-draft 3 given explicitly runs lookup-only");
+        program::CommonOptions d3;
+        d3.spec = 16, d3.spec_given = true, d3.suffix_draft_given = true, d3.suffix_draft = 0;
+        check(a->loads_drafter(d3), "--suffix-draft 0 keeps the pack's drafter");
+    }
+    {
+        // direct generation has no lookup producer: the lookup-only flags are refused without --serve
+        program::CommonOptions g;
+        g.spec = 16, g.spec_given = true, g.ngram_draft = 24;
+        check(a->finish_flags(g).value_or(0) == 2, "--ngram-draft without --serve is refused");
+        program::CommonOptions g2;
+        g2.spec = 16, g2.spec_given = true, g2.suffix_draft_given = true, g2.suffix_draft = 3;
+        check(a->finish_flags(g2).value_or(0) == 2, "an explicit --suffix-draft without --serve is refused");
+        program::CommonOptions g3;
+        g3.spec = 16, g3.spec_given = true, g3.ngram_draft = 24, g3.gpu_plan = true;
+        check(!a->finish_flags(g3).has_value(), "a --gpu-plan dry run takes the lookup flags without --serve");
+        program::CommonOptions g4;
+        g4.spec = 16, g4.spec_given = true, g4.ngram_draft = 24, g4.serve = true;
+        check(!a->finish_flags(g4).has_value() && g4.spec == 16, "--ngram-draft 24 with --serve is accepted");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

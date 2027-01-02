@@ -285,6 +285,28 @@ int main() {
             CHECK(areads.wait(err));
         }
     }
+    // Half-page-offset multi-piece reads whose destination shares the blob's page offset land middle
+    // pieces directly in place while staging only the partial head and tail pages.
+    {
+        const uint64_t align = basalt::platform::DirectFile::alignment();
+        const uint64_t half = align / 2;
+        const size_t blob_bytes = (2u << 20) + (size_t) half;
+        auto* raw = static_cast<uint8_t*>(basalt::platform::alloc_aligned(blob_bytes + 2 * align, align));
+        CHECK(raw != nullptr);
+        if (raw != nullptr) {
+            std::memset(raw, 0x5a, blob_bytes + 2 * align);
+            uint8_t* dst = raw + half;
+            const uint64_t off = (1u << 20) + half;
+            FileReads::ReadState st{};
+            reads.start({{off, blob_bytes, dst, &st}});
+            CHECK(reads.wait_one(st, err));
+            CHECK(reads.wait(err));
+            CHECK(std::memcmp(dst, data.data() + off, blob_bytes) == 0);
+            for (uint64_t i = 0; i < half; ++i) CHECK(raw[i] == 0x5a);
+            for (uint64_t i = 0; i < half; ++i) CHECK(dst[blob_bytes + i] == 0x5a);
+            basalt::platform::free_aligned(raw);
+        }
+    }
     basalt::platform::close_fd(afd);
     std::remove(apath.c_str());
     basalt::platform::close_fd(fd);

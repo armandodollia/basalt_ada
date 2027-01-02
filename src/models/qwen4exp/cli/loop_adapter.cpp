@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <cuda_runtime.h>
@@ -282,8 +283,8 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
         return false;
     }
 
-    if (json_passes < 2 || json_passes > 3) {
-        error = "loop adapter num_passes must be 2 or 3";
+    if (json_passes < 2 || json_passes > 6) {
+        error = "loop adapter num_passes must be in 2..6";
         return false;
     }
     int num_passes = (int) json_passes;
@@ -341,6 +342,12 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
     int64_t n_gdn_virt = 0, n_qsa_virt = 0;
     if (!LoopAdapter::build_schedule(g.n_layers, g.qsa_interval, core_start, core_end, num_passes, mixer_layers,
                                      steps, n_gdn_virt, n_qsa_virt, error)) {
+        return false;
+    }
+    if (n_qsa_virt > basalt::kernels::kQsaCommitMaxLayers) {
+        error = "loop schedule requires " + std::to_string(n_qsa_virt) +
+                " virtual QSA layers, exceeding kQsaCommitMaxLayers (" +
+                std::to_string(basalt::kernels::kQsaCommitMaxLayers) + ")";
         return false;
     }
 

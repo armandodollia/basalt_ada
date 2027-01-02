@@ -391,8 +391,8 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
-  # Both programs test a Linux-only surface: the cgroup quota files and the Linux affinity backend's headers.
-  # Neither exists on Windows, so neither is built or run there.
+  # These programs test a Linux-only surface: the cgroup quota files and the headers of the Linux affinity and block device code.
+  # None of it exists on Windows, so they are not built or run there.
   if(NOT WIN32)
     add_executable(cpu_quota_test tests/kernels/cpu/cpu_quota_test.cpp)
     target_link_libraries(cpu_quota_test PRIVATE kernels_cpu)
@@ -401,6 +401,9 @@ if(BUILD_TESTING)
     target_include_directories(pool_affinity_test PRIVATE src/platform)
     target_link_libraries(pool_affinity_test PRIVATE kernels_cpu)
     basalt_cpu_test(NAME pool_affinity_test COMMAND pool_affinity_test)
+    add_executable(block_device_linux_test tests/platform/block_device_linux_test.cpp)
+    target_include_directories(block_device_linux_test PRIVATE src/platform)
+    basalt_cpu_test(NAME block_device_linux_test COMMAND block_device_linux_test)
   endif()
   # one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
   # the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs

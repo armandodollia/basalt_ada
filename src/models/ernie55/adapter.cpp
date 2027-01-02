@@ -88,12 +88,14 @@ public:
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);
         const bool drafter = opened && file.find("dspark") != nullptr;
+        // either prompt lookup on (suffix or n-gram pool) opens a lookup window with no drafter
+        const bool lookup = o.suffix_draft > 0 || o.ngram_draft > 0;
         if (!o.spec_given) {
-            o.spec = (drafter || o.suffix_draft > 0) ? kDsparkBlock + 1 : 0;
+            o.spec = (drafter || lookup) ? kDsparkBlock + 1 : 0;
             if (opened && !drafter)
                 basalt::log::info("basalt ernie55", "no dspark section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && !lookup) {
             basalt::log::warn("basalt ernie55", "--spec %d off: the pack has no dspark section", o.spec);
             o.spec = 0;
         }

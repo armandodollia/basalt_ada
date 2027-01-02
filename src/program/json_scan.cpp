@@ -33,10 +33,12 @@ bool Scan::finish_escaped_str(std::string& out) {
                 uint32_t v = 0;
                 if (!hex4(v)) return false;
                 if (v >= 0xD800 && v < 0xDC00 && n - i >= 2 && data[i] == '\\' && data[i + 1] == 'u') {
+                    const size_t save = i;
                     i += 2;
                     uint32_t lo = 0;
                     if (!hex4(lo)) return false;
-                    v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    if (lo >= 0xDC00 && lo < 0xE000) v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                    else i = save;
                 }
                 put_utf8(out, v);
                 break;
@@ -102,8 +104,9 @@ bool Scan::integer(int64_t& v) {
         acc = acc * 10u + d;
         ++i;
     }
+    if (i == b) return false;
     v = (int64_t) acc;
-    return i > b;
+    return true;
 }
 
 }  // namespace basalt::program::json

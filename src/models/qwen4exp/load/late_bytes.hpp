@@ -5,13 +5,15 @@
 
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::generate {
 
-/// The start's facts after its sessions, before its cache.
+/// The start's facts after its sessions, before its cache. Every ask takes the lone windows' widths from the options.
 struct LateAsk {
+    LateAsk(const Options& o, bool block_drafter);
     const basalt::core::ModelGeometry* g = nullptr;
     const basalt::core::NativeHead::Form* head = nullptr;   ///< the native head's form; null without one
     int64_t n_vocab = 0;
@@ -23,6 +25,8 @@ struct LateAsk {
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
+    int solo_rows;               ///< a lone sequence's widest window (cli::solo_graph_rows): one graph a width
+    int slots;                   ///< the slots (Options::batch): with one, the home session's graphs stay within one glue tile
     bool gdn_fold = false;       ///< the batch windows fold the GDN commit (Verifier::fold_rule)
     int64_t checkpoint_layers = 0;   ///< the first card's layers with a prompt cache (its spare running state); 0: none
     uint64_t draft_bind = 0;     ///< the drafter's bind (MtpDrafter, Dflash2Drafter, DmtpDrafter::bind_bytes)
@@ -32,6 +36,19 @@ struct LateAsk {
 
 /// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).
 uint64_t window_bytes(const LateAsk& a, int rows);
+
+/// What the late allocations at `rows` window rows take beyond those at none, the batch windows' graphs aside: the buffers
+/// and the solo graphs of the widths past one glue tile. The rows a cache leaves room for are priced with it.
+uint64_t window_room(const LateAsk& a, int rows);
+
+/// What the card still takes from the experts once the window's rows are chosen, for rows nobody asked for (0 for a given
+/// --spec, which asks for the room at the start alone): the K/V up to the end of the context (`kv_unbacked`), the graph room
+/// a grow leaves free beside the reserve (`batch_kernels`: the slots' windows run on them), the mapping of the most host
+/// memory the start may lock, the RAM copy of the experts (`expert_bytes` whole) and the checkpoint pool (`checkpoint` each),
+/// what a paging driver withholds from a full card (`paged`: core::paged_full_loss at the reserve the start keeps) and what the
+/// home session's graphs take past their charge.
+int64_t room_after_rows(const Options& o, uint64_t kv_unbacked, bool batch_kernels, uint64_t expert_bytes, uint64_t checkpoint,
+                        uint64_t paged);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
 struct LateBytes {

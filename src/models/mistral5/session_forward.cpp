@@ -209,16 +209,31 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
+        const int cut = mark_rows_;
+        if (cut > 0) {   // the history at the mark, from the inputs before they are prepared in place
+            const size_t hist = (size_t) (s.conv - 1) * cc;
+            float* kept = rec_in_ + (size_t) b.state * hist;
+            cudaMemcpyAsync(kept, cst, hist * 4, cudaMemcpyDeviceToDevice, stream_);
+            gdp_conv_commit(w.proj, P, 0, kept, 1, cut, s, stream_);
+        }
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
         void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
         const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
-        const bool tc_used = tc_scr && gdp_scan_tc_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
-        if (prompt_) prompt_->note_gdp_tc(tc_used);
-        if (!tc_used) {
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        const auto scan = [&](int r0, int n) {
+            const float* in = w.proj + (size_t) r0 * P;
+            float *rec = ab + (size_t) r0 * lab, *out = w.go + (size_t) r0 * s.out_cols();
+            const bool tc_used = tc_scr && gdp_scan_tc_prompt(in, P, rec, lab, st, st, n, s, out, stream_, tc_scr, tc_bytes);
+            if (prompt_) prompt_->note_gdp_tc(tc_used);
+            if (tc_used) return;
+            gdp_gram(in, P, rec, lab, n, s, stream_);
+            gdp_scan_prompt(in, P, rec, lab, st, st, n, s, out, stream_);
+        };
+        if (cut > 0) {
+            scan(0, cut);
+            cudaMemcpyAsync(gs_win_ + (size_t) b.state * sf, st, sf * 4, cudaMemcpyDeviceToDevice, stream_);
         }
+        if (cut < rows) scan(cut, rows - cut);
     }
     const bool chunk = w.prompt_rows(rows);
     gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, touched(w, At::Out) ? w.go : nullptr,

@@ -207,13 +207,16 @@ public:
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
-        left_rows_ = cut_ > pos0;
+        stop_ = yl > 0 && rows_after >= 0 ? pos0 + n + rows_after : -1;
+        // the last layer starts latest: it can leave rows short where skip_layer() runs them all
+        left_rows_ = std::max(cut_, stop_ >= 0 ? prefillp::far_below(stop_, g_.n_layers, g_.n_layers - 1, kWindow) : 0) > pos0;
         return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                         const model::PrefillCallbacks& callbacks) override {
         cancel_ahead();
         cut_ = 0;
+        stop_ = -1;
         left_rows_ = false;
         return run_rows(nullptr, rows, n, pos0, hist, err, callbacks);
     }
@@ -386,6 +389,20 @@ public:
     }
 
     int capacity() const override { return cap_; }
+
+    void forget_rows() override {
+        for (int c = 0; c < nc_; ++c)
+            if (cd_[c].ffn) cd_[c].ffn->forget_rows();
+    }
+
+    bool drop_ahead() override {
+        bool any = false;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(dev_[c]);
+            if (cd_[c].ffn && cd_[c].ffn->drop_ahead()) any = true;
+        }
+        return any;
+    }
 
     void detach() override {
         sync_streams();
@@ -596,6 +613,7 @@ private:
     EngramReads ahead_;
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
+    int64_t stop_ = -1;   ///< the position after a read's last row (-1: the read runs every row)
     bool left_rows_ = false;
     static constexpr size_t kEngramThreads = 8;
 
@@ -725,13 +743,23 @@ private:
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
         const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
+        // The first row whose output layer `il` owes the next one. Each layer reads one window further back than the one after
+        // it, so past yl each starts a window later than the one before.
+        const auto first_out = [&](int il) -> int {
+            if (yl <= 0 || il < yl) return 0;
+            return prefillp::first_out(stop_, g_.n_layers, il, kWindow, pos0, cut, T);
+        };
+        int n_run = yl > 0 ? yl + 1 : g_.n_layers;
+        while (n_run < g_.n_layers && first_out(n_run - 1) < T) ++n_run;
         // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
-        // attention has written the cache, the chunk is done. A dump still gets all of it.
-        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+        // attention has written the cache, the chunk is done. A dump runs its experts too.
+        int n_ffn = n_run - (n_run == g_.n_layers && dump_dir_.empty() ? 1 : 0);
+        if (first_out(n_ffn - 1) == T) --n_ffn;
+        // the drafter takes the same rows of every tapped layer: those the last layer has, none when it does not run
+        const int tap0 = first_out(g_.n_layers - 2);
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - first_out((int) il);
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
@@ -839,12 +867,13 @@ private:
                 if (!stage_ahead(il)) return false;
             }
 
-            // past layer yl only the rows from the cut on; at it every row reaches the attention sublayer's input
-            const int r0 = yl > 0 && il > yl ? cut : 0;
-            const int r1 = yl > 0 && il >= yl ? cut : 0;
-            const int Ta = T - r0, Tf = T - r1;
+            // past layer yl only the rows the layer before put out; at it every row reaches the attention sublayer's input
+            const int r0 = yl > 0 && il > yl ? first_out(il - 1) : 0;
+            const int r1 = il == yl ? cut : r0;
+            const int rf = first_out(il);   // the FFN runs only the rows the next layer reads
+            const int Ta = T - r0, Tk = T - r1, Tf = T - rf;
             if (cd.ffn && il < n_ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
-            if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
+            if (layer_tap) layer_tap(il, cd.x + (size_t) tap0 * 4 * n, T - tap0, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
@@ -857,38 +886,38 @@ private:
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);
             if (il == yl && cut > 0 && !op_[card]->compress_batch(il, pos0, cut, cd.normed, st, err)) return fail(err);
-            if (Tf > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tf, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
+            if (Tk > 0 && !op_[card]->attention_batch(il, pos0 + r1, Tk, tokens + r1, cd.normed + (size_t) r1 * n, cd.attn + (size_t) r1 * n, (int) n, st, err))
                 return fail(err);
             cudaEventRecord(ev_[(size_t) il * 3 + 1], st);
             if (Tf > 0 && il < n_ffn) {
-                dump_rows("attn_out", il, pos0 + r1, Tf, cd.attn + (size_t) r1 * n, n, card);
-                hc_post(cd.attn + (size_t) r1 * n, cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
+                dump_rows("attn_out", il, pos0 + rf, Tf, cd.attn + (size_t) rf * n, n, card);   // the rows that are whole
+                hc_post(cd.attn + (size_t) rf * n, cd.x + (size_t) rf * 4 * n, cd.coef_a + (size_t) rf * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) rf * 4 * n, st);
 
                 // FFN sublayer
                 float* coef_f = cd.coef_f[il & 1];   // consecutive layers alternate the card's two mixes
-                hc_mixes_prompt(cd.x + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
-                                wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
-                hc_pre_rms_norm(cd.x + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                nullptr, cd.normed + (size_t) r1 * n, st);
+                hc_mixes_prompt(cd.x + (size_t) rf * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
+                                wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) rf * kHcCoef, st);
+                hc_pre_rms_norm(cd.x + (size_t) rf * 4 * n, cd.coef_a + (size_t) rf * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
+                                nullptr, cd.normed + (size_t) rf * n, st);
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
-                const float* nx = cd.normed + (size_t) r1 * n;
+                const float* nx = cd.normed + (size_t) rf * n;
                 route_tokens(m_, il, nx, bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st, Tf >= 256 && n % 32 == 0);
                 if (cd.ffn) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
-                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->routed_experts_batch(il, pos0 + rf, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
+                    if (!op_[card]->shared_expert_batch(il, pos0 + rf, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
                 }
-                dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
-                dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
+                dump_rows("ffn_moe_out", il, pos0 + rf, Tf, cd.moe, n, card);
+                dump_rows("ffn_shexp", il, pos0 + rf, Tf, cd.sh, n, card);
                 add(cd.moe, cd.sh, cd.sum, (int) (Tf * n), st);
-                hc_post(cd.sum, cd.x + (size_t) r1 * 4 * n, coef_f + (size_t) r1 * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) r1 * 4 * n, st);
-                op_[card]->adapt_chunk(il, At::Stream, cd.x + (size_t) r1 * 4 * n, cd.x + (size_t) r1 * 4 * n, Tf, st);
-                dump_rows("l_out", il, pos0 + r1, Tf, cd.x + (size_t) r1 * 4 * n, 4 * n, card);
+                hc_post(cd.sum, cd.x + (size_t) rf * 4 * n, coef_f + (size_t) rf * kHcCoef, kHcCoef, Tf, (int) n, cd.x + (size_t) rf * 4 * n, st);
+                op_[card]->adapt_chunk(il, At::Stream, cd.x + (size_t) rf * 4 * n, cd.x + (size_t) rf * 4 * n, Tf, st);
+                dump_rows("l_out", il, pos0 + rf, Tf, cd.x + (size_t) rf * 4 * n, 4 * n, card);
                 pre_prev = coef_f;
             }
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);

@@ -574,25 +574,33 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.others = rt_.batch_running();
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             std::optional<ConvCheckpoint> pass;
-            if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
-                root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
-                document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
-                                   runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+            const auto keep = [&](int64_t pos, ConvCheckpoint::Source source, const basalt::core::RunningState& st, std::string& error) {
+                const size_t bytes = st.bytes();
+                runtime_.ckd_finish();
+                try {
+                    pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
+                    pass->state_a.resize(bytes);
+                } catch (const std::bad_alloc&) {
+                    pass.reset();
+                    return true;   // the extra checkpoint is optional
+                }
+                pass->source = source;
+                std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
+                return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+            };
+            if (at < root_inside && root_inside < end && !runtime_.touch_check(root_inside, ConvCheckpoint::kRoot)) {
+                pr.checkpoint_at = root_inside;
                 pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
-                    if (pass || !document_pass(pos, end)) return true;
-                    const size_t bytes = st.bytes();
-                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
-                    runtime_.ckd_finish();
-                    try {
-                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
-                        pass->state_a.resize(bytes);
-                    } catch (const std::bad_alloc&) {
-                        pass.reset();
-                        return true;   // the extra checkpoint is optional
-                    }
-                    pass->source = ConvCheckpoint::kPeriodic;
-                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
-                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                    return keep(pos, ConvCheckpoint::kRoot, st, error);
+                };
+            } else if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
+                       root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
+                       document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
+                                          runtime_.conversations->enabled(), runtime_.disk.enabled())) {
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    return pass || !document_pass(pos, end) ||
+                           !runtime_.capture_admit(st.bytes() + pos * sizeof(int32_t), runtime_.untiered_park_floor()) ||
+                           keep(pos, ConvCheckpoint::kPeriodic, st, error);
                 };
             }
             bool failed = false;
@@ -611,6 +619,11 @@ Flow SessionRequest::read_to(int64_t to) {
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
                 at = end;
+                // a chunk that ended right at the system prompt's end: its state is the running one
+                if (r.ok() && at == root_inside && !rt_.checkpoint_at(at, ConvCheckpoint::kRoot, ids)) {
+                    emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+                    return Flow::error;
+                }
                 if (as_text) pass_blocks(true);
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
@@ -840,8 +853,12 @@ bool SessionRequest::yield_admission() {
     runtime_.ckd_finish();
     BSlot& sb = runtime_.bs[(size_t) b];
     auto sfx = std::move(sb.sfx);
+    auto ng = std::move(sb.ng);
+    auto nbuf = std::move(sb.nbuf);
     sb = BSlot{};
     sb.sfx = std::move(sfx);
+    sb.ng = std::move(ng);
+    sb.nbuf = std::move(nbuf);
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
     sb.adapter = runtime_.adapter_cached;

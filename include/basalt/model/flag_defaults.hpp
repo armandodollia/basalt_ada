@@ -49,6 +49,7 @@ inline constexpr int64_t turn_token = -1;
 inline constexpr int64_t tail_role_token = -1;
 inline constexpr int64_t short_read = 64;
 inline constexpr int suffix_draft = 3;
+inline constexpr int ngram_draft = 0;
 inline constexpr int spec = 0;
 inline constexpr int draft_experts = 32;
 inline constexpr int mtp_max_t = 0;

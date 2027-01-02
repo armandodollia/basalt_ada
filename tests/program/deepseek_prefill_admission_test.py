@@ -50,6 +50,39 @@ def resume_beside_short(eng, prompt, short, at):
     return tokens
 
 
+def other_prompt_after_yield(args, extra):
+    """A parked read has left out rows only its own end never reads: another prompt with the same start must not go on from it."""
+    if "--no-prompt-skip" in extra:
+        print("--no-prompt-skip: a parked read leaves nothing out, so another prompt may go on from it", flush=True)
+        return
+    words = [100 + (i * 7919) % 20011 for i in range(20000)]
+    with tempfile.TemporaryDirectory(prefix="deepseek_admission_") as tmp:
+        eng = Engine([args.engine, "--model", args.model, "--serve", "--max-running", "2", "--prompt-cache", "4",
+                      "--max-context", "40000", "--spec", "0", *extra], Path(tmp) / "engine.log")
+        try:
+            solo(eng, 0, words[-40:])
+            eng.send("BGEN 1 8 temperature=0 " + ",".join(map(str, words)))
+            asked, at = False, -1
+            while True:
+                f = eng.read().split()
+                if f[0] == "PP" and int(f[1]) >= 4096 and not asked:
+                    eng.send("BYIELD 1")
+                    asked = True
+                elif f[0] == "YIELDED":
+                    at = int(f[2])
+                elif f[0] == "BADM":
+                    break
+            assert 0 < at < len(words) - 1, at
+            other = words[:at] + words[-40:]
+            reused, warm = solo(eng, 1, other)
+            assert reused < at, f"another prompt went on from the parked read at {at}: {warm}"
+            _, cold = solo(eng, 0, other)
+            assert warm == cold, (warm, cold)
+            print(f"parked at {at}; another prompt reused {reused}; warm {warm} cold {cold}", flush=True)
+        finally:
+            eng.stop()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("engine")
@@ -103,6 +136,7 @@ def main():
             raise
         finally:
             eng.stop()
+    other_prompt_after_yield(args, extra)
     print("deepseek_prefill_admission_test: PASS", flush=True)
     return 0
 

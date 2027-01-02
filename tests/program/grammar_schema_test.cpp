@@ -618,7 +618,7 @@ static void test_schema_dos_limits() {
         s += "}}";
         CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
     }
-    // 2. Many optional properties (10000 -> iterative rest chain + rule limit, no stack overflow)
+    // 2. Many optional properties (10000 -> iterative rest chain, no stack overflow; 20000 -> node build limit)
     {
         std::string s = "{\"type\":\"object\",\"properties\":{";
         for (int i = 0; i < 10000; ++i) {
@@ -626,7 +626,50 @@ static void test_schema_dos_limits() {
             s += "\"p" + std::to_string(i) + "\":{\"type\":\"string\"}";
         }
         s += "}}";
+        CHECK(!json_schema_to_gbnf(s, err).empty());
+    }
+    {
+        std::string s = "{\"type\":\"object\",\"properties\":{";
+        for (int i = 0; i < 20000; ++i) {
+            if (i > 0) s += ",";
+            s += "\"p" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        s += "}}";
         CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
+    }
+    // Large tool list between 2 MiB and 4 MiB parses under the shared converter/parser limits
+    {
+        auto make_tools = [](int n_tools) {
+            std::string s = "[";
+            for (int i = 0; i < n_tools; ++i) {
+                s += (i ? ",{\"name\":\"tool_" : "{\"name\":\"tool_") + std::to_string(i) +
+                     "\",\"parameters\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{";
+                for (int k = 0; k < 12; ++k) {
+                    s += (k ? ",\"" : "\"") + std::string("long_parameter_name_prefix_value_") + std::to_string(k) +
+                         "\":{\"type\":\"string\"}";
+                }
+                s += "},\"required\":[\"long_parameter_name_prefix_value_0\",\"long_parameter_name_prefix_value_1\","
+                     "\"long_parameter_name_prefix_value_2\",\"long_parameter_name_prefix_value_3\","
+                     "\"long_parameter_name_prefix_value_4\"]}}";
+            }
+            return s + "]";
+        };
+        const std::string gbnf = tool_call_gbnf(make_tools(200), {}, err);
+        CHECK(!gbnf.empty() && gbnf.size() > (2u << 20) && gbnf.size() <= (4u << 20));
+        const auto g = Grammar::parse(gbnf, err);
+        CHECK(g != nullptr);
+        const std::string call =
+            "<tool_call>\n<function=tool_0>\n"
+            "<parameter=long_parameter_name_prefix_value_0>\na\n</parameter>\n"
+            "<parameter=long_parameter_name_prefix_value_1>\nb\n</parameter>\n"
+            "<parameter=long_parameter_name_prefix_value_2>\nc\n</parameter>\n"
+            "<parameter=long_parameter_name_prefix_value_3>\nd\n</parameter>\n"
+            "<parameter=long_parameter_name_prefix_value_4>\ne\n</parameter>\n"
+            "</function>\n</tool_call>";
+        CHECK(g && call_ok(g, call));
+        // Exceeding the 4 MiB limit returns an error instead of throwing out of tool_call_gbnf
+        err.clear();
+        CHECK(tool_call_gbnf(make_tools(320), {}, err).empty() && !err.empty());
     }
     // Not a limit case: an agent's tool list, twelve tools of fifty bounded lists, shares the rules its repetitions unroll to
     {

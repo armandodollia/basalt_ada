@@ -95,9 +95,11 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
 std::string SchemaConverter::Impl::add_rule(const std::string& name, const std::string& rule) {
     std::string esc_name = sanitize(name);
     if (rules.find(esc_name) == rules.end()) {
-        grammar_bytes_ += esc_name.size() + rule.size() + 6;
-        if (rules.size() + 1 > kMaxGrammarRules || grammar_bytes_ > kMaxGrammarBytes)
+        const size_t add_bytes = esc_name.size() + rule.size() + 6;
+        if (rules.size() >= kMaxGrammarRules || grammar_bytes_ >= kMaxGrammarBytes ||
+            add_bytes > kMaxGrammarBytes - grammar_bytes_)
             throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
+        grammar_bytes_ += add_bytes;
         rules[esc_name] = rule;
         return esc_name;
     }
@@ -106,9 +108,11 @@ std::string SchemaConverter::Impl::add_rule(const std::string& name, const std::
     while (rules.find(esc_name + std::to_string(i)) != rules.end() && rules[esc_name + std::to_string(i)] != rule) i++;
     std::string key = esc_name + std::to_string(i);
     if (rules.find(key) == rules.end()) {
-        grammar_bytes_ += key.size() + rule.size() + 6;
-        if (rules.size() + 1 > kMaxGrammarRules || grammar_bytes_ > kMaxGrammarBytes)
+        const size_t add_bytes = key.size() + rule.size() + 6;
+        if (rules.size() >= kMaxGrammarRules || grammar_bytes_ >= kMaxGrammarBytes ||
+            add_bytes > kMaxGrammarBytes - grammar_bytes_)
             throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
+        grammar_bytes_ += add_bytes;
     }
     rules[key] = rule;
     return key;
@@ -146,14 +150,17 @@ std::string SchemaConverter::Impl::generate_union_rule(const std::string& name, 
 
 std::string SchemaConverter::Impl::visit_pattern(const std::string& pattern, const std::string& name) {
     auto rules_snapshot = rules;
+    const size_t bytes_snapshot = grammar_bytes_;
     try {
         return pattern_to_rule(pattern, name);
     } catch (const unsupported_pattern&) {
         rules = std::move(rules_snapshot);
+        grammar_bytes_ = bytes_snapshot;
         skipped_pattern = true;
         return add_rule(name, prim("string"));
     } catch (const invalid_pattern& err) {
         rules = std::move(rules_snapshot);
+        grammar_bytes_ = bytes_snapshot;
         errors.push_back("Invalid pattern " + pattern + ": " + err.what());
         return "";
     }
