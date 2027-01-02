@@ -202,10 +202,10 @@ inline bool test_moe_ring() {
                 if (mode == 1) {
                     if (r == 1) row0_single = got;
                     else ok &= std::memcmp(row0_single.data(), got.data(), (size_t) W * sizeof(float)) == 0;
-                    // Row-position invariance: shift non-zero rows (mixed off-card and all-resident) to position 0.
+                    // Row-position invariance: shift non-zero rows (mixed off-card, all-resident, and mixed with -1) to position 0.
                     if (r == 16) {
                         auto* d_one = zeros<float>(W);
-                        for (int off : {5, 8}) {
+                        for (int off : {7, 8, 15}) {
                             moe_merge_combine(dr + (size_t) off * K, d_w + (size_t) off * K, 1, d_tab,
                                               cd->host_rows + (size_t) off * K * W,
                                               d_card_src + (size_t) off * K * W, d_norm, eps, d_one, &cd->bell, d_seq,
