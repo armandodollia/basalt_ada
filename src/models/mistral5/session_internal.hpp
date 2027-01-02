@@ -396,7 +396,8 @@ private:
     void experts_beside(Work& w, int rows);
     /// `choose`: a prompt chunk's choices and latents only, its experts run with the pass's (PromptPath::experts_pass).
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool choose = false);
-    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
+    void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
+                    bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
@@ -556,6 +557,7 @@ private:
     bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
+    int64_t read_end_ = -1, read_rows_ = 0;  // where the last prompt piece ended and how many consecutive rows were read
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
