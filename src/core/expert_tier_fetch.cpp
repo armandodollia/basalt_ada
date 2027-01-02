@@ -456,12 +456,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool gate = use_scratch && !defer_home_promo;
         const bool check_slot = gate && (single_miss_scratch ? lk.again[i] : protect_lru);
-        const Admission admission = check_slot ? earns_slot(i) : Admission::ineligible;
+        Admission admission = check_slot ? earns_slot(i) : Admission::ineligible;
         const bool admit = !use_scratch || (gate && (check_slot ? admission == Admission::earned : !single_miss_scratch));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
-            if (admit && (!warm || (check_slot ? admission : earns_slot(i)) == Admission::earned)) {
+            if (admit && warm && !check_slot) admission = earns_slot(i);
+            if (admit && (!warm || admission == Admission::earned)) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
             }

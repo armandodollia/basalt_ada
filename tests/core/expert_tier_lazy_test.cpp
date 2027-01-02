@@ -156,6 +156,30 @@ void adaptive_admission() {
     CHECK(tokens_to_admit(true, false, true) == 7);
 }
 
+// Settle MissDrift over kSettle resident hit windows (each victim lands at lv = 7 after the 256-token halving),
+// then verify that drift lowers effective_admit_margin() from 2 to 1 inside ExpertTier (admitting at token 8
+// instead of 9 without drift or 10 without adaptive admission).
+int tokens_to_admit_settled(bool adaptive) {
+    Fixture f;
+    if (!f.open(adaptive, false)) { CHECK(false); return -1; }
+    for (int round = 0; round < core::policy::MissDrift::kSettle / (kSlots / 2); ++round)
+        for (int e = 0; e < kSlots; e += 2) f.token({e, e + 1});
+    for (int t = 1; t <= 12; ++t) {
+        f.token({kSlots, 0});
+        if (f.tier->locate(0, kSlots).dev) {
+            CHECK(f.tier->slots() == kLayers * kSlots);
+            CHECK(f.tier->promoted() == kLayers);
+            return t;
+        }
+    }
+    return -1;
+}
+
+void adaptive_drift_margin() {
+    CHECK(tokens_to_admit_settled(false) == 10);
+    CHECK(tokens_to_admit_settled(true) == 8);
+}
+
 void adaptive_churn() {
     Fixture f;
     if (!f.open(true)) { CHECK(false); return; }
@@ -178,6 +202,7 @@ int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) return 77;
     adaptive_admission();
+    adaptive_drift_margin();
     adaptive_churn();
     return failures ? 1 : 0;
 }
